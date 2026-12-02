@@ -468,6 +468,8 @@ pub struct Kura {
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     query_sem: Arc<Semaphore>,
+    tail_eval_sem: Arc<Semaphore>,
+    ann_parquet_cache: Arc<Mutex<Option<(Vec<String>, bytes::Bytes, String)>>>,
     tail_tx: broadcast::Sender<TailNotification>,
     tail_shutdown_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
@@ -695,7 +697,7 @@ impl Kura {
             }));
         }
 
-        let max_q = cfg.max_concurrent_queries.max(1);
+        let max_q = cfg.max_concurrent_queries.clamp(1, 1_024);
         Self {
             io,
             catalog,
@@ -707,6 +709,8 @@ impl Kura {
             compact_lock,
             compact_notify,
             query_sem: Arc::new(Semaphore::new(max_q)),
+            tail_eval_sem: Arc::new(Semaphore::new(4)),
+            ann_parquet_cache: Arc::new(Mutex::new(None)),
             tail_tx,
             tail_shutdown_tx,
             shutdown_tx,
@@ -746,7 +750,7 @@ impl Kura {
         Ok(TailSubscription {
             io: self.io.clone(),
             catalog: self.catalog.clone(),
-            heavy_sem: self.query_sem.clone(),
+            heavy_sem: self.tail_eval_sem.clone(),
             query: q.to_string(),
             rx: self.tail_tx.subscribe(),
             tail_shutdown_rx: self.tail_shutdown_tx.subscribe(),
@@ -759,6 +763,24 @@ impl Kura {
     where
         F: std::future::Future<Output = Result<T>>,
     {
+        self.run_guarded_query_cancellable(|_| fut).await
+    }
+
+    /// Like `run_guarded_query`, but supplies an `Arc<AtomicBool>` cancellation flag that is
+    /// flipped to `true` immediately if the query times out or the caller disconnects.
+    async fn run_guarded_query_cancellable<T, F, Make>(&self, make_fut: Make) -> Result<T>
+    where
+        Make: FnOnce(Arc<AtomicBool>) -> F,
+        F: std::future::Future<Output = Result<T>>,
+    {
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let max_q = self.cfg.max_concurrent_queries.clamp(1, 1_024);
         let _permit = match self.query_sem.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
@@ -766,13 +788,14 @@ impl Kura {
                     .query_rejected_429
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(KuraError::RateLimited(format!(
-                    "concurrent query limit ({}) reached; retry shortly or route analytics to a --read-only replica",
-                    self.cfg.max_concurrent_queries.max(1)
+                    "concurrent query limit ({max_q}) reached; retry shortly or route analytics to a --read-only replica"
                 )));
             }
         };
-        let timeout_secs = self.cfg.query_timeout_secs.max(1);
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(cancelled.clone());
+        let timeout_secs = self.cfg.query_timeout_secs.clamp(1, 3_600);
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), make_fut(cancelled)).await {
             Ok(res) => res,
             Err(_) => {
                 self.metrics.query_timeouts.fetch_add(1, Ordering::Relaxed);
@@ -1112,8 +1135,12 @@ impl Kura {
 
     pub async fn query_filter(&self, filter: &MetadataFilter) -> Result<Vec<MetadataRow>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_filter_query(&self.io, &snap, filter).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_filter_query(&self.io, &snap, filter).await
+            })
+            .await;
         self.metrics.q_filter_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_filter_us_sum
@@ -1123,8 +1150,12 @@ impl Kura {
 
     pub async fn query_fts_count_by_agent(&self, needle: &str) -> Result<Vec<AgentCount>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_fts_count_by_agent(&self.io, &snap, needle).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_fts_count_by_agent(&self.io, &snap, needle).await
+            })
+            .await;
         self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_fts_us_sum
@@ -1134,8 +1165,12 @@ impl Kura {
 
     pub async fn query_trace_detail(&self, trace_id: TraceId) -> Result<Vec<Span>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_trace_detail_query(&self.io, &snap, trace_id).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_trace_detail_query(&self.io, &snap, trace_id).await
+            })
+            .await;
         self.metrics.q_trace_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_trace_us_sum
@@ -1145,8 +1180,12 @@ impl Kura {
 
     pub async fn query_thread_detail(&self, thread_id: &ThreadId) -> Result<Vec<Span>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_thread_detail_query(&self.io, &snap, thread_id).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_thread_detail_query(&self.io, &snap, thread_id).await
+            })
+            .await;
         self.metrics.q_thread_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_thread_us_sum
@@ -1163,16 +1202,22 @@ impl Kura {
         self.metrics
             .q_threads_list_count
             .fetch_add(1, Ordering::Relaxed);
-        let snap = self.catalog.pin();
-        execute_list_threads(&self.io, &snap, limit, agent_filter, status_filter).await
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            execute_list_threads(&self.io, &snap, limit, agent_filter, status_filter).await
+        })
+        .await
     }
 
     pub async fn search_spans(&self, needle: &str, limit: usize) -> Result<SearchSpansResponse> {
         self.metrics
             .q_search_spans_count
             .fetch_add(1, Ordering::Relaxed);
-        let snap = self.catalog.pin();
-        execute_fts_search_spans(&self.io, &snap, needle, limit).await
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            execute_fts_search_spans(&self.io, &snap, needle, limit).await
+        })
+        .await
     }
 
     pub async fn search(&self, req: &SearchRequest) -> Result<SearchResponse> {
@@ -1198,9 +1243,9 @@ impl Kura {
         self.metrics
             .q_aggregate_count
             .fetch_add(1, Ordering::Relaxed);
-        self.run_guarded_query(async {
+        self.run_guarded_query_cancellable(|cancelled| async move {
             let snap = self.catalog.pin();
-            execute_aggregate_query(&self.io, &snap, req, self.catalog.now_ms()).await
+            execute_aggregate_query(&self.io, &snap, req, self.catalog.now_ms(), &cancelled).await
         })
         .await
     }
@@ -1209,7 +1254,7 @@ impl Kura {
     pub async fn query_traces(&self, req: &TracePatternQuery) -> Result<TracePatternResponse> {
         self.run_guarded_query(async {
             let snap = self.catalog.pin();
-            let annotations = if req.score_filter.is_some() {
+            let annotations = if !snap.annotation_runs.is_empty() {
                 load_all_annotations(&self.io, &snap).await?
             } else {
                 Vec::new()
@@ -1224,7 +1269,7 @@ impl Kura {
     pub async fn query_threads(&self, req: &ThreadPatternQuery) -> Result<ThreadPatternResponse> {
         self.run_guarded_query(async {
             let snap = self.catalog.pin();
-            let annotations = if req.score_filter.is_some() {
+            let annotations = if !snap.annotation_runs.is_empty() {
                 load_all_annotations(&self.io, &snap).await?
             } else {
                 Vec::new()
@@ -1280,15 +1325,28 @@ impl Kura {
                 annotations_added: 0,
             });
         }
-        let batch_idempotency_key = inputs
-            .iter()
-            .find_map(|i| i.idempotency_key.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .map(ToOwned::to_owned);
-        if let Some(ref ik) = batch_idempotency_key {
-            if ik.len() > 128 {
-                return Err(KuraError::InvalidInput(
-                    "annotation idempotency_key must be <= 128 bytes".into(),
-                ));
+        let mut batch_idempotency_key: Option<String> = None;
+        for inp in &inputs {
+            if let Some(ik) = inp
+                .idempotency_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if ik.len() > 128 {
+                    return Err(KuraError::InvalidInput(
+                        "annotation idempotency_key must be <= 128 bytes".into(),
+                    ));
+                }
+                match &batch_idempotency_key {
+                    None => batch_idempotency_key = Some(ik.to_string()),
+                    Some(prev) if prev == ik => {}
+                    Some(_) => {
+                        return Err(KuraError::InvalidInput(
+                            "all items in one annotation batch must share the same idempotency_key (or omit it); use one batch-level key or send separate batches".into(),
+                        ));
+                    }
+                }
             }
         }
         let now_ms = self.catalog.now_ms();
@@ -1420,51 +1478,85 @@ impl Kura {
         thread_id: Option<&str>,
         key: Option<&str>,
     ) -> Result<Vec<Annotation>> {
-        let snap = self.catalog.pin();
-        let want_tid = match trace_id {
-            Some(s) if !s.trim().is_empty() => Some(TraceId::parse(s)?.to_ulid_string()),
-            _ => None,
-        };
-        let want_th = thread_id.map(str::trim).filter(|s| !s.is_empty());
-        let all = load_all_annotations(&self.io, &snap).await?;
-        let mut out: Vec<Annotation> = all
-            .into_iter()
-            .filter(|a| {
-                if let Some(ref tid) = want_tid {
-                    if a.trace_id.as_deref() != Some(tid.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(th) = want_th {
-                    if a.thread_id.as_deref() != Some(th) {
-                        return false;
-                    }
-                }
-                if let Some(k) = key {
-                    if !k.trim().is_empty() && !a.key.eq_ignore_ascii_case(k) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
-        Ok(out)
-    }
-
-    /// Wave 7: Export effective live annotations as a standard Zstd Parquet file for DuckDB's
-    /// `kura_annotations` view (`GET /v1/annotations.parquet`).
-    pub async fn export_annotations_parquet(&self) -> Result<Vec<u8>> {
         self.run_guarded_query(async {
             let snap = self.catalog.pin();
-            let raw = load_all_annotations(&self.io, &snap).await?;
-            let eff = effective_annotations(&raw);
-            let zstd_level = self.cfg.compact_zstd_level;
-            tokio::task::spawn_blocking(move || encode_annotations_parquet(&eff, zstd_level))
-                .await
-                .map_err(|e| KuraError::Internal(format!("annotations parquet join: {e}")))?
+            let want_tid = match trace_id {
+                Some(s) if !s.trim().is_empty() => Some(TraceId::parse(s)?.to_ulid_string()),
+                _ => None,
+            };
+            let want_th = thread_id.map(str::trim).filter(|s| !s.is_empty());
+            let all = load_all_annotations(&self.io, &snap).await?;
+            let mut out: Vec<Annotation> = all
+                .into_iter()
+                .filter(|a| {
+                    if let Some(ref tid) = want_tid {
+                        if a.trace_id.as_deref() != Some(tid.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(th) = want_th {
+                        if a.thread_id.as_deref() != Some(th) {
+                            return false;
+                        }
+                    }
+                    if let Some(k) = key {
+                        if !k.trim().is_empty() && !a.key.eq_ignore_ascii_case(k) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+            Ok(out)
         })
         .await
+    }
+
+    /// Wave 7: Serve a cached Zstd Parquet snapshot + strong ETag of all effective live annotations
+    /// for DuckDB's `kura_annotations` view (`GET`/`HEAD /v1/annotations.parquet`).
+    /// Cached per exact live `annotation_runs` ID set so DuckDB `HEAD` + `Range` requests read
+    /// from one consistent immutable byte buffer without re-encoding or contending on `query_sem`.
+    pub async fn cached_annotations_parquet(&self) -> Result<(bytes::Bytes, String)> {
+        let snap = self.catalog.pin();
+        let rev_key: Vec<String> = snap
+            .annotation_runs
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        {
+            let guard = self.ann_parquet_cache.lock().await;
+            if let Some((ref cached_key, ref cached_bytes, ref cached_etag)) = *guard {
+                if *cached_key == rev_key {
+                    return Ok((cached_bytes.clone(), cached_etag.clone()));
+                }
+            }
+        }
+        let raw = load_all_annotations(&self.io, &snap).await?;
+        let eff = effective_annotations(&raw);
+        let zstd_level = self.cfg.compact_zstd_level;
+        let vec = tokio::task::spawn_blocking(move || encode_annotations_parquet(&eff, zstd_level))
+            .await
+            .map_err(|e| KuraError::Internal(format!("annotations parquet join: {e}")))??;
+        let etag = format!("ann-{:08x}-{}", crc32fast::hash(&vec), vec.len());
+        let bytes = bytes::Bytes::from(vec);
+        let mut guard = self.ann_parquet_cache.lock().await;
+        let latest = self.catalog.pin();
+        let latest_key: Vec<String> = latest
+            .annotation_runs
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        if latest_key == rev_key {
+            *guard = Some((rev_key, bytes.clone(), etag.clone()));
+        }
+        Ok((bytes, etag))
+    }
+
+    /// Wave 7: Export effective live annotations as a standard Zstd Parquet `Vec<u8>`.
+    pub async fn export_annotations_parquet(&self) -> Result<Vec<u8>> {
+        let (bytes, _) = self.cached_annotations_parquet().await?;
+        Ok(bytes.to_vec())
     }
 
     /// Wave 5B: Content-aware retention (`POST /v1/admin/retention`):
@@ -1611,11 +1703,11 @@ impl Kura {
                 if removed_here == 0 {
                     continue;
                 }
+                // Record EVERY kept trace and thread unconditionally so a surviving span in an
+                // earlier rewritten run is NEVER missed when a later run touches the same ID.
                 for s in &kept {
-                    if touched_trace_ids.contains(&s.trace_id) {
-                        surviving_in_rewritten.insert(s.trace_id);
-                    }
-                    if touched_threads.contains(&s.thread_id.0) {
+                    surviving_in_rewritten.insert(s.trace_id);
+                    if !s.thread_id.0.is_empty() {
                         surviving_threads_in_rewritten.insert(s.thread_id.0.clone());
                     }
                 }
@@ -1725,12 +1817,13 @@ impl Kura {
                             .trace_id
                             .as_deref()
                             .is_some_and(|tid| completely_deleted_traces.contains(tid))
-                            || a.thread_id
-                                .as_deref()
-                                .is_some_and(|th| completely_deleted_threads.contains(th))
                             || a.span_id
                                 .as_deref()
-                                .is_some_and(|sid| deleted_span_ids.contains(sid));
+                                .is_some_and(|sid| deleted_span_ids.contains(sid))
+                            || (a.trace_id.is_none()
+                                && a.thread_id
+                                    .as_deref()
+                                    .is_some_and(|th| completely_deleted_threads.contains(th)));
                         if delete_ann {
                             annotations_deleted += 1;
                             false
@@ -1811,6 +1904,9 @@ impl Kura {
                 .await
             {
                 Ok((generation, retired_keys)) => {
+                    // Immediately drop any cached annotations Parquet snapshot so erased data
+                    // cannot remain buffered in RAM after GDPR delete commits.
+                    *self.ann_parquet_cache.lock().await = None;
                     let (_purged_now, pending_purge) =
                         self.catalog.reclaim_revoked_immediately(&retired_keys).await;
                     return Ok(DeleteReport {
@@ -1986,13 +2082,13 @@ impl Kura {
     /// `.krun` Parquet-polyglot runs pinned in `CURRENT`.
     /// `source`: `"http"` (default — reads via Kura's cached HTTP Range endpoint), `"s3"`, or `"local"`.
     pub fn duckdb_view_sql(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
-        if view_name.is_empty()
-            || !view_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        let mut bytes = view_name.bytes();
+        let valid_first = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        if !valid_first || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(KuraError::InvalidInput(format!(
-                "invalid SQL view name '{view_name}'"
+                "invalid SQL view name '{view_name}' (must start with an ASCII letter or '_' and contain only letters, digits, or '_')"
             )));
         }
         let snap = self.catalog.pin();
@@ -2009,8 +2105,19 @@ impl Kura {
         let threads_view = format!("{prefix}_threads");
         let annotations_view = format!("{prefix}_annotations");
         let ann_url = format!("{trimmed_base}/v1/annotations.parquet").replace('\'', "''");
+        let annotations_sql = if source == "http" {
+            format!(
+                "CREATE OR REPLACE VIEW \"{annotations_view}\" AS\n\
+                 SELECT * FROM read_parquet('{ann_url}');\n"
+            )
+        } else {
+            format!(
+                "-- Optional annotations view (requires a reachable Kura HTTP server; or call with source=http):\n\
+                 -- CREATE OR REPLACE VIEW \"{annotations_view}\" AS SELECT * FROM read_parquet('{ann_url}');\n"
+            )
+        };
         let derived_views = format!(
-            "\nCREATE OR REPLACE VIEW {traces_view} AS\n\
+            "\nCREATE OR REPLACE VIEW \"{traces_view}\" AS\n\
              SELECT\n\
                trace_id,\n\
                any_value(thread_id) AS thread_id,\n\
@@ -2025,10 +2132,10 @@ impl Kura {
                sum(input_tokens) AS total_input_tokens,\n\
                sum(output_tokens) AS total_output_tokens,\n\
                sum(cost_usd) AS total_cost_usd\n\
-             FROM {view_name}\n\
+             FROM \"{view_name}\"\n\
              GROUP BY trace_id;\n\
              \n\
-             CREATE OR REPLACE VIEW {threads_view} AS\n\
+             CREATE OR REPLACE VIEW \"{threads_view}\" AS\n\
              SELECT\n\
                thread_id,\n\
                arg_min(agent, start_time_ms) AS agent,\n\
@@ -2042,17 +2149,17 @@ impl Kura {
                sum(input_tokens) AS total_input_tokens,\n\
                sum(output_tokens) AS total_output_tokens,\n\
                sum(cost_usd) AS total_cost_usd\n\
-             FROM {view_name}\n\
+             FROM \"{view_name}\"\n\
+             WHERE thread_id <> ''\n\
              GROUP BY thread_id;\n\
              \n\
-             CREATE OR REPLACE VIEW {annotations_view} AS\n\
-             SELECT * FROM read_parquet('{ann_url}');\n"
+             {annotations_sql}"
         );
 
         if snap.live_runs.is_empty() {
             return Ok(format!(
                 "-- Kura generation {} (0 live runs)\n\
-                 CREATE OR REPLACE VIEW {view_name} AS\n\
+                 CREATE OR REPLACE VIEW \"{view_name}\" AS\n\
                  SELECT\n\
                    CAST(NULL AS VARCHAR) AS trace_id,\n\
                    CAST(NULL AS VARCHAR) AS span_id,\n\
@@ -2111,7 +2218,7 @@ impl Kura {
         }
         Ok(format!(
             "-- Kura generation {} ({} live Parquet-polyglot runs, source={source})\n\
-             CREATE OR REPLACE VIEW {view_name} AS\n\
+             CREATE OR REPLACE VIEW \"{view_name}\" AS\n\
              SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n{derived_views}",
             snap.generation,
             snap.live_runs.len(),
@@ -5804,11 +5911,15 @@ mod tests {
         let view_sql = engine
             .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
             .unwrap();
-        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_spans AS"));
-        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_traces AS"));
-        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_threads AS"));
-        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_annotations AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_spans\" AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_traces\" AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_threads\" AS"));
+        assert!(view_sql.contains("WHERE thread_id <> ''"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_annotations\" AS"));
         assert!(view_sql.contains("http://127.0.0.1:18095/v1/annotations.parquet"));
+        assert!(engine
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "1bad")
+            .is_err());
 
         let ann_pq = engine.export_annotations_parquet().await.unwrap();
         assert!(ann_pq.starts_with(b"PAR1") && ann_pq.ends_with(b"PAR1"));
@@ -5935,6 +6046,309 @@ mod tests {
 
         engine.begin_shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(5), srv_handle).await;
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave7_review_regressions_layout_invariance_gdpr_survivors_scope_auth_and_if_match() {
+        use crate::model::{
+            AggregateGrain, AggregateRequest, AnnotationInput, DeleteRequest, SpanId,
+            ThreadPatternQuery,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = Config::default();
+        cfg.auto_compact_wal_runs = 0;
+        let engine = Arc::new(Kura::open_in_memory(cfg).await.unwrap());
+
+        // 1. Run-layout invariance for windowed `traces` and `threads` aggregates (Fable H1, M3; Sol M3):
+        //    Root span in Run 1 (t=1_000, cost=1.0), child span in Run 2 (t=100_000, cost=0.5).
+        let tid_split = TraceId(ulid::Ulid::new().0);
+        let root_sid = SpanId(ulid::Ulid::new().0);
+        let child_sid = SpanId(ulid::Ulid::new().0);
+
+        let mut s_root = make_span(tid_split.0, root_sid.0, "th-split", 0, "root-agent", "ok", 1_000, "start");
+        s_root.end_time_ms = 2_000;
+        s_root.cost_usd = 1.0;
+        let mut s_child = make_span(tid_split.0, child_sid.0, "th-split", 0, "child-agent", "ok", 100_000, "work");
+        s_child.parent_span_id = Some(root_sid);
+        s_child.end_time_ms = 101_000;
+        s_child.cost_usd = 0.5;
+
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7r-1".into()),
+                spans: vec![s_root],
+            })
+            .await
+            .unwrap();
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7r-2".into()),
+                spans: vec![s_child],
+            })
+            .await
+            .unwrap();
+
+        let trace_win_req = AggregateRequest {
+            q: Some("agent:child-agent".into()),
+            window_start_ms: Some(50_000),
+            window_end_ms: None,
+            grain: AggregateGrain::Traces,
+            bucket: None,
+            group_by: vec!["agent".into()],
+            score_keys: Vec::new(),
+            sort_by: None,
+            limit: 10,
+        };
+        let before_compact = engine.aggregate(&trace_win_req).await.unwrap();
+        assert_eq!(before_compact.rows.len(), 1);
+        assert_eq!(
+            before_compact.rows[0].group.get("agent").map(String::as_str),
+            Some("root-agent")
+        );
+        assert!((before_compact.rows[0].sum_cost_usd - 1.5).abs() < 1e-6);
+        assert_eq!(before_compact.rows[0].p50_duration_ms, 100_000);
+
+        engine.compact_all().await.unwrap();
+        let after_compact = engine.aggregate(&trace_win_req).await.unwrap();
+        assert_eq!(before_compact.rows.len(), after_compact.rows.len());
+        assert_eq!(before_compact.rows[0].group, after_compact.rows[0].group);
+        assert!((before_compact.rows[0].sum_cost_usd - after_compact.rows[0].sum_cost_usd).abs() < 1e-6);
+        assert_eq!(
+            before_compact.rows[0].p50_duration_ms,
+            after_compact.rows[0].p50_duration_ms
+        );
+
+        // Reversed window bounds must return 400 InvalidInput!
+        assert!(engine
+            .aggregate(&AggregateRequest {
+                window_start_ms: Some(200_000),
+                window_end_ms: Some(100_000),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        // 2. Scope specificity (Fable H4): annotation with BOTH `trace_id` and `thread_id`
+        //    must NOT leak onto a second unrelated trace in the same thread!
+        let tid_other = TraceId(ulid::Ulid::new().0);
+        let mut s_other = make_span(tid_other.0, 71_001, "th-split", 1, "root-agent", "ok", 200_000, "second trace");
+        s_other.end_time_ms = 200_500;
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7r-3".into()),
+                spans: vec![s_other],
+            })
+            .await
+            .unwrap();
+        engine
+            .add_annotations(vec![AnnotationInput {
+                trace_id: Some(tid_split.to_ulid_string()),
+                span_id: None,
+                thread_id: Some("th-split".into()),
+                key: "category".into(),
+                score: Some(1.0),
+                label: Some("billing:refund".into()),
+                comment: None,
+                source: "judge".into(),
+                idempotency_key: None,
+            }])
+            .await
+            .unwrap();
+        // Quoted colon value matches ONLY tid_split's 2 spans (NOT tid_other's span!).
+        let q_colon = engine
+            .search(&SearchRequest {
+                q: "label.category:\"billing:refund\"".into(),
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .unwrap();
+        assert_eq!(q_colon.total_matches, 2);
+        // Bare trailing colon returns 400 InvalidInput (Fable M8).
+        assert!(engine
+            .search(&SearchRequest {
+                q: "label.category:".into(),
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .is_err());
+
+        // 3. `avg_scores` at `grain=spans` deduplicates trace-level scores (Fable M2):
+        //    tid_split has 2 spans with score 1.0; tid_other has 1 span with score 0.0 -> mean MUST be 0.5!
+        engine
+            .add_annotations(vec![AnnotationInput {
+                trace_id: Some(tid_other.to_ulid_string()),
+                span_id: None,
+                thread_id: None,
+                key: "category".into(),
+                score: Some(0.0),
+                label: None,
+                comment: None,
+                source: "judge".into(),
+                idempotency_key: None,
+            }])
+            .await
+            .unwrap();
+        let dedup_agg = engine
+            .aggregate(&AggregateRequest {
+                grain: AggregateGrain::Spans,
+                score_keys: vec!["category".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!((dedup_agg.rows[0].avg_scores["category"] - 0.5).abs() < 1e-6);
+
+        // 4. `POST /v1/threads/query` without `score_filter` still returns attached annotations (Fable L1)!
+        let th_q = engine
+            .query_threads(&ThreadPatternQuery::default())
+            .await
+            .unwrap();
+        assert!(!th_q.hits[0].annotations.is_empty());
+
+        // 5. Batch `idempotency_key` mismatch rejected (Fable H3, Sol M5)!
+        assert!(engine
+            .add_annotations(vec![
+                AnnotationInput {
+                    trace_id: Some(tid_split.to_ulid_string()),
+                    span_id: None,
+                    thread_id: None,
+                    key: "k1".into(),
+                    score: Some(1.0),
+                    label: None,
+                    comment: None,
+                    source: "s".into(),
+                    idempotency_key: Some("key-a".into()),
+                },
+                AnnotationInput {
+                    trace_id: Some(tid_other.to_ulid_string()),
+                    span_id: None,
+                    thread_id: None,
+                    key: "k1".into(),
+                    score: Some(0.5),
+                    label: None,
+                    comment: None,
+                    source: "s".into(),
+                    idempotency_key: Some("key-b".into()),
+                },
+            ])
+            .await
+            .is_err());
+
+        // 6. Partial GDPR delete across 2 runs must NEVER delete a surviving thread's annotation (Sol H1, Fable H2)!
+        let tid_gdpr_a = TraceId(ulid::Ulid::new().0);
+        let tid_gdpr_b1 = TraceId(ulid::Ulid::new().0);
+        let tid_gdpr_b2 = TraceId(ulid::Ulid::new().0);
+        let mut s_ga = make_span(tid_gdpr_a.0, 72_001, "th-A", 0, "bot", "ok", 300_000, "a");
+        s_ga.attributes_json = r#"{"user":{"id":"alice"}}"#.into();
+        let s_gb1 = make_span(tid_gdpr_b1.0, 72_002, "th-B", 0, "bot", "ok", 300_100, "b keep");
+        let mut s_gb2 = make_span(tid_gdpr_b2.0, 72_003, "th-B", 1, "bot", "ok", 300_200, "b del");
+        s_gb2.attributes_json = r#"{"user":{"id":"alice"}}"#.into();
+        // Run 1: th-A (deleted) + th-B (kept); Run 2: th-B (deleted).
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7r-gdpr-1".into()),
+                spans: vec![s_ga, s_gb1],
+            })
+            .await
+            .unwrap();
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7r-gdpr-2".into()),
+                spans: vec![s_gb2],
+            })
+            .await
+            .unwrap();
+        engine
+            .add_annotations(vec![AnnotationInput {
+                trace_id: None,
+                span_id: None,
+                thread_id: Some("th-B".into()),
+                key: "keep_me".into(),
+                score: Some(0.9),
+                label: Some("alive".into()),
+                comment: None,
+                source: "swarm".into(),
+                idempotency_key: None,
+            }])
+            .await
+            .unwrap();
+        let del = engine
+            .delete_data(&DeleteRequest {
+                attr_path: Some("user.id".into()),
+                attr_value: Some("alice".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(del.spans_deleted, 2);
+        // th-B still has 1 live span -> its thread annotation MUST survive!
+        let b_anns = engine
+            .list_annotations(None, Some("th-B"), None)
+            .await
+            .unwrap();
+        assert_eq!(b_anns.len(), 1);
+        assert_eq!(b_anns[0].key, "keep_me");
+
+        // 7. Non-loopback auth rejects unauthenticated Wave 7 endpoints with 401 (Sol H5),
+        //    and `GET /v1/annotations.parquet` returns 412 on stale `If-Match` (Sol M1)!
+        let nl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nl_addr = nl_listener.local_addr().unwrap();
+        let nl_eng = engine.clone();
+        let nl_srv = tokio::spawn(async move {
+            let mut rx = nl_eng.tail_shutdown_tx.subscribe();
+            let _ = axum::serve(nl_listener, crate::server::router_with_loopback(nl_eng, false))
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut rx).await;
+                })
+                .await;
+        });
+        for raw_req in [
+            "POST /v1/aggregate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "GET /v1/annotations HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "GET /v1/annotations.parquet HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "POST /v1/annotations HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+        ] {
+            let mut s = tokio::net::TcpStream::connect(nl_addr).await.unwrap();
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp_buf = String::new();
+            s.read_to_string(&mut resp_buf).await.unwrap();
+            assert!(resp_buf.starts_with("HTTP/1.1 401"), "expected 401, got: {resp_buf}");
+        }
+
+        let lo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lo_addr = lo_listener.local_addr().unwrap();
+        let lo_eng = engine.clone();
+        let lo_srv = tokio::spawn(async move {
+            let mut rx = lo_eng.tail_shutdown_tx.subscribe();
+            let _ = axum::serve(lo_listener, crate::server::router(lo_eng))
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut rx).await;
+                })
+                .await;
+        });
+        {
+            let mut s = tokio::net::TcpStream::connect(lo_addr).await.unwrap();
+            s.write_all(
+                b"GET /v1/annotations.parquet HTTP/1.1\r\nHost: localhost\r\nIf-Match: \"stale-etag\"\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp_buf = String::new();
+            s.read_to_string(&mut resp_buf).await.unwrap();
+            assert!(resp_buf.starts_with("HTTP/1.1 412"), "expected 412, got: {resp_buf}");
+        }
+
+        engine.begin_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), nl_srv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), lo_srv).await;
         engine.shutdown().await;
     }
 }

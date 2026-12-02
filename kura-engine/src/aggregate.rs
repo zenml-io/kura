@@ -7,12 +7,13 @@
 //! contains a quoted phrase producing `maybe` rows.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use roaring::RoaringBitmap;
 
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
-use crate::index::{fetch_postings_union, lower_like_duckdb};
+use crate::index::{fetch_postings_batch, lower_like_duckdb};
 use crate::model::{
     AggregateBucketRow, AggregateGrain, AggregateRequest, AggregateResponse, Annotation,
     KuraError, Result, SpanId, TraceId,
@@ -28,11 +29,39 @@ use crate::search::{
 use crate::store::RunIo;
 
 const MAX_AGGREGATE_SCAN_SPANS: usize = 1_000_000;
+const MAX_ENTITY_ROLLUP: usize = 250_000;
 const MAX_AGGREGATE_GROUPS: usize = 50_000;
 const MAX_GROUP_BY_DIMS: usize = 4;
 const MAX_SCORE_KEYS: usize = 8;
-const MAX_ATTR_DISTINCT_PER_RUN: usize = 1_024;
+const MAX_FIELD_NAME_LEN: usize = 128;
+const MAX_ATTR_DICT_SCAN_PER_RUN: usize = 16_384;
+const MAX_ATTR_DISTINCT_MATCHED_PER_RUN: usize = 1_024;
 const MAX_DURATION_SAMPLES_PER_GROUP: usize = 4_096;
+
+#[inline]
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(KuraError::QueryTimeout(
+            "aggregate query cancelled after exceeding timeout".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn hash_str64(s: &str) -> u64 {
+    let h = blake3::hash(s.as_bytes());
+    u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap())
+}
 
 #[derive(Clone, Debug)]
 enum GroupDim {
@@ -50,6 +79,11 @@ enum GroupDim {
 impl GroupDim {
     fn parse(raw: &str) -> Result<(String, Self)> {
         let trimmed = raw.trim();
+        if trimmed.len() > MAX_FIELD_NAME_LEN {
+            return Err(KuraError::InvalidInput(format!(
+                "group_by dimension exceeds {MAX_FIELD_NAME_LEN}-byte limit"
+            )));
+        }
         let lower = trimmed.to_ascii_lowercase();
         let dim = match lower.as_str() {
             "agent" => Self::Agent,
@@ -147,12 +181,15 @@ fn parse_bucket_ms(raw: &str) -> Result<i64> {
 
 #[inline]
 fn align_bucket(ts_ms: i64, bucket_ms: i64) -> i64 {
-    ts_ms.div_euclid(bucket_ms) * bucket_ms
+    ts_ms.div_euclid(bucket_ms).saturating_mul(bucket_ms)
 }
 
 /// Indexed effective annotations for O(1) label & score lookup during aggregation.
+/// Most-specific scope wins: span-scoped (`trace_id` + `span_id`), trace-scoped (`trace_id`),
+/// or thread-scoped (`trace_id.is_none()` + `thread_id`).
 struct AnnLookup {
     by_span: HashMap<(TraceId, u64), Vec<Annotation>>,
+    span_anns_by_trace: HashMap<TraceId, Vec<Annotation>>,
     by_trace: HashMap<TraceId, Vec<Annotation>>,
     by_thread: HashMap<String, Vec<Annotation>>,
 }
@@ -160,6 +197,7 @@ struct AnnLookup {
 impl AnnLookup {
     fn from_effective(anns: Vec<Annotation>) -> Self {
         let mut by_span: HashMap<(TraceId, u64), Vec<Annotation>> = HashMap::new();
+        let mut span_anns_by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
         let mut by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
         let mut by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
         for a in anns {
@@ -170,13 +208,13 @@ impl AnnLookup {
                 .and_then(|s| SpanId::parse(s).ok())
                 .map(hash_span_id64);
             if let (Some(t), Some(h)) = (tid, sh) {
+                span_anns_by_trace.entry(t).or_default().push(a.clone());
                 by_span.entry((t, h)).or_default().push(a);
                 continue;
             }
             if let Some(t) = tid {
-                by_trace.entry(t).or_default().push(a.clone());
-            }
-            if let Some(ref th) = a.thread_id {
+                by_trace.entry(t).or_default().push(a);
+            } else if let Some(ref th) = a.thread_id {
                 if !th.is_empty() {
                     by_thread.entry(th.clone()).or_default().push(a);
                 }
@@ -184,6 +222,7 @@ impl AnnLookup {
         }
         Self {
             by_span,
+            span_anns_by_trace,
             by_trace,
             by_thread,
         }
@@ -220,30 +259,32 @@ impl AnnLookup {
         None
     }
 
+    /// Returns `(score, annotation_id_hash)` so span-grain aggregation averages each distinct
+    /// trace/thread annotation once per group instead of weighting by span count.
     fn score_for_span(
         &self,
         tid: Option<TraceId>,
         span_hash: u64,
         thread_id: &str,
         key_lower: &str,
-    ) -> Option<f64> {
+    ) -> Option<(f64, u64)> {
         if let Some(t) = tid {
             if span_hash != 0 {
                 if let Some(list) = self.by_span.get(&(t, span_hash)) {
-                    if let Some(sc) = find_score(list, key_lower) {
+                    if let Some(sc) = find_score_with_id(list, key_lower) {
                         return Some(sc);
                     }
                 }
             }
             if let Some(list) = self.by_trace.get(&t) {
-                if let Some(sc) = find_score(list, key_lower) {
+                if let Some(sc) = find_score_with_id(list, key_lower) {
                     return Some(sc);
                 }
             }
         }
         if !thread_id.is_empty() {
             if let Some(list) = self.by_thread.get(thread_id) {
-                if let Some(sc) = find_score(list, key_lower) {
+                if let Some(sc) = find_score_with_id(list, key_lower) {
                     return Some(sc);
                 }
             }
@@ -253,6 +294,11 @@ impl AnnLookup {
 
     fn label_for_trace(&self, tid: TraceId, thread_id: &str, key_lower: &str) -> Option<&str> {
         if let Some(list) = self.by_trace.get(&tid) {
+            if let Some(lbl) = find_label(list, key_lower) {
+                return Some(lbl);
+            }
+        }
+        if let Some(list) = self.span_anns_by_trace.get(&tid) {
             if let Some(lbl) = find_label(list, key_lower) {
                 return Some(lbl);
             }
@@ -267,15 +313,30 @@ impl AnnLookup {
         None
     }
 
-    fn score_for_trace(&self, tid: TraceId, thread_id: &str, key_lower: &str) -> Option<f64> {
+    fn score_for_trace(&self, tid: TraceId, thread_id: &str, key_lower: &str) -> Option<(f64, u64)> {
         if let Some(list) = self.by_trace.get(&tid) {
-            if let Some(sc) = find_score(list, key_lower) {
+            if let Some(sc) = find_score_with_id(list, key_lower) {
                 return Some(sc);
+            }
+        }
+        // Roll up span-level scores belonging to this trace (mean across scored spans).
+        if let Some(list) = self.span_anns_by_trace.get(&tid) {
+            let (mut sum, mut cnt) = (0.0f64, 0u64);
+            for a in list {
+                if a.key.eq_ignore_ascii_case(key_lower) {
+                    if let Some(v) = a.score.filter(|v| v.is_finite()) {
+                        sum += v;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                return Some((sum / (cnt as f64), hash_str64(&tid.to_ulid_string())));
             }
         }
         if !thread_id.is_empty() {
             if let Some(list) = self.by_thread.get(thread_id) {
-                if let Some(sc) = find_score(list, key_lower) {
+                if let Some(sc) = find_score_with_id(list, key_lower) {
                     return Some(sc);
                 }
             }
@@ -296,11 +357,15 @@ impl AnnLookup {
                 }
             }
         }
-        // Fall back to deterministic min TraceId that carries a label for `key_lower`.
         let mut sorted: Vec<TraceId> = trace_ids.iter().copied().collect();
         sorted.sort_unstable();
         for tid in sorted {
             if let Some(list) = self.by_trace.get(&tid) {
+                if let Some(lbl) = find_label(list, key_lower) {
+                    return Some(lbl);
+                }
+            }
+            if let Some(list) = self.span_anns_by_trace.get(&tid) {
                 if let Some(lbl) = find_label(list, key_lower) {
                     return Some(lbl);
                 }
@@ -314,25 +379,23 @@ impl AnnLookup {
         thread_id: &str,
         trace_ids: &HashSet<TraceId>,
         key_lower: &str,
-    ) -> Option<f64> {
+    ) -> Option<(f64, u64)> {
         if !thread_id.is_empty() {
             if let Some(list) = self.by_thread.get(thread_id) {
-                if let Some(sc) = find_score(list, key_lower) {
+                if let Some(sc) = find_score_with_id(list, key_lower) {
                     return Some(sc);
                 }
             }
         }
         let mut sum = 0.0f64;
         let mut cnt = 0u64;
-        for tid in trace_ids {
-            if let Some(list) = self.by_trace.get(tid) {
-                if let Some(sc) = find_score(list, key_lower) {
-                    sum += sc;
-                    cnt += 1;
-                }
+        for &tid in trace_ids {
+            if let Some((v, _)) = self.score_for_trace(tid, "", key_lower) {
+                sum += v;
+                cnt += 1;
             }
         }
-        (cnt > 0).then(|| sum / (cnt as f64))
+        (cnt > 0).then(|| (sum / (cnt as f64), hash_str64(thread_id)))
     }
 }
 
@@ -343,11 +406,14 @@ fn find_label<'a>(list: &'a [Annotation], key_lower: &str) -> Option<&'a str> {
         .and_then(|a| a.label.as_deref())
 }
 
-fn find_score(list: &[Annotation], key_lower: &str) -> Option<f64> {
+fn find_score_with_id(list: &[Annotation], key_lower: &str) -> Option<(f64, u64)> {
     list.iter()
         .rev()
-        .find(|a| a.key.eq_ignore_ascii_case(key_lower) && a.score.is_some())
-        .and_then(|a| a.score)
+        .find(|a| {
+            a.key.eq_ignore_ascii_case(key_lower)
+                && a.score.is_some_and(|v| v.is_finite())
+        })
+        .and_then(|a| a.score.map(|v| (v, hash_str64(&a.id))))
 }
 
 struct GroupAccum {
@@ -355,10 +421,12 @@ struct GroupAccum {
     error_count: u64,
     sum_duration_ms: i128,
     durations: Vec<i64>,
+    rng_state: u64,
     sum_input_tokens: i64,
     sum_output_tokens: i64,
     sum_cost_usd: f64,
     score_sums: Vec<(f64, u64)>,
+    seen_score_anns: Vec<HashSet<u64>>,
 }
 
 impl GroupAccum {
@@ -368,10 +436,12 @@ impl GroupAccum {
             error_count: 0,
             sum_duration_ms: 0,
             durations: Vec::new(),
+            rng_state: 0x243f_6a88_85a3_08d3,
             sum_input_tokens: 0,
             sum_output_tokens: 0,
             sum_cost_usd: 0.0,
             score_sums: vec![(0.0, 0); n_scores],
+            seen_score_anns: (0..n_scores).map(|_| HashSet::new()).collect(),
         }
     }
 
@@ -382,30 +452,39 @@ impl GroupAccum {
         in_tok: i64,
         out_tok: i64,
         cost: f64,
-        scores: &[Option<f64>],
+        scores: &[Option<(f64, u64)>],
     ) {
         self.count += 1;
         if is_error {
             self.error_count += 1;
         }
-        self.sum_duration_ms += i128::from(duration_ms.max(0));
+        let d = duration_ms.max(0);
+        self.sum_duration_ms += i128::from(d);
         if self.durations.len() < MAX_DURATION_SAMPLES_PER_GROUP {
-            self.durations.push(duration_ms.max(0));
+            self.durations.push(d);
         } else {
-            // Deterministic hash-based reservoir replacement so memory stays bounded while
-            // percentiles remain accurate and repeatable across runs.
-            let slot = (self.count.wrapping_mul(6364136223846793005).wrapping_add(1))
-                % self.count;
+            // Classic Vitter Algorithm R with deterministic splitmix64 PRNG -> exact uniform
+            // inclusion probability K / N across arbitrarily large streams.
+            let slot = splitmix64(&mut self.rng_state) % self.count;
             if (slot as usize) < MAX_DURATION_SAMPLES_PER_GROUP {
-                self.durations[slot as usize] = duration_ms.max(0);
+                self.durations[slot as usize] = d;
             }
         }
-        self.sum_input_tokens = self.sum_input_tokens.saturating_add(in_tok);
-        self.sum_output_tokens = self.sum_output_tokens.saturating_add(out_tok);
-        self.sum_cost_usd += cost;
+        self.sum_input_tokens = self.sum_input_tokens.saturating_add(in_tok.max(0));
+        self.sum_output_tokens = self.sum_output_tokens.saturating_add(out_tok.max(0));
+        if cost.is_finite() {
+            self.sum_cost_usd += cost;
+        }
         for (i, sc) in scores.iter().enumerate() {
-            if let Some(v) = sc {
+            if let Some((v, ann_hash)) = sc {
                 if v.is_finite() {
+                    // Cap dedup set per group/key at 50k entries to bound memory; each distinct
+                    // annotation contributes once per group.
+                    if self.seen_score_anns[i].len() < 50_000
+                        && !self.seen_score_anns[i].insert(*ann_hash)
+                    {
+                        continue;
+                    }
                     self.score_sums[i].0 += *v;
                     self.score_sums[i].1 += 1;
                 }
@@ -413,8 +492,28 @@ impl GroupAccum {
         }
     }
 
-    fn finalize(
-        mut self,
+    fn compute_metrics(&mut self) -> GroupMetrics {
+        self.durations.sort_unstable();
+        let p50 = percentile_sorted(&self.durations, 0.50);
+        let p95 = percentile_sorted(&self.durations, 0.95);
+        let p99 = percentile_sorted(&self.durations, 0.99);
+        let denom = self.count.max(1) as f64;
+        let sum_tokens = self.sum_input_tokens.saturating_add(self.sum_output_tokens);
+        GroupMetrics {
+            error_rate: (self.error_count as f64) / denom,
+            p50_duration_ms: p50,
+            p95_duration_ms: p95,
+            p99_duration_ms: p99,
+            avg_duration_ms: (self.sum_duration_ms as f64) / denom,
+            sum_tokens,
+            avg_tokens: (sum_tokens as f64) / denom,
+            avg_cost_usd: self.sum_cost_usd / denom,
+        }
+    }
+
+    fn into_row(
+        self,
+        metrics: GroupMetrics,
         bucket_start_ms: Option<i64>,
         dim_names: &[String],
         group_vals: Vec<String>,
@@ -424,12 +523,6 @@ impl GroupAccum {
         for (k, v) in dim_names.iter().zip(group_vals.into_iter()) {
             group.insert(k.clone(), v);
         }
-        self.durations.sort_unstable();
-        let p50 = percentile_sorted(&self.durations, 0.50);
-        let p95 = percentile_sorted(&self.durations, 0.95);
-        let p99 = percentile_sorted(&self.durations, 0.99);
-        let denom = self.count.max(1) as f64;
-        let sum_tokens = self.sum_input_tokens.saturating_add(self.sum_output_tokens);
         let mut avg_scores = BTreeMap::new();
         for (k, (sum, cnt)) in score_keys.iter().zip(self.score_sums.into_iter()) {
             if cnt > 0 {
@@ -441,20 +534,31 @@ impl GroupAccum {
             group,
             count: self.count,
             error_count: self.error_count,
-            error_rate: (self.error_count as f64) / denom,
-            p50_duration_ms: p50,
-            p95_duration_ms: p95,
-            p99_duration_ms: p99,
-            avg_duration_ms: (self.sum_duration_ms as f64) / denom,
+            error_rate: metrics.error_rate,
+            p50_duration_ms: metrics.p50_duration_ms,
+            p95_duration_ms: metrics.p95_duration_ms,
+            p99_duration_ms: metrics.p99_duration_ms,
+            avg_duration_ms: metrics.avg_duration_ms,
             sum_input_tokens: self.sum_input_tokens,
             sum_output_tokens: self.sum_output_tokens,
-            sum_tokens,
-            avg_tokens: (sum_tokens as f64) / denom,
+            sum_tokens: metrics.sum_tokens,
+            avg_tokens: metrics.avg_tokens,
             sum_cost_usd: self.sum_cost_usd,
-            avg_cost_usd: self.sum_cost_usd / denom,
+            avg_cost_usd: metrics.avg_cost_usd,
             avg_scores,
         }
     }
+}
+
+struct GroupMetrics {
+    error_rate: f64,
+    p50_duration_ms: i64,
+    p95_duration_ms: i64,
+    p99_duration_ms: i64,
+    avg_duration_ms: f64,
+    sum_tokens: i64,
+    avg_tokens: f64,
+    avg_cost_usd: f64,
 }
 
 fn percentile_sorted(sorted: &[i64], q: f64) -> i64 {
@@ -518,7 +622,9 @@ async fn matched_ordinals_in_run(
     routes: &RoutesSidecar,
     expr: Option<&Expr>,
     parsed_anns: &[crate::search::ParsedAnnotation],
+    cancelled: &AtomicBool,
 ) -> Result<RoaringBitmap> {
+    check_cancelled(cancelled)?;
     let n_rows = cols.start_time_ms.len() as u32;
     let Some(expr) = expr else {
         let mut all = RoaringBitmap::new();
@@ -539,6 +645,7 @@ async fn matched_ordinals_in_run(
         let resolved = Arc::new(eval.resolved);
         let mut maybe_iter = eval.maybe.iter().peekable();
         for rg in &routes.row_groups {
+            check_cancelled(cancelled)?;
             while let Some(&ord) = maybe_iter.peek() {
                 if ord < rg.row_start {
                     maybe_iter.next();
@@ -591,30 +698,44 @@ async fn matched_ordinals_in_run(
     Ok(matched)
 }
 
-/// Build per-ordinal value lookup vectors for each requested `attr.<path>` dimension using FTS v3
-/// dictionary + postings (zero Parquet reads!).
+/// Build sparse per-ordinal value lookup maps ONLY for `matched` ordinals on each requested
+/// `attr.<path>` dimension, fetching all postings in coalesced range reads via `fetch_postings_batch`.
 async fn build_attr_dim_lookups(
     io: &RunIo,
     run: &crate::run::RunRef,
-    n_rows: usize,
+    matched: &RoaringBitmap,
     attr_paths: &[String],
-) -> Result<HashMap<String, Vec<Option<String>>>> {
+    cancelled: &AtomicBool,
+) -> Result<HashMap<String, HashMap<u32, String>>> {
     let mut out = HashMap::with_capacity(attr_paths.len());
-    if attr_paths.is_empty() {
+    if attr_paths.is_empty() || matched.is_empty() {
         return Ok(out);
     }
     let fts = load_fts(io, run).await?;
     for path in attr_paths {
-        let pairs = fts.lookup_attr_value_refs(path, MAX_ATTR_DISTINCT_PER_RUN)?;
-        let mut ord_vals: Vec<Option<String>> = vec![None; n_rows];
-        for (val, pref) in pairs {
-            let bm = fetch_postings_union(io, run, &fts, &[pref]).await?;
+        check_cancelled(cancelled)?;
+        let pairs = fts.lookup_attr_value_refs(path, MAX_ATTR_DICT_SCAN_PER_RUN)?;
+        if pairs.is_empty() {
+            out.insert(path.clone(), HashMap::new());
+            continue;
+        }
+        let refs: Vec<_> = pairs.iter().map(|(_, r)| *r).collect();
+        let bitmaps = fetch_postings_batch(io, run, &fts, &refs).await?;
+        let mut ord_vals: HashMap<u32, String> = HashMap::new();
+        let mut distinct_matched = 0usize;
+        for ((val, _), mut bm) in pairs.into_iter().zip(bitmaps.into_iter()) {
+            bm &= matched;
+            if bm.is_empty() {
+                continue;
+            }
+            distinct_matched += 1;
+            if distinct_matched > MAX_ATTR_DISTINCT_MATCHED_PER_RUN {
+                return Err(KuraError::InvalidInput(format!(
+                    "attr.{path} exceeds {MAX_ATTR_DISTINCT_MATCHED_PER_RUN} distinct matched values in one run; narrow filter before grouping"
+                )));
+            }
             for ord in bm.iter() {
-                if let Some(slot) = ord_vals.get_mut(ord as usize) {
-                    if slot.is_none() {
-                        *slot = Some(val.clone());
-                    }
-                }
+                ord_vals.entry(ord).or_insert_with(|| val.clone());
             }
         }
         out.insert(path.clone(), ord_vals);
@@ -628,7 +749,15 @@ pub(crate) async fn execute_aggregate_query(
     manifest: &Manifest,
     req: &AggregateRequest,
     now_ms: i64,
+    cancelled: &AtomicBool,
 ) -> Result<AggregateResponse> {
+    if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
+        if ws > we {
+            return Err(KuraError::InvalidInput(format!(
+                "window_start_ms ({ws}) must be <= window_end_ms ({we})"
+            )));
+        }
+    }
     if req.group_by.len() > MAX_GROUP_BY_DIMS {
         return Err(KuraError::InvalidInput(format!(
             "group_by accepts at most {MAX_GROUP_BY_DIMS} dimensions"
@@ -664,12 +793,19 @@ pub(crate) async fn execute_aggregate_query(
         dim_names.push(name);
         dims.push(dim);
     }
-    let score_keys_clean: Vec<String> = req
-        .score_keys
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut score_keys_clean: Vec<String> = Vec::with_capacity(req.score_keys.len());
+    for raw_sk in &req.score_keys {
+        let trimmed = raw_sk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_FIELD_NAME_LEN {
+            return Err(KuraError::InvalidInput(format!(
+                "score_keys entry exceeds {MAX_FIELD_NAME_LEN}-byte limit"
+            )));
+        }
+        score_keys_clean.push(trimmed.to_string());
+    }
     let score_keys_lower: Vec<String> = score_keys_clean
         .iter()
         .map(|s| s.to_ascii_lowercase())
@@ -699,27 +835,20 @@ pub(crate) async fn execute_aggregate_query(
         (Vec::new(), None)
     };
 
-    // Prune runs using top-level window + query time bounds (when grain == Spans).
-    // For Traces/Threads, when a window is specified, we only scan runs overlapping the window
-    // (or matching `q`), then filter final rolled-up items by window bounds cleanly.
-    let mut candidate_runs = Vec::new();
+    // Runs that overlap the requested time window and `q`'s time bounds.
+    let mut primary_runs = Vec::new();
+    let mut secondary_runs = Vec::new();
     for run in &manifest.live_runs {
-        if let Some(ws) = req.window_start_ms {
-            if run.max_start_ms < ws {
-                continue;
-            }
+        let in_win = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
+            && req.window_end_ms.map_or(true, |we| run.min_start_ms <= we)
+            && expr
+                .as_ref()
+                .map_or(true, |e| run_may_match_time_bounds(e, run.min_start_ms, run.max_start_ms));
+        if in_win {
+            primary_runs.push(run);
+        } else {
+            secondary_runs.push(run);
         }
-        if let Some(we) = req.window_end_ms {
-            if run.min_start_ms > we {
-                continue;
-            }
-        }
-        if let Some(ref e) = expr {
-            if !run_may_match_time_bounds(e, run.min_start_ms, run.max_start_ms) {
-                continue;
-            }
-        }
-        candidate_runs.push(run);
     }
 
     let mut groups: HashMap<(Option<i64>, Vec<String>), GroupAccum> = HashMap::new();
@@ -727,20 +856,51 @@ pub(crate) async fn execute_aggregate_query(
 
     match req.grain {
         AggregateGrain::Spans => {
-            for run in candidate_runs {
+            for run in primary_runs {
+                check_cancelled(cancelled)?;
                 let cols = load_cols(io, run).await?.ok_or_else(|| {
                     KuraError::InvalidInput(
                         "legacy runs require POST /v1/compact before running aggregates".into(),
                     )
                 })?;
                 let routes = load_routes(io, run).await?;
-                let matched =
-                    matched_ordinals_in_run(io, run, &cols, &routes, expr.as_ref(), &parsed_anns)
-                        .await?;
+                let mut matched = matched_ordinals_in_run(
+                    io,
+                    run,
+                    &cols,
+                    &routes,
+                    expr.as_ref(),
+                    &parsed_anns,
+                    cancelled,
+                )
+                .await?;
                 if matched.is_empty() {
                     continue;
                 }
                 let n_rows = cols.start_time_ms.len();
+                // Narrow `matched` to the span window BEFORE loading attr postings so
+                // `attr.<path>` cardinality only counts spans in the requested window.
+                if req.window_start_ms.is_some() || req.window_end_ms.is_some() {
+                    let mut in_win_bm = RoaringBitmap::new();
+                    for ord in matched.iter() {
+                        let idx = ord as usize;
+                        if idx >= n_rows {
+                            continue;
+                        }
+                        let ts = cols.start_time_ms[idx];
+                        if req.window_start_ms.is_some_and(|ws| ts < ws) {
+                            continue;
+                        }
+                        if req.window_end_ms.is_some_and(|we| ts > we) {
+                            continue;
+                        }
+                        in_win_bm.insert(ord);
+                    }
+                    matched = in_win_bm;
+                    if matched.is_empty() {
+                        continue;
+                    }
+                }
                 let ord_traces = if ann_lookup.is_some() {
                     build_ordinal_traces(&routes, n_rows)
                 } else {
@@ -751,7 +911,8 @@ pub(crate) async fn execute_aggregate_query(
                 } else {
                     Vec::new()
                 };
-                let attr_maps = build_attr_dim_lookups(io, run, n_rows, &attr_paths).await?;
+                let attr_maps =
+                    build_attr_dim_lookups(io, run, &matched, &attr_paths, cancelled).await?;
 
                 let mut score_buf = vec![None; score_keys_lower.len()];
                 for ord in matched.iter() {
@@ -759,24 +920,17 @@ pub(crate) async fn execute_aggregate_query(
                     if idx >= n_rows {
                         continue;
                     }
-                    let ts = cols.start_time_ms[idx];
-                    if let Some(ws) = req.window_start_ms {
-                        if ts < ws {
-                            continue;
-                        }
-                    }
-                    if let Some(we) = req.window_end_ms {
-                        if ts > we {
-                            continue;
-                        }
-                    }
                     spans_scanned += 1;
+                    if spans_scanned & 255 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
                     if spans_scanned > MAX_AGGREGATE_SCAN_SPANS {
                         return Err(KuraError::InvalidInput(format!(
                             "aggregate query exceeded {MAX_AGGREGATE_SCAN_SPANS}-span scan limit; add window_start_ms/window_end_ms or q filter"
                         )));
                     }
 
+                    let ts = cols.start_time_ms[idx];
                     let tid = ord_traces.get(idx).copied().flatten();
                     let th = ord_threads.get(idx).copied().unwrap_or("");
                     let sh = cols.span_hash.get(idx).copied().unwrap_or(0);
@@ -798,8 +952,8 @@ pub(crate) async fn execute_aggregate_query(
                             GroupDim::Name => dict_val_u32(&cols.name_dict, &cols.name_ids, idx),
                             GroupDim::Attr(path) => attr_maps
                                 .get(path)
-                                .and_then(|v| v.get(idx))
-                                .and_then(|o| o.as_deref())
+                                .and_then(|m| m.get(&ord))
+                                .map(String::as_str)
                                 .unwrap_or(""),
                             GroupDim::Label(k) => ann_lookup
                                 .as_ref()
@@ -841,6 +995,64 @@ pub(crate) async fn execute_aggregate_query(
             }
         }
         AggregateGrain::Traces => {
+            // 2-pass entity rollup so results are 100% invariant to run/compaction layout AND
+            // `q` / window selects complete traces (never half-traces!).
+            // Pass 1: identify candidate TraceIds that have at least one span matching `q` and the window.
+            let has_filter = expr.is_some()
+                || req.window_start_ms.is_some()
+                || req.window_end_ms.is_some();
+            let mut candidate_traces: HashSet<TraceId> = HashSet::new();
+            if has_filter {
+                for run in &primary_runs {
+                    check_cancelled(cancelled)?;
+                    let cols = load_cols(io, run).await?.ok_or_else(|| {
+                        KuraError::InvalidInput(
+                            "legacy runs require POST /v1/compact before running aggregates".into(),
+                        )
+                    })?;
+                    let routes = load_routes(io, run).await?;
+                    let matched = matched_ordinals_in_run(
+                        io,
+                        run,
+                        &cols,
+                        &routes,
+                        expr.as_ref(),
+                        &parsed_anns,
+                        cancelled,
+                    )
+                    .await?;
+                    if matched.is_empty() {
+                        continue;
+                    }
+                    let n_rows = cols.start_time_ms.len();
+                    let ord_traces = build_ordinal_traces(&routes, n_rows);
+                    for ord in matched.iter() {
+                        let idx = ord as usize;
+                        if idx >= n_rows {
+                            continue;
+                        }
+                        let ts = cols.start_time_ms[idx];
+                        let end_ms = ts.saturating_add(cols.duration_ms[idx].max(0));
+                        if req.window_start_ms.is_some_and(|ws| end_ms < ws) {
+                            continue;
+                        }
+                        if req.window_end_ms.is_some_and(|we| ts > we) {
+                            continue;
+                        }
+                        if let Some(tid) = ord_traces[idx] {
+                            if !candidate_traces.contains(&tid)
+                                && candidate_traces.len() >= MAX_ENTITY_ROLLUP
+                            {
+                                return Err(KuraError::InvalidInput(format!(
+                                    "aggregate matched more than {MAX_ENTITY_ROLLUP} traces; narrow window_start_ms/window_end_ms or q filter"
+                                )));
+                            }
+                            candidate_traces.insert(tid);
+                        }
+                    }
+                }
+            }
+
             struct TraceRollup {
                 thread_id: String,
                 earliest_ts: i64,
@@ -848,12 +1060,15 @@ pub(crate) async fn execute_aggregate_query(
                 has_root_meta: bool,
                 agent: String,
                 model: String,
+                model_ts: i64,
                 provider: String,
+                provider_ts: i64,
                 tool_name: String,
+                tool_ts: i64,
                 status: String,
                 span_type: String,
                 name: String,
-                attrs: HashMap<String, String>,
+                attrs: HashMap<String, (i64, String)>,
                 has_error: bool,
                 sum_in: i64,
                 sum_out: i64,
@@ -861,25 +1076,53 @@ pub(crate) async fn execute_aggregate_query(
             }
             let mut traces: HashMap<TraceId, TraceRollup> = HashMap::new();
 
-            for run in candidate_runs {
+            // Pass 2: roll up ALL spans of every candidate trace across ALL live runs
+            // (pruned via Bloom `may_contain_trace` when filtering).
+            let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
+                if candidate_traces.is_empty() {
+                    Vec::new()
+                } else {
+                    manifest
+                        .live_runs
+                        .iter()
+                        .filter(|r| candidate_traces.iter().any(|&t| r.may_contain_trace(t)))
+                        .collect()
+                }
+            } else {
+                manifest.live_runs.iter().collect()
+            };
+
+            for run in runs_to_rollup {
+                check_cancelled(cancelled)?;
+                let routes = load_routes(io, run).await?;
+                let mut run_ords = RoaringBitmap::new();
+                if has_filter {
+                    for &tid in &candidate_traces {
+                        if let Ok(pos) = routes.traces.binary_search_by_key(&tid, |(t, _)| *t) {
+                            for &(lo, hi) in &routes.traces[pos].1 {
+                                run_ords.insert_range(lo..hi);
+                            }
+                        }
+                    }
+                    if run_ords.is_empty() {
+                        continue;
+                    }
+                }
                 let cols = load_cols(io, run).await?.ok_or_else(|| {
                     KuraError::InvalidInput(
                         "legacy runs require POST /v1/compact before running aggregates".into(),
                     )
                 })?;
-                let routes = load_routes(io, run).await?;
-                let matched =
-                    matched_ordinals_in_run(io, run, &cols, &routes, expr.as_ref(), &parsed_anns)
-                        .await?;
-                if matched.is_empty() {
-                    continue;
-                }
                 let n_rows = cols.start_time_ms.len();
+                if !has_filter {
+                    run_ords.insert_range(0..(n_rows as u32));
+                }
                 let ord_traces = build_ordinal_traces(&routes, n_rows);
                 let ord_threads = build_ordinal_threads(&routes, n_rows);
-                let attr_maps = build_attr_dim_lookups(io, run, n_rows, &attr_paths).await?;
+                let attr_maps =
+                    build_attr_dim_lookups(io, run, &run_ords, &attr_paths, cancelled).await?;
 
-                for ord in matched.iter() {
+                for ord in run_ords.iter() {
                     let idx = ord as usize;
                     if idx >= n_rows {
                         continue;
@@ -888,9 +1131,17 @@ pub(crate) async fn execute_aggregate_query(
                         continue;
                     };
                     spans_scanned += 1;
+                    if spans_scanned & 255 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
                     if spans_scanned > MAX_AGGREGATE_SCAN_SPANS {
                         return Err(KuraError::InvalidInput(format!(
                             "aggregate query exceeded {MAX_AGGREGATE_SCAN_SPANS}-span scan limit; add window_start_ms/window_end_ms or q filter"
+                        )));
+                    }
+                    if !traces.contains_key(&tid) && traces.len() >= MAX_ENTITY_ROLLUP {
+                        return Err(KuraError::InvalidInput(format!(
+                            "aggregate exceeded {MAX_ENTITY_ROLLUP}-trace rollup limit; narrow window_start_ms/window_end_ms or q filter"
                         )));
                     }
                     let ts = cols.start_time_ms[idx];
@@ -911,9 +1162,12 @@ pub(crate) async fn execute_aggregate_query(
                         latest_end_ms: end_ms,
                         has_root_meta: is_root,
                         agent: agent.to_string(),
-                        model: model.to_string(),
-                        provider: provider.to_string(),
-                        tool_name: tool_name.to_string(),
+                        model: String::new(),
+                        model_ts: i64::MAX,
+                        provider: String::new(),
+                        provider_ts: i64::MAX,
+                        tool_name: String::new(),
+                        tool_ts: i64::MAX,
                         status: status.to_string(),
                         span_type: span_type.to_string(),
                         name: name.to_string(),
@@ -935,19 +1189,37 @@ pub(crate) async fn execute_aggregate_query(
                         entry.span_type = span_type.to_string();
                         entry.name = name.to_string();
                     }
-                    if entry.model.is_empty() && !model.is_empty() {
+                    if !model.is_empty()
+                        && (ts < entry.model_ts
+                            || (ts == entry.model_ts && model < entry.model.as_str()))
+                    {
                         entry.model = model.to_string();
+                        entry.model_ts = ts;
                     }
-                    if entry.provider.is_empty() && !provider.is_empty() {
+                    if !provider.is_empty()
+                        && (ts < entry.provider_ts
+                            || (ts == entry.provider_ts && provider < entry.provider.as_str()))
+                    {
                         entry.provider = provider.to_string();
+                        entry.provider_ts = ts;
                     }
-                    if entry.tool_name.is_empty() && !tool_name.is_empty() {
+                    if !tool_name.is_empty()
+                        && (ts < entry.tool_ts
+                            || (ts == entry.tool_ts && tool_name < entry.tool_name.as_str()))
+                    {
                         entry.tool_name = tool_name.to_string();
+                        entry.tool_ts = ts;
                     }
                     for path in &attr_paths {
-                        if !entry.attrs.contains_key(path) {
-                            if let Some(Some(val)) = attr_maps.get(path).and_then(|v| v.get(idx)) {
-                                entry.attrs.insert(path.clone(), val.clone());
+                        if let Some(val) = attr_maps.get(path).and_then(|m| m.get(&ord)) {
+                            let replace = match entry.attrs.get(path) {
+                                None => true,
+                                Some((prev_ts, prev_val)) => {
+                                    ts < *prev_ts || (ts == *prev_ts && val < prev_val)
+                                }
+                            };
+                            if replace {
+                                entry.attrs.insert(path.clone(), (ts, val.clone()));
                             }
                         }
                     }
@@ -956,9 +1228,15 @@ pub(crate) async fn execute_aggregate_query(
                     if is_error_status(status) {
                         entry.has_error = true;
                     }
-                    entry.sum_in = entry.sum_in.saturating_add(i64::from(cols.input_tokens[idx]));
-                    entry.sum_out = entry.sum_out.saturating_add(i64::from(cols.output_tokens[idx]));
-                    entry.sum_cost += cols.cost_usd[idx];
+                    entry.sum_in = entry
+                        .sum_in
+                        .saturating_add(i64::from(cols.input_tokens[idx]).max(0));
+                    entry.sum_out = entry
+                        .sum_out
+                        .saturating_add(i64::from(cols.output_tokens[idx]).max(0));
+                    if cols.cost_usd[idx].is_finite() {
+                        entry.sum_cost += cols.cost_usd[idx];
+                    }
                 }
             }
 
@@ -990,7 +1268,11 @@ pub(crate) async fn execute_aggregate_query(
                         }
                         GroupDim::SpanType => &tr.span_type,
                         GroupDim::Name => &tr.name,
-                        GroupDim::Attr(path) => tr.attrs.get(path).map(String::as_str).unwrap_or(""),
+                        GroupDim::Attr(path) => tr
+                            .attrs
+                            .get(path)
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or(""),
                         GroupDim::Label(k) => ann_lookup
                             .as_ref()
                             .and_then(|al| al.label_for_trace(tid, &tr.thread_id, k))
@@ -1028,17 +1310,79 @@ pub(crate) async fn execute_aggregate_query(
             }
         }
         AggregateGrain::Threads => {
+            // 2-pass entity rollup so thread totals are 100% invariant to run/compaction layout
+            // AND `q` / window selects complete threads!
+            let has_filter = expr.is_some()
+                || req.window_start_ms.is_some()
+                || req.window_end_ms.is_some();
+            let mut candidate_threads: HashSet<String> = HashSet::new();
+            if has_filter {
+                for run in &primary_runs {
+                    check_cancelled(cancelled)?;
+                    let cols = load_cols(io, run).await?.ok_or_else(|| {
+                        KuraError::InvalidInput(
+                            "legacy runs require POST /v1/compact before running aggregates".into(),
+                        )
+                    })?;
+                    let routes = load_routes(io, run).await?;
+                    let matched = matched_ordinals_in_run(
+                        io,
+                        run,
+                        &cols,
+                        &routes,
+                        expr.as_ref(),
+                        &parsed_anns,
+                        cancelled,
+                    )
+                    .await?;
+                    if matched.is_empty() {
+                        continue;
+                    }
+                    let n_rows = cols.start_time_ms.len();
+                    let ord_threads = build_ordinal_threads(&routes, n_rows);
+                    for ord in matched.iter() {
+                        let idx = ord as usize;
+                        if idx >= n_rows {
+                            continue;
+                        }
+                        let th = ord_threads[idx];
+                        if th.is_empty() {
+                            continue;
+                        }
+                        let ts = cols.start_time_ms[idx];
+                        let end_ms = ts.saturating_add(cols.duration_ms[idx].max(0));
+                        if req.window_start_ms.is_some_and(|ws| end_ms < ws) {
+                            continue;
+                        }
+                        if req.window_end_ms.is_some_and(|we| ts > we) {
+                            continue;
+                        }
+                        if !candidate_threads.contains(th) {
+                            if candidate_threads.len() >= MAX_ENTITY_ROLLUP {
+                                return Err(KuraError::InvalidInput(format!(
+                                    "aggregate matched more than {MAX_ENTITY_ROLLUP} threads; narrow window_start_ms/window_end_ms or q filter"
+                                )));
+                            }
+                            candidate_threads.insert(th.to_string());
+                        }
+                    }
+                }
+            }
+
             struct ThreadRollup {
                 earliest_ts: i64,
                 latest_end_ms: i64,
                 agent: String,
                 model: String,
+                model_ts: i64,
                 provider: String,
+                provider_ts: i64,
                 tool_name: String,
+                tool_ts: i64,
                 last_status: String,
                 span_type: String,
                 name: String,
-                attrs: HashMap<String, String>,
+                attrs: HashMap<String, (i64, String)>,
                 has_error: bool,
                 sum_in: i64,
                 sum_out: i64,
@@ -1047,25 +1391,53 @@ pub(crate) async fn execute_aggregate_query(
             }
             let mut threads: HashMap<String, ThreadRollup> = HashMap::new();
 
-            for run in candidate_runs {
+            let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
+                if candidate_threads.is_empty() {
+                    Vec::new()
+                } else {
+                    manifest
+                        .live_runs
+                        .iter()
+                        .filter(|r| candidate_threads.iter().any(|th| r.may_contain_thread(th)))
+                        .collect()
+                }
+            } else {
+                manifest.live_runs.iter().collect()
+            };
+
+            for run in runs_to_rollup {
+                check_cancelled(cancelled)?;
+                let routes = load_routes(io, run).await?;
+                let mut run_ords = RoaringBitmap::new();
+                if has_filter {
+                    for th in &candidate_threads {
+                        if let Ok(pos) = routes
+                            .threads
+                            .binary_search_by(|(t, _, _)| t.as_str().cmp(th.as_str()))
+                        {
+                            let (_, lo, hi) = &routes.threads[pos];
+                            run_ords.insert_range(*lo..*hi);
+                        }
+                    }
+                    if run_ords.is_empty() {
+                        continue;
+                    }
+                }
                 let cols = load_cols(io, run).await?.ok_or_else(|| {
                     KuraError::InvalidInput(
                         "legacy runs require POST /v1/compact before running aggregates".into(),
                     )
                 })?;
-                let routes = load_routes(io, run).await?;
-                let matched =
-                    matched_ordinals_in_run(io, run, &cols, &routes, expr.as_ref(), &parsed_anns)
-                        .await?;
-                if matched.is_empty() {
-                    continue;
-                }
                 let n_rows = cols.start_time_ms.len();
+                if !has_filter {
+                    run_ords.insert_range(0..(n_rows as u32));
+                }
                 let ord_traces = build_ordinal_traces(&routes, n_rows);
                 let ord_threads = build_ordinal_threads(&routes, n_rows);
-                let attr_maps = build_attr_dim_lookups(io, run, n_rows, &attr_paths).await?;
+                let attr_maps =
+                    build_attr_dim_lookups(io, run, &run_ords, &attr_paths, cancelled).await?;
 
-                for ord in matched.iter() {
+                for ord in run_ords.iter() {
                     let idx = ord as usize;
                     if idx >= n_rows {
                         continue;
@@ -1075,9 +1447,17 @@ pub(crate) async fn execute_aggregate_query(
                         continue;
                     }
                     spans_scanned += 1;
+                    if spans_scanned & 255 == 0 {
+                        check_cancelled(cancelled)?;
+                    }
                     if spans_scanned > MAX_AGGREGATE_SCAN_SPANS {
                         return Err(KuraError::InvalidInput(format!(
                             "aggregate query exceeded {MAX_AGGREGATE_SCAN_SPANS}-span scan limit; add window_start_ms/window_end_ms or q filter"
+                        )));
+                    }
+                    if !threads.contains_key(th) && threads.len() >= MAX_ENTITY_ROLLUP {
+                        return Err(KuraError::InvalidInput(format!(
+                            "aggregate exceeded {MAX_ENTITY_ROLLUP}-thread rollup limit; narrow window_start_ms/window_end_ms or q filter"
                         )));
                     }
                     let ts = cols.start_time_ms[idx];
@@ -1096,9 +1476,12 @@ pub(crate) async fn execute_aggregate_query(
                             earliest_ts: ts,
                             latest_end_ms: end_ms,
                             agent: agent.to_string(),
-                            model: model.to_string(),
-                            provider: provider.to_string(),
-                            tool_name: tool_name.to_string(),
+                            model: String::new(),
+                            model_ts: i64::MAX,
+                            provider: String::new(),
+                            provider_ts: i64::MAX,
+                            tool_name: String::new(),
+                            tool_ts: i64::MAX,
                             last_status: status.to_string(),
                             span_type: span_type.to_string(),
                             name: name.to_string(),
@@ -1112,24 +1495,44 @@ pub(crate) async fn execute_aggregate_query(
                     if ts < entry.earliest_ts {
                         entry.earliest_ts = ts;
                         entry.agent = agent.to_string();
+                        entry.span_type = span_type.to_string();
+                        entry.name = name.to_string();
                     }
                     if end_ms >= entry.latest_end_ms {
                         entry.latest_end_ms = end_ms;
                         entry.last_status = status.to_string();
                     }
-                    if entry.model.is_empty() && !model.is_empty() {
+                    if !model.is_empty()
+                        && (ts < entry.model_ts
+                            || (ts == entry.model_ts && model < entry.model.as_str()))
+                    {
                         entry.model = model.to_string();
+                        entry.model_ts = ts;
                     }
-                    if entry.provider.is_empty() && !provider.is_empty() {
+                    if !provider.is_empty()
+                        && (ts < entry.provider_ts
+                            || (ts == entry.provider_ts && provider < entry.provider.as_str()))
+                    {
                         entry.provider = provider.to_string();
+                        entry.provider_ts = ts;
                     }
-                    if entry.tool_name.is_empty() && !tool_name.is_empty() {
+                    if !tool_name.is_empty()
+                        && (ts < entry.tool_ts
+                            || (ts == entry.tool_ts && tool_name < entry.tool_name.as_str()))
+                    {
                         entry.tool_name = tool_name.to_string();
+                        entry.tool_ts = ts;
                     }
                     for path in &attr_paths {
-                        if !entry.attrs.contains_key(path) {
-                            if let Some(Some(val)) = attr_maps.get(path).and_then(|v| v.get(idx)) {
-                                entry.attrs.insert(path.clone(), val.clone());
+                        if let Some(val) = attr_maps.get(path).and_then(|m| m.get(&ord)) {
+                            let replace = match entry.attrs.get(path) {
+                                None => true,
+                                Some((prev_ts, prev_val)) => {
+                                    ts < *prev_ts || (ts == *prev_ts && val < prev_val)
+                                }
+                            };
+                            if replace {
+                                entry.attrs.insert(path.clone(), (ts, val.clone()));
                             }
                         }
                     }
@@ -1139,9 +1542,15 @@ pub(crate) async fn execute_aggregate_query(
                     if let Some(tid) = ord_traces[idx] {
                         entry.trace_ids.insert(tid);
                     }
-                    entry.sum_in = entry.sum_in.saturating_add(i64::from(cols.input_tokens[idx]));
-                    entry.sum_out = entry.sum_out.saturating_add(i64::from(cols.output_tokens[idx]));
-                    entry.sum_cost += cols.cost_usd[idx];
+                    entry.sum_in = entry
+                        .sum_in
+                        .saturating_add(i64::from(cols.input_tokens[idx]).max(0));
+                    entry.sum_out = entry
+                        .sum_out
+                        .saturating_add(i64::from(cols.output_tokens[idx]).max(0));
+                    if cols.cost_usd[idx].is_finite() {
+                        entry.sum_cost += cols.cost_usd[idx];
+                    }
                 }
             }
 
@@ -1167,7 +1576,11 @@ pub(crate) async fn execute_aggregate_query(
                         GroupDim::Status => &th.last_status,
                         GroupDim::SpanType => &th.span_type,
                         GroupDim::Name => &th.name,
-                        GroupDim::Attr(path) => th.attrs.get(path).map(String::as_str).unwrap_or(""),
+                        GroupDim::Attr(path) => th
+                            .attrs
+                            .get(path)
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or(""),
                         GroupDim::Label(k) => ann_lookup
                             .as_ref()
                             .and_then(|al| al.label_for_thread(&thread_id, &th.trace_ids, k))
@@ -1206,48 +1619,61 @@ pub(crate) async fn execute_aggregate_query(
         }
     }
 
+    let _ = secondary_runs;
+    let total_groups = groups.len();
     let mut total_items = 0u64;
-    let mut rows: Vec<AggregateBucketRow> = Vec::with_capacity(groups.len());
-    for ((bkt, vals), acc) in groups {
+    let mut ranked: Vec<(Option<i64>, Vec<String>, GroupAccum, GroupMetrics)> =
+        Vec::with_capacity(total_groups);
+    for ((bkt, vals), mut acc) in groups {
         total_items = total_items.saturating_add(acc.count);
-        rows.push(acc.finalize(bkt, &dim_names, vals, &score_keys_clean));
+        let m = acc.compute_metrics();
+        ranked.push((bkt, vals, acc, m));
     }
 
-    rows.sort_by(|a, b| match sort_by {
+    // Sort and truncate to `limit` BEFORE cloning dimension/score key names into `BTreeMap`s.
+    ranked.sort_by(|a, b| match sort_by {
         SortBy::BucketStartMs => a
-            .bucket_start_ms
-            .cmp(&b.bucket_start_ms)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.group.cmp(&b.group)),
+            .0
+            .cmp(&b.0)
+            .then_with(|| b.2.count.cmp(&a.2.count))
+            .then_with(|| a.1.cmp(&b.1)),
         SortBy::Count => b
+            .2
             .count
-            .cmp(&a.count)
-            .then_with(|| a.bucket_start_ms.cmp(&b.bucket_start_ms))
-            .then_with(|| a.group.cmp(&b.group)),
+            .cmp(&a.2.count)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1)),
         SortBy::ErrorRate => b
+            .3
             .error_rate
-            .total_cmp(&a.error_rate)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.group.cmp(&b.group)),
+            .total_cmp(&a.3.error_rate)
+            .then_with(|| b.2.count.cmp(&a.2.count))
+            .then_with(|| a.1.cmp(&b.1)),
         SortBy::P95DurationMs => b
+            .3
             .p95_duration_ms
-            .cmp(&a.p95_duration_ms)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.group.cmp(&b.group)),
+            .cmp(&a.3.p95_duration_ms)
+            .then_with(|| b.2.count.cmp(&a.2.count))
+            .then_with(|| a.1.cmp(&b.1)),
         SortBy::SumCostUsd => b
+            .2
             .sum_cost_usd
-            .total_cmp(&a.sum_cost_usd)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.group.cmp(&b.group)),
+            .total_cmp(&a.2.sum_cost_usd)
+            .then_with(|| b.2.count.cmp(&a.2.count))
+            .then_with(|| a.1.cmp(&b.1)),
         SortBy::SumTokens => b
+            .3
             .sum_tokens
-            .cmp(&a.sum_tokens)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.group.cmp(&b.group)),
+            .cmp(&a.3.sum_tokens)
+            .then_with(|| b.2.count.cmp(&a.2.count))
+            .then_with(|| a.1.cmp(&b.1)),
     });
+    ranked.truncate(limit);
 
-    let total_groups = rows.len();
-    rows.truncate(limit);
+    let rows: Vec<AggregateBucketRow> = ranked
+        .into_iter()
+        .map(|(bkt, vals, acc, m)| acc.into_row(m, bkt, &dim_names, vals, &score_keys_clean))
+        .collect();
 
     Ok(AggregateResponse {
         grain: req.grain,

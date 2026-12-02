@@ -1543,8 +1543,15 @@ impl Catalog {
                 }
             }
             let mut next_anns = Vec::new();
+            let mut inserted_new_anns = false;
             for ann in &gate.manifest.annotation_runs {
                 if replace_anns.contains(ann.id.as_str()) {
+                    if !inserted_new_anns {
+                        // Preserve original manifest order so compacted older annotations stay
+                        // BEFORE any concurrent newer batches appended later (same-ms tie-break).
+                        next_anns.extend(new_anns.iter().cloned());
+                        inserted_new_anns = true;
+                    }
                     retired_keys.push(ann.object_key.clone());
                     // Persist retired `.kannot` objects in `CURRENT.retired_runs` so restarts
                     // and failovers never leak deleted/compacted annotation files!
@@ -1559,7 +1566,9 @@ impl Catalog {
                     next_anns.push(ann.clone());
                 }
             }
-            next_anns.extend(new_anns.iter().cloned());
+            if !inserted_new_anns {
+                next_anns.extend(new_anns.iter().cloned());
+            }
 
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
@@ -1651,16 +1660,26 @@ impl Catalog {
         ))
     }
 
-    /// Immediately invalidate local RAM/NVMe caches for revoked object keys and physically delete
-    /// any keys that have no active local reader or range pins. Returns `(purged_now, still_pending)`.
+    /// Immediately invalidate local RAM/NVMe caches for revoked object keys (plus any still-unreclaimed
+    /// retired copies from earlier compactions) and physically delete every key that has no active local
+    /// reader or range pins. Returns `(purged_now, still_pending)`.
     pub(crate) async fn reclaim_revoked_immediately(&self, keys: &[String]) -> (usize, usize) {
-        for key in keys {
+        let target_set: HashSet<String> = {
+            let mut s: HashSet<String> = keys.iter().cloned().collect();
+            let state = self.retirement.lock().unwrap();
+            for batch in &state.retired {
+                for k in &batch.keys {
+                    s.insert(k.clone());
+                }
+            }
+            s
+        };
+        for key in &target_set {
             self.io.invalidate_key(key);
         }
-        if self.read_only || self.is_fenced_out() || keys.is_empty() {
-            return (0, keys.len());
+        if self.read_only || self.is_fenced_out() || target_set.is_empty() {
+            return (0, target_set.len());
         }
-        let target_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
         let deletable: Vec<String> = {
             let mut state = self.retirement.lock().unwrap();
             state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
@@ -1673,7 +1692,7 @@ impl Catalog {
                     continue;
                 }
                 for k in &batch.keys {
-                    if target_set.contains(k.as_str())
+                    if target_set.contains(k)
                         && state.retired_object_pins.get(k).copied().unwrap_or(0) == 0
                         && !state.deleting_keys.contains(k)
                     {
@@ -1711,7 +1730,7 @@ impl Catalog {
             }
         }
         let purged = confirmed.len();
-        let pending = keys.len().saturating_sub(purged);
+        let pending = target_set.len().saturating_sub(purged);
         (purged, pending)
     }
 
@@ -1780,7 +1799,7 @@ impl Catalog {
 const ANNOT_V1_MAGIC: &[u8; 8] = b"KRAN\x00\x01\x00\x00";
 const ANNOT_V2_MAGIC: &[u8; 8] = b"KRAN\x00\x02\x00\x00";
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LegacyAnnotationV1 {
     id: String,
     trace_id: String,
@@ -1794,10 +1813,36 @@ struct LegacyAnnotationV1 {
 }
 
 pub(crate) fn encode_annotations_zstd(anns: &[Annotation], zstd_level: i32) -> Result<Bytes> {
-    let payload = bincode::serialize(anns)
-        .map_err(|e| KuraError::Internal(format!("annotations bincode encode: {e}")))?;
-    let mut framed = Vec::with_capacity(ANNOT_V2_MAGIC.len() + payload.len());
-    framed.extend_from_slice(ANNOT_V2_MAGIC);
+    // Emit v1 format whenever all annotations in the batch are trace/span-targeted (no thread_id)
+    // so older replicas can keep reading trace-only batches seamlessly during rolling upgrades.
+    let all_v1_compatible = anns
+        .iter()
+        .all(|a| a.trace_id.is_some() && a.thread_id.is_none());
+    let (magic, payload) = if all_v1_compatible {
+        let v1: Vec<LegacyAnnotationV1> = anns
+            .iter()
+            .map(|a| LegacyAnnotationV1 {
+                id: a.id.clone(),
+                trace_id: a.trace_id.clone().unwrap_or_default(),
+                span_id: a.span_id.clone(),
+                key: a.key.clone(),
+                score: a.score,
+                label: a.label.clone(),
+                comment: a.comment.clone(),
+                source: a.source.clone(),
+                created_at_ms: a.created_at_ms,
+            })
+            .collect();
+        let p = bincode::serialize(&v1)
+            .map_err(|e| KuraError::Internal(format!("annotations v1 bincode encode: {e}")))?;
+        (ANNOT_V1_MAGIC, p)
+    } else {
+        let p = bincode::serialize(anns)
+            .map_err(|e| KuraError::Internal(format!("annotations v2 bincode encode: {e}")))?;
+        (ANNOT_V2_MAGIC, p)
+    };
+    let mut framed = Vec::with_capacity(magic.len() + payload.len());
+    framed.extend_from_slice(magic);
     framed.extend_from_slice(&payload);
     let compressed = zstd::bulk::compress(&framed, zstd_level)
         .map_err(|e| KuraError::Internal(format!("annotations zstd encode: {e}")))?;

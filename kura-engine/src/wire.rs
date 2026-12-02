@@ -290,6 +290,11 @@ impl MappedAttrs {
             }
             "gen_ai.usage.cost_usd" | "gen_ai.cost.usd" | "cost_usd" => {
                 if let Some(v) = as_f64() {
+                    if !v.is_finite() {
+                        return Err(KuraError::InvalidInput(format!(
+                            "cost_usd must be finite, got {v}"
+                        )));
+                    }
                     self.cost_usd = v;
                 }
             }

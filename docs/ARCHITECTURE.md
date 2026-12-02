@@ -27,13 +27,15 @@ POST /v1/admin/gc               Runs retention expiry + fenced orphan GC over ru
 POST /v1/admin/retention        Content-aware retention (optional keep_errors / keep_annotated; requires admin auth off loopback)
 POST /v1/admin/delete           Targeted GDPR/PII erasure by trace_id, thread_id, or attr_path+attr_value (AND semantics; immediate revocation + cache purge)
 POST /v1/search                 Complex text + metadata + score search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y, score.x:<0.5, label.k:v)
+POST /v1/aggregate              Sidecar-only grouped & time-bucketed analytics (grain=spans|traces|threads, bucket, group_by incl. attr.* and label.*, p50/p95/p99, error_rate, cost/tokens, avg_scores; auth off loopback)
 GET  /v1/tail?q=...             Live Server-Sent Events (SSE) tail of newly committed spans filtered by any /v1/search expression (`span` + `gap` + keepalive; auth-protected off loopback)
 POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
-POST /v1/threads/query          Zero-Parquet session frustration queries (min_repeated_prompts across turns, ended_after_error, min_traces)
+POST /v1/threads/query          Zero-Parquet session frustration & thread-annotation queries (min_repeated_prompts across turns, ended_after_error, min_traces, score_filter)
 POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas)
-GET|POST /v1/annotations        List or append late evaluator scores/labels/comments (stored in immutable compacted .kannot objects)
-POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes)
-POST /mcp                       Built-in MCP JSON-RPC 2.0 server (9 tools; also available via `--mcp-stdio`)
+GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late evaluator scores/labels/comments on traces, spans, or threads (stored in immutable compacted .kannot objects; auth off loopback)
+GET|HEAD /v1/annotations.parquet Cached Zstd Parquet snapshot of effective live annotations with strong ETag + If-Match/Range support for DuckDB's `kura_annotations` view (auth off loopback)
+POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes; auth off loopback)
+POST /mcp                       Built-in MCP JSON-RPC 2.0 server (10 tools including `kura_aggregate`; also available via `--mcp-stdio`)
 GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
 GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
 GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)
@@ -42,7 +44,7 @@ GET  /v1/search/count-by-agent?q=errwatchdogx → [{"agent","match_count"}]
 GET  /v1/search/spans?q=...&limit=50          → {"total_matches","by_agent","hits":[...]} with centered text snippets
 GET  /v1/runs                   JSON list of live runs in CURRENT (with http_path, s3_uri, local_path)
 GET  /v1/runs/{id}.parquet      Cached HTTP Range endpoint (206 Partial Content / HEAD) for DuckDB & Polars
-GET  /v1/duckdb/view.sql        Ready-to-run DuckDB CREATE OR REPLACE VIEW SQL over live CURRENT runs (?source=http|s3|local)
+GET  /v1/duckdb/view.sql        Ready-to-run DuckDB CREATE OR REPLACE VIEW SQL for `kura_spans`, `kura_traces`, `kura_threads` (plus `kura_annotations` when `?source=http`) over live CURRENT runs (?source=http|s3|local)
 GET  /                          Zero-dependency embedded debug explorer UI
 GET  /metrics                   Prometheus text exposition metrics
 GET  /v1/readyz | /v1/stats     Readiness probe (503 if fenced out) and live storage/cache/manifest stats
@@ -75,7 +77,8 @@ let report = kura.compact_all().await?;                         // atomic CURREN
      - **`filter`** (Zstd-compressed): covering metadata index grouped by `(agent, status)` sorted by `(start_time_ms DESC, span_id ASC)` with per-group `(min_start_ms, max_start_ms)` summaries. Cold Query (b) reads only the tiny `filter` extent (**1 S3 GET, ~25–45 ms, 0 wide bytes**).
      - **`fts`** (`KRFT` v3 split-fetch): `[dict_zstd | postings_blob]`. One sorted `fst::Map` keyed by `[field_byte][term]` (`p` prompt, `c` completion, `t` tool, `a` JSON `path=value`) storing lowercase alphanumeric tokens + compound identifiers (`rate_limit_exceeded`, `claude-opus-4-6`), pointing to exact `(offset, len)` ranges inside `postings_blob`. Cold queries download only the compact dictionary plus the matching Roaring bitmaps!
      - **`cols`** (`KRCL` v2, Zstd-compressed, backward-compatible with v1): row-aligned narrow metadata (`agent`, `status`, `model`, `provider`, `tool_name`, `span_type`, `name`, `start_time_ms`, `duration_ms`, tokens, `cost_usd`, `tool_io_hash`, `prompt_hash`, plus `span_hash`, `parent_hash`, and `turn_index`) for zero-Parquet combined search (`POST /v1/search`) and tree/loop/session queries (`POST /v1/traces/query`, `/v1/threads/query`).
-   - **Immutable `.kannot` annotation logs (`annotations/{ulid}.kannot`):** Late evaluator scores, labels, and comments live outside `.krun` Parquet files, referenced in `CURRENT` (v2 manifest) and automatically compacted with latest-wins deduplication so 100k+ score writes keep `CURRENT` O(1).
+   - **Immutable `.kannot` annotation logs (`annotations/{ulid}.kannot`):** Late evaluator scores, labels, and comments (targeting a trace, span, or whole `thread_id`) live outside `.krun` Parquet files, referenced in `CURRENT` (v2 manifest) and automatically compacted with latest-wins deduplication so 100k+ score writes keep `CURRENT` O(1). Trace-only batches remain v1-compatible (`KRAN\x00\x01\x00\x00`) for zero-downtime rolling upgrades; thread-targeted batches use `KRAN\x00\x02\x00\x00`.
+   - **Read-query concurrency & timeout guardrails:** All heavy read/search/aggregate/export/pattern queries run behind a bounded `query_sem` (`--max-concurrent-queries`, default `8`, returning `429 Too Many Requests` + `Retry-After: 1` when saturated) and a cooperative deadline (`--query-timeout-secs`, default `30`, returning `504 Gateway Timeout` and cancelling aggregate scan loops), isolated from `/v1/tail` and cached `/v1/annotations.parquet` Range reads.
 3. **Immutable byte-bounded RAM (+ optional NVMe) range cache:**
    - `RunIo` caches `(object_key, offset, len)` byte slices in a byte-weighted `moka` cache. Because object keys are immutable ULIDs, **warm queries issue 0 S3 GETs and 0 S3 HEADs** (eliminating DuckDB's 48–61 ms `HEAD` floor).
    - Freshly committed WAL objects are admitted write-through into the local cache on commit, so OTLP freshness read-back hits RAM with 0 S3 GETs.

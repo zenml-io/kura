@@ -413,14 +413,20 @@ pub(crate) async fn execute_trace_pattern_query(
         || req.min_handoff_depth.is_some()
         || req.open.is_some();
 
+    if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
+        if ws > we {
+            return Err(KuraError::InvalidInput(format!(
+                "window_start_ms ({ws}) must be <= window_end_ms ({we})"
+            )));
+        }
+    }
     let eff_anns = effective_annotations(annotations);
     let mut ann_by_trace: HashMap<String, Vec<Annotation>> = HashMap::new();
     let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
     for a in eff_anns {
         if let Some(ref tid) = a.trace_id {
-            ann_by_trace.entry(tid.clone()).or_default().push(a.clone());
-        }
-        if let Some(ref th) = a.thread_id {
+            ann_by_trace.entry(tid.clone()).or_default().push(a);
+        } else if let Some(ref th) = a.thread_id {
             ann_by_thread.entry(th.clone()).or_default().push(a);
         }
     }
@@ -885,6 +891,13 @@ pub(crate) async fn execute_thread_pattern_query(
     annotations: &[Annotation],
     req: &ThreadPatternQuery,
 ) -> Result<ThreadPatternResponse> {
+    if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
+        if ws > we {
+            return Err(KuraError::InvalidInput(format!(
+                "window_start_ms ({ws}) must be <= window_end_ms ({we})"
+            )));
+        }
+    }
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
@@ -894,13 +907,12 @@ pub(crate) async fn execute_thread_pattern_query(
     let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
     let mut ann_by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
     for a in eff_anns {
-        if let Some(ref th) = a.thread_id {
-            ann_by_thread.entry(th.clone()).or_default().push(a.clone());
-        }
         if let Some(ref tid_s) = a.trace_id {
             if let Ok(tid) = TraceId::parse(tid_s) {
                 ann_by_trace.entry(tid).or_default().push(a);
             }
+        } else if let Some(ref th) = a.thread_id {
+            ann_by_thread.entry(th.clone()).or_default().push(a);
         }
     }
 

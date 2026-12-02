@@ -497,25 +497,29 @@ impl Parser {
 
     fn parse_word_clause(&self, word: &str) -> Result<Expr> {
         let lower_prefix = word.get(..6).unwrap_or("");
-        let split = if lower_prefix.eq_ignore_ascii_case("score.")
-            || lower_prefix.eq_ignore_ascii_case("label.")
-        {
-            // Allow colon-namespaced annotation keys like `label.swarm:user_frustrated:yes`
-            // or `score.swarm:user_frustrated:>0.8` by splitting on the last unquoted colon.
-            let mut in_quotes = false;
-            let mut last_colon = None;
-            for (idx, b) in word.bytes().enumerate() {
-                if b == b'"' {
-                    in_quotes = !in_quotes;
-                } else if b == b':' && !in_quotes {
-                    last_colon = Some(idx);
-                }
+        let is_annot_prefixed = lower_prefix.eq_ignore_ascii_case("score.")
+            || lower_prefix.eq_ignore_ascii_case("label.");
+        let split = if is_annot_prefixed {
+            // Allow colon-namespaced annotation keys (`label.swarm:user_frustrated:yes`,
+            // `score.swarm:user_frustrated:>0.8`) AND quoted values containing colons
+            // (`label.category:"billing:refund"`):
+            // - If value is quoted (ends with `"`), split at the `:"` boundary.
+            // - Otherwise split at the last colon.
+            if word.ends_with('"') {
+                word.find(":\"")
+                    .map(|idx| (&word[..idx], &word[idx + 1..]))
+            } else {
+                word.rfind(':').map(|idx| (&word[..idx], &word[idx + 1..]))
             }
-            last_colon.map(|idx| (&word[..idx], &word[idx + 1..]))
         } else {
             word.split_once(':')
         };
         if let Some((field_raw, val_raw)) = split {
+            if val_raw.is_empty() && is_annot_prefixed {
+                return Err(KuraError::InvalidInput(format!(
+                    "missing value after ':' in '{word}'"
+                )));
+            }
             if !val_raw.is_empty() {
                 let field_lower = field_raw.to_ascii_lowercase();
                 let (val, was_quoted) = unquote_if_wrapped(val_raw);
@@ -1198,13 +1202,12 @@ fn eval_annotation_predicate(
         }
         if let (Some(tid), Some(sh)) = (a.trace_id, a.span_hash) {
             span_specific.entry(tid).or_default().insert(sh);
-        } else {
-            if let Some(tid) = a.trace_id {
-                trace_wide.insert(tid);
-            }
-            if let Some(ref th) = a.thread_id {
-                thread_wide.insert(th.as_str());
-            }
+        } else if let Some(tid) = a.trace_id {
+            // Most-specific scope wins: a trace annotation carrying `thread_id` as metadata
+            // must NOT leak onto unrelated traces in that thread.
+            trace_wide.insert(tid);
+        } else if let Some(ref th) = a.thread_id {
+            thread_wide.insert(th.as_str());
         }
     }
     for tid in &trace_wide {

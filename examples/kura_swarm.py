@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -131,11 +132,15 @@ def run_swarm(
     workers: int,
     model: str,
     source: str,
+    admin_token: str | None = None,
 ) -> dict[str, Any]:
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     api_base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    kura_headers: dict[str, str] = {}
+    if admin_token:
+        kura_headers["Authorization"] = f"Bearer {admin_token}"
 
-    with httpx.Client(timeout=30.0) as client:
+    with httpx.Client(timeout=30.0, headers=kura_headers) as client:
         threads_resp = client.get(f"{base_url}/v1/threads", params={"limit": limit})
         threads_resp.raise_for_status()
         threads = threads_resp.json()
@@ -152,6 +157,23 @@ def run_swarm(
         with ThreadPoolExecutor(max_workers=max(1, min(workers, 16))) as pool:
             results = list(pool.map(_classify_one, threads))
 
+        # One deterministic content-hashed batch idempotency key covering every classified thread
+        # + its latest timestamp so re-running with a larger `--limit` or new turns NEVER drops
+        # new labels, while retrying the exact same batch stays idempotent.
+        fingerprint_rows = sorted(
+            (
+                r.thread_id,
+                next((t.get("last_start_ms") for t in threads if t["thread_id"] == r.thread_id), 0),
+                r.label,
+                round(r.score, 4),
+            )
+            for r in results
+        )
+        batch_digest = hashlib.sha256(
+            json.dumps([source, key, fingerprint_rows], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:24]
+        batch_idempotency_key = f"{source}:{batch_digest}"
+
         payload = [
             {
                 "thread_id": r.thread_id,
@@ -160,7 +182,7 @@ def run_swarm(
                 "score": r.score,
                 "comment": r.comment,
                 "source": source,
-                "idempotency_key": f"{source}:{key}:{r.thread_id}",
+                "idempotency_key": batch_idempotency_key,
             }
             for r in results
         ]
@@ -182,6 +204,7 @@ def run_swarm(
         return {
             "mode": "openai" if api_key else "heuristic",
             "threads_classified": len(results),
+            "replayed_idempotent_batch": receipt.get("annotations_added", 0) == 0,
             "annotation_receipt": receipt,
             "aggregate": agg_resp.json(),
         }
@@ -190,6 +213,11 @@ def run_swarm(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run an external swarm classifier over Kura threads.")
     parser.add_argument("--kura-url", default="http://127.0.0.1:18095", help="Base URL of running Kura server.")
+    parser.add_argument(
+        "--admin-token",
+        default=os.environ.get("KURA_ADMIN_TOKEN", ""),
+        help="Optional bearer token when Kura runs with --admin-token / KURA_ADMIN_TOKEN.",
+    )
     parser.add_argument("--key", default="swarm:user_frustrated", help="Annotation key to write.")
     parser.add_argument(
         "--criterion",
@@ -210,6 +238,7 @@ def main() -> int:
         workers=args.workers,
         model=args.model,
         source=args.source,
+        admin_token=args.admin_token.strip() or None,
     )
     print(json.dumps(summary, indent=2))
     return 0

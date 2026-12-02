@@ -626,7 +626,7 @@ impl FtsIndex {
             }
             if out.len() >= max_distinct {
                 return Err(KuraError::InvalidInput(format!(
-                    "attr.{path_lower} exceeds {max_distinct} distinct values in one run; narrow filter before grouping"
+                    "attr.{path_lower} exceeds {max_distinct} distinct dictionary values in one run; use a lower-cardinality dimension or DuckDB"
                 )));
             }
             let val_bytes = &term_bytes[prefix.len()..];
@@ -835,6 +835,85 @@ pub(crate) async fn fetch_postings_union(
     }
     fts.validate_bitmap_bounds(&acc)?;
     Ok(acc)
+}
+
+/// Resolve a slice of `PostingRef`s into individual `RoaringBitmap`s (one per ref) using
+/// coalesced remote byte windows so high-fanout lookups like `group_by: ["attr.<path>"]`
+/// execute in 1–2 S3 range reads instead of N sequential requests.
+pub(crate) async fn fetch_postings_batch(
+    io: &RunIo,
+    run: &RunRef,
+    fts: &FtsIndex,
+    refs: &[PostingRef],
+) -> Result<Vec<RoaringBitmap>> {
+    if refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if fts.inline_postings.is_some() {
+        let mut out = Vec::with_capacity(refs.len());
+        for &r in refs {
+            out.push(fts.decode_inline_refs(&[r])?);
+        }
+        return Ok(out);
+    }
+
+    let mut out = vec![RoaringBitmap::new(); refs.len()];
+    let mut items: Vec<(u32, u32, usize)> = Vec::with_capacity(refs.len());
+    for (idx, &r) in refs.iter().enumerate() {
+        if let PostingRef::Remote { offset, len } = r {
+            if len > 0 {
+                items.push((offset, len, idx));
+            }
+        }
+    }
+    if items.is_empty() {
+        return Ok(out);
+    }
+    items.sort_unstable_by_key(|&(off, len, _)| (off, len));
+
+    const MAX_GAP: u32 = 4_096;
+    const MAX_WIN: u32 = 2 * 1024 * 1024;
+    let mut windows: Vec<(u32, u32, Vec<(u32, u32, usize)>)> = Vec::new();
+    for (off, len, idx) in items {
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| KuraError::CorruptData("fts posting byte range overflow".into()))?;
+        if let Some(last) = windows.last_mut() {
+            if off >= last.1
+                && off.saturating_sub(last.1) <= MAX_GAP
+                && end.saturating_sub(last.0) <= MAX_WIN
+            {
+                last.1 = end;
+                last.2.push((off, len, idx));
+                continue;
+            }
+        }
+        windows.push((off, end, vec![(off, len, idx)]));
+    }
+
+    let blob_base = run.fts.offset + u64::from(run.fts_dict_len);
+    for (win_start, win_end, win_items) in windows {
+        let win_len = u64::from(win_end - win_start);
+        let bytes = io
+            .get_range_cached(&run.object_key, blob_base + u64::from(win_start), win_len)
+            .await?;
+        for (off, len, idx) in win_items {
+            let s = (off - win_start) as usize;
+            let e = s + (len as usize);
+            if e > bytes.len() {
+                return Err(KuraError::CorruptData(format!(
+                    "fts posting slice [{s}..{e}) out of bounds for window {}",
+                    bytes.len()
+                )));
+            }
+            let bm = RoaringBitmap::deserialize_from(&bytes[s..e]).map_err(|err| {
+                KuraError::CorruptData(format!("fts v3 roaring decode failed: {err}"))
+            })?;
+            fts.validate_bitmap_bounds(&bm)?;
+            out[idx] = bm;
+        }
+    }
+    Ok(out)
 }
 
 /// Evaluate an exact substring match (`can_use_fast_fts`) against an `FtsIndex`, fetching only

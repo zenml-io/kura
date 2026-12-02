@@ -65,12 +65,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_aggregate",
-            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads directly from Kura sidecars without reading Parquet. Use this for rollups, trends, and swarm classifier label breakdowns instead of fetching raw traces.",
+            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads directly from Kura sidecars without reading Parquet. For traces and threads grains, `q` and window bounds select complete entities (all spans of each matching trace/thread are rolled up, invariant to compaction) and bucket assignment uses each entity's earliest start timestamp.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "q": { "type": "string", "description": "Optional Kura search query to filter matching spans first." },
+                    "q": { "type": "string", "description": "Optional Kura search query to filter matching spans (or select matching traces/threads)." },
                     "window_start_ms": { "type": "integer" },
                     "window_end_ms": { "type": "integer" },
                     "grain": { "type": "string", "enum": ["spans", "traces", "threads"], "default": "spans" },
@@ -90,7 +90,7 @@ fn tool_definitions() -> Value {
                         "enum": ["count", "error_rate", "p95_duration_ms", "sum_cost_usd", "sum_tokens", "bucket_start_ms"],
                         "description": "Sort metric (defaults to bucket_start_ms when bucket is set, otherwise count)."
                     },
-                    "limit": { "type": "integer", "default": 50 }
+                    "limit": { "type": "integer", "default": 100 }
                 }
             }
         },
@@ -248,7 +248,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_duckdb_view_sql",
-            "description": "Return ready-to-run DuckDB CREATE OR REPLACE VIEW statements for kura_spans, kura_traces, kura_threads, and kura_annotations over the exact live Parquet-polyglot .krun files and /v1/annotations.parquet in CURRENT.",
+            "description": "Return ready-to-run DuckDB CREATE OR REPLACE VIEW statements for kura_spans, kura_traces, and kura_threads (plus kura_annotations backed by /v1/annotations.parquet when source=http) over the exact live Parquet-polyglot .krun files in CURRENT.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

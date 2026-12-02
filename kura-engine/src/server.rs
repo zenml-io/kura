@@ -497,8 +497,10 @@ async fn handle_complex_search(
 
 async fn handle_aggregate(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(req): Json<AggregateRequest>,
 ) -> std::result::Result<impl IntoResponse, Response> {
+    verify_admin_auth(&state, &headers)?;
     let resp = state.engine.aggregate(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
@@ -727,8 +729,12 @@ enum AnnotationPayload {
 
 async fn handle_add_annotations(
     State(state): State<ServerState>,
-    Json(payload): Json<AnnotationPayload>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
+    verify_admin_auth(&state, &headers)?;
+    let payload: AnnotationPayload = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid annotation payload: {e}")).into_response())?;
     let inputs = match payload {
         AnnotationPayload::One(one) => vec![one],
         AnnotationPayload::Many(many) => many,
@@ -753,8 +759,10 @@ struct ListAnnotationsParams {
 
 async fn handle_list_annotations(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Query(params): Query<ListAnnotationsParams>,
 ) -> std::result::Result<impl IntoResponse, Response> {
+    verify_admin_auth(&state, &headers)?;
     let anns = state
         .engine
         .list_annotations(
@@ -769,29 +777,49 @@ async fn handle_list_annotations(
 
 async fn handle_head_annotations_parquet(
     State(state): State<ServerState>,
+    headers: HeaderMap,
 ) -> std::result::Result<Response, Response> {
-    let bytes = state
+    verify_admin_auth(&state, &headers)?;
+    let (bytes, etag_id) = state
         .engine
-        .export_annotations_parquet()
+        .cached_annotations_parquet()
         .await
         .map_err(map_err)?;
-    let etag = format!("ann-{:08x}", crc32fast::hash(&bytes));
-    let headers = run_common_headers(&etag, bytes.len() as u64);
-    Ok((StatusCode::OK, headers, Body::empty()).into_response())
+    let h = run_common_headers(&etag_id, bytes.len() as u64);
+    Ok((StatusCode::OK, h, Body::empty()).into_response())
 }
 
 async fn handle_annotations_parquet(
     State(state): State<ServerState>,
     req_headers: HeaderMap,
 ) -> std::result::Result<Response, Response> {
-    let bytes = state
+    verify_admin_auth(&state, &req_headers)?;
+    let (bytes, etag_id) = state
         .engine
-        .export_annotations_parquet()
+        .cached_annotations_parquet()
         .await
         .map_err(map_err)?;
     let total = bytes.len() as u64;
-    let etag_id = format!("ann-{:08x}", crc32fast::hash(&bytes));
     let expected_etag = format!("\"{etag_id}\"");
+
+    // Honor RFC 9110 `If-Match` (used by DuckDB 2.0.1 httpfs across HEAD -> Range GET) so
+    // an annotation update mid-read returns 412 instead of mixing bytes from two Parquet files!
+    if let Some(if_match) = req_headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+        let trimmed = if_match.trim();
+        let matches = trimmed == "*"
+            || trimmed
+                .split(',')
+                .any(|cand| cand.trim() == expected_etag.as_str());
+        if !matches {
+            return Ok((
+                StatusCode::PRECONDITION_FAILED,
+                [(header::ETAG, expected_etag)],
+                "annotations snapshot changed; retry read",
+            )
+                .into_response());
+        }
+    }
+
     let if_range_matches = match req_headers.get(header::IF_RANGE) {
         None => true,
         Some(v) => v.to_str().ok().map(str::trim) == Some(expected_etag.as_str()),
@@ -805,7 +833,7 @@ async fn handle_annotations_parquet(
                 }
                 return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
             };
-            let slice = Bytes::copy_from_slice(&bytes[start as usize..=end as usize]);
+            let slice = bytes.slice(start as usize..=end as usize);
             let mut h = run_common_headers(&etag_id, slice.len() as u64);
             if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
                 h.insert(header::CONTENT_RANGE, v);
@@ -843,8 +871,10 @@ async fn handle_admin_delete(
 
 async fn handle_export(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Json(req): Json<ExportRequest>,
 ) -> std::result::Result<Response, Response> {
+    verify_admin_auth(&state, &headers)?;
     let (bytes, content_type) = state.engine.export_dataset(&req).await.map_err(map_err)?;
     Ok((
         StatusCode::OK,
