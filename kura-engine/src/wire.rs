@@ -79,10 +79,12 @@ pub fn decompress_http_body(body: &[u8], content_encoding: Option<&str>, max_byt
 #[derive(Default)]
 struct MappedAttrs {
     provider: Option<String>,
-    model: Option<String>,
+    model: Option<(u8, String)>,
     tool_name: Option<String>,
     prompt: Option<String>,
     completion: Option<String>,
+    indexed_prompts: Vec<(usize, String)>,
+    indexed_completions: Vec<(usize, String)>,
     tool_io_text: Option<String>,
     agent: Option<(u8, String)>,
     thread_id: Option<(u8, String)>,
@@ -106,14 +108,13 @@ fn set_with_priority(slot: &mut Option<(u8, String)>, prio: u8, val: String) {
     }
 }
 
-fn is_indexed_key(key: &str, prefix: &str, suffix: &str) -> bool {
-    let Some(rest) = key.strip_prefix(prefix) else {
-        return false;
-    };
-    let Some(idx_part) = rest.strip_suffix(suffix) else {
-        return false;
-    };
-    !idx_part.is_empty() && idx_part.bytes().all(|b| b.is_ascii_digit())
+fn parse_indexed_key(key: &str, prefix: &str, suffix: &str) -> Option<usize> {
+    let rest = key.strip_prefix(prefix)?;
+    let idx_part = rest.strip_suffix(suffix)?;
+    if idx_part.is_empty() || !idx_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    idx_part.parse::<usize>().ok()
 }
 
 fn value_as_text(val: &Value) -> Option<String> {
@@ -156,9 +157,24 @@ impl MappedAttrs {
                     self.provider = Some(s);
                 }
             }
-            "gen_ai.request.model" | "gen_ai.response.model" | "llm.model_name" | "model" => {
+            "gen_ai.response.model" => {
                 if let Some(s) = as_str() {
-                    self.model = Some(s);
+                    set_with_priority(&mut self.model, 4, s);
+                }
+            }
+            "gen_ai.request.model" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.model, 3, s);
+                }
+            }
+            "llm.model_name" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.model, 2, s);
+                }
+            }
+            "model" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.model, 1, s);
                 }
             }
             "gen_ai.tool.name" | "tool_name" | "tool.name" | "openinference.tool.name" => {
@@ -278,19 +294,22 @@ impl MappedAttrs {
                 }
             }
             other => {
-                // Support flattened indexed OpenInference / Traceloop / GenAI message attributes.
-                if is_indexed_key(other, "gen_ai.prompt.", ".content")
-                    || is_indexed_key(other, "llm.input_messages.", ".message.content")
+                // Support flattened indexed OpenInference / Traceloop / GenAI message attributes,
+                // sorted numerically in `finish_span` so index 2 always precedes index 10.
+                if let Some(idx) = parse_indexed_key(other, "gen_ai.prompt.", ".content")
+                    .or_else(|| parse_indexed_key(other, "llm.input_messages.", ".message.content"))
                 {
                     if let Some(s) = value_as_text(&val) {
-                        append_text(&mut self.prompt, s);
+                        self.indexed_prompts.push((idx, s));
                     }
                     is_wide_payload = true;
-                } else if is_indexed_key(other, "gen_ai.completion.", ".content")
-                    || is_indexed_key(other, "llm.output_messages.", ".message.content")
+                } else if let Some(idx) = parse_indexed_key(other, "gen_ai.completion.", ".content")
+                    .or_else(|| {
+                        parse_indexed_key(other, "llm.output_messages.", ".message.content")
+                    })
                 {
                     if let Some(s) = value_as_text(&val) {
-                        append_text(&mut self.completion, s);
+                        self.indexed_completions.push((idx, s));
                     }
                     is_wide_payload = true;
                 }
@@ -363,12 +382,26 @@ impl MappedAttrs {
         otel_status_code: i32,
         resource_service: Option<&str>,
     ) -> Result<Span> {
+        if !self.indexed_prompts.is_empty() {
+            self.indexed_prompts.sort_by_key(|(idx, _)| *idx);
+            for (_, piece) in self.indexed_prompts {
+                append_text(&mut self.prompt, piece);
+            }
+        }
+        if !self.indexed_completions.is_empty() {
+            self.indexed_completions.sort_by_key(|(idx, _)| *idx);
+            for (_, piece) in self.indexed_completions {
+                append_text(&mut self.completion, piece);
+            }
+        }
+
+        let model = self.model.map(|(_, v)| v);
         let status = self.status.unwrap_or_else(|| match otel_status_code {
             2 => "error".into(),
             _ => "ok".into(),
         });
         let span_type = self.span_type.unwrap_or_else(|| {
-            if self.model.is_some() {
+            if model.is_some() {
                 "llm".into()
             } else if self.tool_name.is_some() {
                 "tool".into()
@@ -412,7 +445,7 @@ impl MappedAttrs {
             name,
             span_type,
             status,
-            model: self.model,
+            model,
             provider,
             tool_name: self.tool_name,
             start_time_ms,

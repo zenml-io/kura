@@ -34,14 +34,16 @@ pub(crate) struct LocalCasStore {
     tmp_dir: PathBuf,
     write_lock: Arc<Mutex<()>>,
     /// Exclusive OS file lock held for the lifetime of a writer instance (`None` for read-only).
-    _process_lock: Option<File>,
+    /// Wrapped in `Arc` and cloned into every blocking write task so canceling an async future
+    /// cannot release `.kura.lock` while a rename or link is still in flight.
+    process_lock: Arc<Option<File>>,
 }
 
 impl fmt::Debug for LocalCasStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct(STORE_NAME)
             .field("root", &self.root)
-            .field("writer_locked", &self._process_lock.is_some())
+            .field("writer_locked", &self.process_lock.is_some())
             .finish()
     }
 }
@@ -110,8 +112,16 @@ impl LocalCasStore {
             root,
             tmp_dir,
             write_lock: Arc::new(Mutex::new(())),
-            _process_lock: process_lock,
+            process_lock: Arc::new(process_lock),
         })
+    }
+
+    /// Best-effort directory `fsync` so newly linked/renamed files survive power loss.
+    fn sync_dir(dir: &Path) -> std::io::Result<()> {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
     }
 
     fn resolve_path(&self, location: &ObjPath) -> OsResult<PathBuf> {
@@ -222,10 +232,12 @@ impl ObjectStore for LocalCasStore {
         let target = self.resolve_path(location)?;
         let tmp_dir = self.tmp_dir.clone();
         let lock = self.write_lock.clone();
+        let proc_lock = self.process_lock.clone();
         let loc_owned = location.clone();
         let bytes = Bytes::from(payload);
 
         tokio::task::spawn_blocking(move || {
+            let _keep_proc_lock = proc_lock;
             let _guard = lock.lock().unwrap();
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| map_io_err(&loc_owned, e))?;
@@ -270,7 +282,6 @@ impl ObjectStore for LocalCasStore {
                             });
                         }
                         Err(_) => {
-                            // Fallback for filesystems without hard_link support (still under mutex + flock).
                             if target.exists() {
                                 let _ = fs::remove_file(&tmp_path);
                                 return Err(OsError::AlreadyExists {
@@ -329,6 +340,10 @@ impl ObjectStore for LocalCasStore {
                 }
             }
 
+            if let Some(parent) = target.parent() {
+                let _ = Self::sync_dir(parent);
+            }
+
             Ok(PutResult {
                 e_tag: Some(new_etag),
                 version: None,
@@ -353,8 +368,27 @@ impl ObjectStore for LocalCasStore {
         let target = self.resolve_path(location)?;
         let loc_owned = location.clone();
         tokio::task::spawn_blocking(move || {
-            let (etag, size, last_modified) =
-                Self::compute_file_etag(&target).map_err(|e| map_io_err(&loc_owned, e))?;
+            // Read metadata, blake3 ETag, and requested range from ONE open file descriptor so a
+            // concurrent writer rename can never pair one version's ETag with another's bytes!
+            let mut f = File::open(&target).map_err(|e| map_io_err(&loc_owned, e))?;
+            let file_meta = f.metadata().map_err(|e| map_io_err(&loc_owned, e))?;
+            let size = file_meta.len();
+            let last_modified: DateTime<Utc> = file_meta
+                .modified()
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now());
+
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = f.read(&mut buf).map_err(|e| map_io_err(&loc_owned, e))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let etag = hasher.finalize().to_hex().to_string();
+
             let meta = ObjectMeta {
                 location: loc_owned.clone(),
                 last_modified,
@@ -377,13 +411,12 @@ impl ObjectStore for LocalCasStore {
                 Some(GetRange::Suffix(s)) => size.saturating_sub(s)..size,
             };
             let len = range.end.saturating_sub(range.start) as usize;
-            let mut f = File::open(&target).map_err(|e| map_io_err(&loc_owned, e))?;
             f.seek(SeekFrom::Start(range.start))
                 .map_err(|e| map_io_err(&loc_owned, e))?;
-            let mut buf = vec![0u8; len];
-            f.read_exact(&mut buf)
+            let mut out = vec![0u8; len];
+            f.read_exact(&mut out)
                 .map_err(|e| map_io_err(&loc_owned, e))?;
-            let bytes = Bytes::from(buf);
+            let bytes = Bytes::from(out);
             Ok(GetResult {
                 payload: GetResultPayload::Stream(Box::pin(stream::once(async move { Ok(bytes) }))),
                 meta,
@@ -431,10 +464,16 @@ impl ObjectStore for LocalCasStore {
     async fn delete(&self, location: &ObjPath) -> OsResult<()> {
         let target = self.resolve_path(location)?;
         let lock = self.write_lock.clone();
+        let proc_lock = self.process_lock.clone();
         let loc_owned = location.clone();
         tokio::task::spawn_blocking(move || {
+            let _keep_proc_lock = proc_lock;
             let _guard = lock.lock().unwrap();
-            fs::remove_file(&target).map_err(|e| map_io_err(&loc_owned, e))
+            fs::remove_file(&target).map_err(|e| map_io_err(&loc_owned, e))?;
+            if let Some(parent) = target.parent() {
+                let _ = Self::sync_dir(parent);
+            }
+            Ok(())
         })
         .await
         .map_err(|e| OsError::Generic {

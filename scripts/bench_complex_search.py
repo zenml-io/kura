@@ -279,7 +279,7 @@ def main() -> None:
                     "SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(prompt,'')), 'watchdog') OR contains(lower(coalesce(completion,'')), 'watchdog') OR contains(lower(coalesce(tool_io_text,'')), 'watchdog')",
                 ),
                 (
-                    "Boolean combo (phrase + model + duration + JSON attr)",
+                    "Boolean combo (scoped phrase + JSON tier + start>24h)",
                     f'completion:"I cannot help with that" AND attr.customer.tier:enterprise AND start:>{cutoff_24h}',
                     f"SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(completion,'')), 'i cannot help with that') AND json_extract_string(attributes_json, '$.customer.tier') = 'enterprise' AND start_time_ms > {cutoff_24h}",
                 ),

@@ -273,32 +273,27 @@ impl DiskRangeCache {
     }
 
     fn evict_if_needed_locked(index: &Arc<Mutex<DiskIndex>>, max_bytes: u64) {
-        let to_delete: Vec<PathBuf> = {
-            let mut idx = index.lock().unwrap();
-            if idx.total_bytes <= max_bytes {
-                return;
+        let mut idx = index.lock().unwrap();
+        if idx.total_bytes <= max_bytes {
+            return;
+        }
+        let target_bytes = (max_bytes * 9) / 10;
+        let mut victims: Vec<(u64, String)> = idx
+            .entries
+            .iter()
+            .map(|(h, e)| (e.last_touch, h.clone()))
+            .collect();
+        victims.sort_unstable_by_key(|(touch, _)| *touch);
+        for (_, hash) in victims {
+            if idx.total_bytes <= target_bytes {
+                break;
             }
-            let target_bytes = (max_bytes * 9) / 10;
-            let mut victims: Vec<(u64, String)> = idx
-                .entries
-                .iter()
-                .map(|(h, e)| (e.last_touch, h.clone()))
-                .collect();
-            victims.sort_unstable_by_key(|(touch, _)| *touch);
-            let mut removed_paths = Vec::new();
-            for (_, hash) in victims {
-                if idx.total_bytes <= target_bytes {
-                    break;
-                }
-                if let Some(ent) = idx.entries.remove(&hash) {
-                    idx.total_bytes = idx.total_bytes.saturating_sub(ent.size);
-                    removed_paths.push(ent.path);
-                }
+            if let Some(ent) = idx.entries.remove(&hash) {
+                idx.total_bytes = idx.total_bytes.saturating_sub(ent.size);
+                // Unlink while holding the index lock so a concurrent fill cannot repopulate
+                // the same path before unlink finishes.
+                let _ = fs::remove_file(ent.path);
             }
-            removed_paths
-        };
-        for p in to_delete {
-            let _ = fs::remove_file(p);
         }
     }
 }

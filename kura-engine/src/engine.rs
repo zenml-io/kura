@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
@@ -192,15 +192,26 @@ struct WriteActivityGuard {
 
 impl WriteActivityGuard {
     fn enter(active: Arc<AtomicUsize>, drained: Arc<Notify>) -> Self {
-        active.fetch_add(1, Ordering::AcqRel);
+        active.fetch_add(1, Ordering::SeqCst);
         Self { active, drained }
     }
 }
 
 impl Drop for WriteActivityGuard {
     fn drop(&mut self) {
-        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.drained.notify_waiters();
+        }
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
         }
     }
 }
@@ -215,16 +226,16 @@ pub struct Kura {
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
     cfg: Config,
 }
 
 impl Drop for Kura {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
         self.compact_notify.notify_waiters();
-        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -250,16 +261,11 @@ impl Kura {
                 metrics.clone(),
             )?)
         };
+        let grace = Duration::from_secs(cfg.retired_deletion_grace_secs);
         let catalog = if cfg.read_only {
-            Arc::new(Catalog::open_read_only(io.clone()).await?)
+            Arc::new(Catalog::open_read_only(io.clone(), grace).await?)
         } else {
-            Arc::new(
-                Catalog::open(
-                    io.clone(),
-                    Duration::from_secs(cfg.retired_deletion_grace_secs),
-                )
-                .await?,
-            )
+            Arc::new(Catalog::open(io.clone(), grace).await?)
         };
         Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
@@ -274,16 +280,11 @@ impl Kura {
             cfg.disk_cache_max_bytes,
             metrics.clone(),
         )?);
+        let grace = Duration::from_secs(cfg.retired_deletion_grace_secs);
         let catalog = if cfg.read_only {
-            Arc::new(Catalog::open_read_only(io.clone()).await?)
+            Arc::new(Catalog::open_read_only(io.clone(), grace).await?)
         } else {
-            Arc::new(
-                Catalog::open(
-                    io.clone(),
-                    Duration::from_secs(cfg.retired_deletion_grace_secs),
-                )
-                .await?,
-            )
+            Arc::new(Catalog::open(io.clone(), grace).await?)
         };
         Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
@@ -294,22 +295,22 @@ impl Kura {
         let writes_drained = Arc::new(Notify::new());
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
-        let shutdown_notify = Arc::new(Notify::new());
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut bg_tasks = Vec::new();
 
         if cfg.read_only {
             let poll_cat = catalog.clone();
             let poll_stop = shutdown.clone();
-            let poll_stop_notify = shutdown_notify.clone();
+            let mut poll_stop_rx = shutdown_tx.subscribe();
             let poll_ms = cfg.replica_poll_ms.max(100);
             bg_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = poll_stop_notify.notified() => break,
+                        _ = wait_shutdown(&mut poll_stop_rx) => break,
                         _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
                     }
-                    if poll_stop.load(Ordering::Acquire) {
+                    if poll_stop.load(Ordering::SeqCst) {
                         break;
                     }
                     if let Err(e) = poll_cat.refresh_from_s3().await {
@@ -325,21 +326,21 @@ impl Kura {
                 let bg_uploads = in_flight_uploads.clone();
                 let bg_lock = compact_lock.clone();
                 let bg_notify = compact_notify.clone();
-                let bg_stop_notify = shutdown_notify.clone();
+                let mut bg_stop_rx = shutdown_tx.subscribe();
                 let bg_stop = shutdown.clone();
                 let bg_cfg = cfg.clone();
                 bg_tasks.push(tokio::spawn(async move {
                     loop {
                         tokio::select! {
-                            _ = bg_stop_notify.notified() => break,
+                            _ = wait_shutdown(&mut bg_stop_rx) => break,
                             _ = bg_notify.notified() => {}
                             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                         }
-                        if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                        if bg_stop.load(Ordering::SeqCst) || bg_cat.is_fenced_out() {
                             break;
                         }
                         loop {
-                            if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                            if bg_stop.load(Ordering::SeqCst) || bg_cat.is_fenced_out() {
                                 break;
                             }
                             match compact_one_batch(
@@ -372,16 +373,16 @@ impl Kura {
             let gc_cat = catalog.clone();
             let gc_uploads = in_flight_uploads.clone();
             let gc_stop = shutdown.clone();
-            let gc_stop_notify = shutdown_notify.clone();
+            let mut gc_stop_rx = shutdown_tx.subscribe();
             let retention_days = cfg.retention_days;
             let orphan_grace_secs = cfg.orphan_gc_grace_secs;
             bg_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = gc_stop_notify.notified() => break,
+                        _ = wait_shutdown(&mut gc_stop_rx) => break,
                         _ = tokio::time::sleep(Duration::from_secs(600)) => {}
                     }
-                    if gc_stop.load(Ordering::Acquire) || gc_cat.is_fenced_out() {
+                    if gc_stop.load(Ordering::SeqCst) || gc_cat.is_fenced_out() {
                         break;
                     }
                     if let Err(e) = run_gc_and_retention(
@@ -409,7 +410,7 @@ impl Kura {
             bg_tasks: Mutex::new(bg_tasks),
             compact_lock,
             compact_notify,
-            shutdown_notify,
+            shutdown_tx,
             shutdown,
             cfg,
         }
@@ -438,12 +439,12 @@ impl Kura {
     }
 
     /// Graceful shutdown hook: stops admitting new writes, wakes and awaits all background
-    /// maintenance workers, drains all in-flight ingest and compaction tasks, and reclaims
+    /// maintenance workers, drains all in-flight ingest, compaction, and GC tasks, and reclaims
     /// eligible retired S3 objects.
     pub async fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
         self.compact_notify.notify_waiters();
-        self.shutdown_notify.notify_waiters();
 
         // Await all background maintenance workers (compaction, retention/GC, replica poller).
         let handles: Vec<JoinHandle<()>> = {
@@ -454,10 +455,10 @@ impl Kura {
             let _ = h.await;
         }
 
-        // Wait for all tracked detached ingest/compaction tasks to finish publishing cleanly.
-        while self.active_writes.load(Ordering::Acquire) > 0 {
+        // Wait for all tracked detached ingest/compaction/GC tasks to finish cleanly.
+        while self.active_writes.load(Ordering::SeqCst) > 0 {
             let notified = self.writes_drained.notified();
-            if self.active_writes.load(Ordering::Acquire) == 0 {
+            if self.active_writes.load(Ordering::SeqCst) == 0 {
                 break;
             }
             notified.await;
@@ -472,6 +473,15 @@ impl Kura {
         if self.cfg.read_only {
             return Err(KuraError::ReadOnly(
                 "read-only replica cannot run retention or GC".into(),
+            ));
+        }
+        let _write_guard = WriteActivityGuard::enter(
+            self.active_writes.clone(),
+            self.writes_drained.clone(),
+        );
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(KuraError::StorageUnavailable(
+                "engine is shutting down".into(),
             ));
         }
         run_gc_and_retention(
@@ -492,15 +502,27 @@ impl Kura {
     }
 
     /// Durable, atomic ingest of one span batch.
-    /// Runs upload + CAS commit on a spawned task so an HTTP client disconnect cannot cancel
-    /// an in-flight S3 publication or leak inconsistent in-memory state.
     pub async fn ingest(&self, batch: SpanBatch) -> Result<CommitReceipt> {
+        self.ingest_with_permit(batch, None).await
+    }
+
+    /// Durable, atomic ingest that keeps an optional concurrency permit alive inside the detached
+    /// publication task even if the HTTP client disconnects mid-request.
+    pub async fn ingest_with_permit(
+        &self,
+        batch: SpanBatch,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<CommitReceipt> {
         if self.cfg.read_only {
             return Err(KuraError::ReadOnly(
                 "read-only replica cannot accept writes".into(),
             ));
         }
-        if self.shutdown.load(Ordering::Acquire) {
+        let write_guard = WriteActivityGuard::enter(
+            self.active_writes.clone(),
+            self.writes_drained.clone(),
+        );
+        if self.shutdown.load(Ordering::SeqCst) {
             return Err(KuraError::StorageUnavailable(
                 "engine is shutting down".into(),
             ));
@@ -525,13 +547,10 @@ impl Kura {
         let wal_level = self.cfg.wal_zstd_level;
         let spans = batch.spans;
         let explicit_batch_id = batch.batch_id;
-        let write_guard = WriteActivityGuard::enter(
-            self.active_writes.clone(),
-            self.writes_drained.clone(),
-        );
 
         tokio::spawn(async move {
             let _write_guard = write_guard;
+            let _permit = permit;
             // Stream-hash canonical spans on spawn_blocking (zero giant intermediate buffer).
             let (spans, digest_hex) = tokio::task::spawn_blocking(move || {
                 let digest = batch_digest_hex(&spans)?;
@@ -635,7 +654,11 @@ impl Kura {
                 "read-only replica cannot run compaction".into(),
             ));
         }
-        if self.shutdown.load(Ordering::Acquire) {
+        let write_guard = WriteActivityGuard::enter(
+            self.active_writes.clone(),
+            self.writes_drained.clone(),
+        );
+        if self.shutdown.load(Ordering::SeqCst) {
             return Err(KuraError::StorageUnavailable(
                 "engine is shutting down".into(),
             ));
@@ -647,10 +670,6 @@ impl Kura {
         let compact_lock = self.compact_lock.clone();
         let shutdown = self.shutdown.clone();
         let cfg = self.cfg.clone();
-        let write_guard = WriteActivityGuard::enter(
-            self.active_writes.clone(),
-            self.writes_drained.clone(),
-        );
 
         tokio::spawn(async move {
             let _write_guard = write_guard;
@@ -658,7 +677,7 @@ impl Kura {
             let mut total_runs_compacted = 0usize;
             let mut total_rows_compacted = 0usize;
 
-            while !shutdown.load(Ordering::Acquire) {
+            while !shutdown.load(Ordering::SeqCst) {
                 let Some((runs_in, rows_in)) = compact_one_batch(
                     &io,
                     &catalog,
@@ -863,8 +882,15 @@ impl Kura {
                 "invalid SQL view name '{view_name}'"
             )));
         }
-        let info = self.live_runs_info();
-        if info.runs.is_empty() {
+        let snap = self.catalog.pin();
+        if (source == "s3" || source == "local" || source == "file")
+            && snap.live_runs.iter().any(|r| !r.is_footer_last())
+        {
+            return Err(KuraError::InvalidInput(
+                "legacy pre-footer-last runs present; run POST /v1/compact before direct DuckDB S3/local reads or use source=http".into(),
+            ));
+        }
+        if snap.live_runs.is_empty() {
             return Ok(format!(
                 "-- Kura generation {} (0 live runs)\n\
                  CREATE OR REPLACE VIEW {view_name} AS\n\
@@ -892,21 +918,30 @@ impl Kura {
                    CAST(NULL AS VARCHAR) AS tool_io_text,\n\
                    CAST(NULL AS VARCHAR) AS attributes_json\n\
                  WHERE FALSE;\n",
-                info.generation
+                snap.generation
             ));
         }
 
         let trimmed_base = base_url.trim_end_matches('/');
-        let mut uris = Vec::with_capacity(info.runs.len());
-        for r in &info.runs {
+        let mut uris = Vec::with_capacity(snap.live_runs.len());
+        for r in &snap.live_runs {
             let uri = match source {
-                "s3" => r.s3_uri.clone().ok_or_else(|| {
-                    KuraError::InvalidInput("source=s3 requires S3 storage mode".into())
-                })?,
-                "local" | "file" => r.local_path.clone().ok_or_else(|| {
-                    KuraError::InvalidInput("source=local requires --data-dir mode".into())
-                })?,
-                "http" => format!("{trimmed_base}{}", r.http_path),
+                "s3" => {
+                    if self.cfg.data_dir.is_some() {
+                        return Err(KuraError::InvalidInput(
+                            "source=s3 requires S3 storage mode".into(),
+                        ));
+                    }
+                    format!("s3://{}/{}", self.cfg.s3.bucket, r.object_key)
+                }
+                "local" | "file" => {
+                    let dir = self.cfg.data_dir.as_ref().ok_or_else(|| {
+                        KuraError::InvalidInput("source=local requires --data-dir mode".into())
+                    })?;
+                    let abs = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    abs.join(&r.object_key).to_string_lossy().into_owned()
+                }
+                "http" => format!("{trimmed_base}/v1/runs/{}.parquet", r.id),
                 other => {
                     return Err(KuraError::InvalidInput(format!(
                         "unsupported DuckDB view source '{other}' (expected http, s3, or local)"
@@ -920,8 +955,8 @@ impl Kura {
             "-- Kura generation {} ({} live Parquet-polyglot runs, source={source})\n\
              CREATE OR REPLACE VIEW {view_name} AS\n\
              SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n",
-            info.generation,
-            info.runs.len(),
+            snap.generation,
+            snap.live_runs.len(),
             uris.join(",\n")
         ))
     }
@@ -1241,10 +1276,89 @@ async fn run_gc_and_retention(
     })
 }
 
+/// Hash every client-supplied span field EXCEPT server-assigned `arrival_time_ms` so identical
+/// OTLP retries separated in time produce the exact same `auto:{digest}` idempotency key.
 fn batch_digest_hex(spans: &[Span]) -> Result<String> {
+    #[derive(Serialize)]
+    struct CanonicalSpanView<'a> {
+        trace_id: TraceId,
+        span_id: crate::model::SpanId,
+        parent_span_id: Option<crate::model::SpanId>,
+        thread_id: &'a ThreadId,
+        turn_index: i32,
+        agent: &'a str,
+        name: &'a str,
+        span_type: &'a str,
+        status: &'a str,
+        model: Option<&'a str>,
+        provider: Option<&'a str>,
+        tool_name: Option<&'a str>,
+        start_time_ms: i64,
+        end_time_ms: i64,
+        input_tokens: i32,
+        output_tokens: i32,
+        cost_usd: f64,
+        prompt: Option<&'a str>,
+        completion: Option<&'a str>,
+        tool_io_text: Option<&'a str>,
+        attributes_json: &'a str,
+    }
+
     let mut hasher = blake3::Hasher::new();
-    bincode::serialize_into(&mut hasher, spans)
-        .map_err(|e| KuraError::Internal(format!("batch digest encode: {e}")))?;
+    let count = spans.len() as u64;
+    hasher.update(&count.to_le_bytes());
+    for s in spans {
+        // Explicit exhaustive destructuring so adding any new field to `Span` forces review here.
+        let Span {
+            trace_id,
+            span_id,
+            parent_span_id,
+            thread_id,
+            turn_index,
+            agent,
+            name,
+            span_type,
+            status,
+            model,
+            provider,
+            tool_name,
+            start_time_ms,
+            end_time_ms,
+            arrival_time_ms: _,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            prompt,
+            completion,
+            tool_io_text,
+            attributes_json,
+        } = s;
+        let view = CanonicalSpanView {
+            trace_id: *trace_id,
+            span_id: *span_id,
+            parent_span_id: *parent_span_id,
+            thread_id,
+            turn_index: *turn_index,
+            agent,
+            name,
+            span_type,
+            status,
+            model: model.as_deref(),
+            provider: provider.as_deref(),
+            tool_name: tool_name.as_deref(),
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            input_tokens: *input_tokens,
+            output_tokens: *output_tokens,
+            cost_usd: *cost_usd,
+            prompt: prompt.as_deref(),
+            completion: completion.as_deref(),
+            tool_io_text: tool_io_text.as_deref(),
+            attributes_json,
+        };
+        bincode::serialize_into(&mut hasher, &view)
+            .map_err(|e| KuraError::Internal(format!("batch digest encode: {e}")))?;
+    }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -1764,7 +1878,14 @@ mod tests {
             )
             .unwrap(),
         );
-        let ro_cat = Arc::new(Catalog::open_read_only(ro_io.clone()).await.unwrap());
+        let ro_cat = Arc::new(
+            Catalog::open_read_only(
+                ro_io.clone(),
+                Duration::from_secs(ro_cfg.retired_deletion_grace_secs),
+            )
+            .await
+            .unwrap(),
+        );
         let replica = Kura::from_parts(ro_io, ro_cat, ro_metrics, ro_cfg);
 
         assert_eq!(replica.query_trace(TraceId(70)).await.unwrap().len(), 1);
@@ -2541,5 +2662,343 @@ mod tests {
         assert_eq!(r_traces.total_matches, 2);
         assert_eq!(r_traces.hits.len(), 1);
         assert_eq!(r_traces.hits[0].trace_id, TraceId(402).to_ulid_string());
+    }
+
+    #[tokio::test]
+    async fn review_regressions_search_safety_otlp_dedup_traces_and_replica_grace() {
+        use crate::model::{SearchCountMode, SearchRequest, SearchReturnMode};
+        use crate::wire::decode_otlp_json;
+
+        let mut cfg = Config::default();
+        cfg.auto_compact_wal_runs = 0;
+        cfg.retired_deletion_grace_secs = 60;
+        let engine = Kura::open_in_memory(cfg.clone()).await.unwrap();
+
+        // C1: Deeply nested / oversized search queries return InvalidInput instead of stack overflow.
+        let deep_parens = "(".repeat(200) + "timeout" + &")".repeat(200);
+        let deep_res = engine
+            .search(&SearchRequest {
+                q: deep_parens,
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await;
+        assert!(matches!(deep_res, Err(KuraError::InvalidInput(_))));
+
+        let huge_q = "a ".repeat(5_000);
+        let huge_res = engine
+            .search(&SearchRequest {
+                q: huge_q,
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await;
+        assert!(matches!(huge_res, Err(KuraError::InvalidInput(_))));
+
+        // L2: Unknown group_by returns InvalidInput instead of silent empty groups.
+        let bad_group = engine
+            .search(&SearchRequest {
+                q: "status:ok".into(),
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: Some("name".into()),
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await;
+        assert!(matches!(bad_group, Err(KuraError::InvalidInput(_))));
+
+        // H1: Byte-identical OTLP JSON retries separated in wall-clock time MUST deduplicate!
+        // Also verifies M6 (gen_ai.response.model priority + numeric-sorted indexed prompts).
+        let otlp_payload = br#"{
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout-agent"}}]},
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "0102030405060708090a0b0c0d0e0f10",
+                        "spanId": "1112131415161718",
+                        "name": "llm.chat",
+                        "startTimeUnixNano": "1700000000000000000",
+                        "endTimeUnixNano": "1700000001000000000",
+                        "attributes": [
+                            {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-6"}},
+                            {"key": "gen_ai.response.model", "value": {"stringValue": "claude-opus-4-6"}},
+                            {"key": "gen_ai.prompt.10.content", "value": {"stringValue": "tenth message"}},
+                            {"key": "gen_ai.prompt.2.content", "value": {"stringValue": "second message"}}
+                        ]
+                    }]
+                }]
+            }]
+        }"#;
+        let b1 = decode_otlp_json(otlp_payload).unwrap();
+        assert_eq!(b1.spans[0].model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            b1.spans[0].prompt.as_deref(),
+            Some("second message\ntenth message")
+        );
+        let r1 = engine.ingest(b1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let b2 = decode_otlp_json(otlp_payload).unwrap();
+        let r2 = engine.ingest(b2).await.unwrap();
+        assert_eq!(r1.run_id, r2.run_id, "OTLP retry must reuse original run_id");
+        assert_eq!(engine.stats().total_rows, 1, "OTLP retry must not duplicate spans");
+
+        // H2 + H3 + H5 + M2:
+        // - 60 old `timeout` spans all in ONE trace (trace 500)
+        // - 5 newest `"connection reset"` spans in distinct traces (501..=505)
+        // - 1 span with `error.code:rate_limit_exceeded`, `anthropic/claude-opus-4-6`, and `café`
+        let mut batch_spans = Vec::new();
+        for i in 0..60u128 {
+            batch_spans.push(make_span(
+                500,
+                5_000 + i,
+                "th-500",
+                i as i32,
+                "ops-agent",
+                "error",
+                10_000 + i as i64,
+                "upstream timeout occurred",
+            ));
+        }
+        for i in 0..5u128 {
+            batch_spans.push(make_span(
+                501 + i,
+                6_000 + i,
+                &format!("th-{}", 501 + i),
+                0,
+                "ops-agent",
+                "error",
+                90_000 + i as i64,
+                "socket connection reset by peer",
+            ));
+        }
+        batch_spans.push(make_span(
+            510,
+            7_000,
+            "th-510",
+            0,
+            "ops-agent",
+            "error",
+            50_000,
+            "error.code:rate_limit_exceeded on anthropic/claude-opus-4-6 at café",
+        ));
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("rev-batch".into()),
+                spans: batch_spans,
+            })
+            .await
+            .unwrap();
+
+        // H2: limit=0 with count=None must not panic!
+        let r_zero = engine
+            .search(&SearchRequest {
+                q: "timeout".into(),
+                limit: 0,
+                count: SearchCountMode::None,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .unwrap();
+        assert!(r_zero.hits.is_empty());
+
+        // H3: Bound mode with `timeout OR "connection reset"` MUST verify newer `maybe` spans
+        //     even when `surely` already has 60 older `timeout` spans!
+        let r_bound = engine
+            .search(&SearchRequest {
+                q: r#"timeout OR "connection reset""#.into(),
+                limit: 10,
+                count: SearchCountMode::Bound,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_bound.hits.len(), 10);
+        for (idx, expected_ts) in [90_004i64, 90_003, 90_002, 90_001, 90_000].iter().enumerate() {
+            assert_eq!(
+                r_bound.hits[idx].start_time_ms, *expected_ts,
+                "Bound mode missed newer phrase hit at rank {idx}"
+            );
+        }
+
+        // H5: Separator-split sub-identifiers (`rate_limit_exceeded`, `claude-opus-4-6`) and
+        //     non-ASCII infix wildcard (`*café*`) all match accurately!
+        for q in ["rate_limit_exceeded", "claude-opus-4-6", "*café*"] {
+            let r = engine
+                .search(&SearchRequest {
+                    q: q.into(),
+                    limit: 10,
+                    count: SearchCountMode::Exact,
+                    group_by: None,
+                    return_mode: SearchReturnMode::Spans,
+                })
+                .await
+                .unwrap();
+            assert_eq!(r.total_matches, 1, "expected 1 hit for query `{q}`");
+            assert_eq!(r.hits[0].span_id, SpanId(7_000).to_ulid_string());
+        }
+
+        // M2: `return_mode: Traces` must not be starved by 60 spans in trace 500!
+        // Put trace 500 spans newer than trace 510 by querying `agent:ops-agent` across all 66 spans.
+        let r_traces = engine
+            .search(&SearchRequest {
+                q: "agent:ops-agent".into(),
+                limit: 7,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Traces,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r_traces.hits.len(),
+            7,
+            "60 spans in one trace must not starve the 7 distinct traces"
+        );
+
+        // Sol M2: Read-only replica preserves retired runs during grace window for DuckDB Range!
+        let shared = Arc::new(object_store::memory::InMemory::new());
+        let mut w_cfg = Config::default();
+        w_cfg.auto_compact_wal_runs = 0;
+        w_cfg.retired_deletion_grace_secs = 60;
+        let w_metrics = Arc::new(Metrics::default());
+        let w_io = Arc::new(
+            RunIo::with_shared_store(
+                shared.clone(),
+                &w_cfg.s3.prefix,
+                w_cfg.cache_max_bytes,
+                None,
+                0,
+                w_metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let w_cat = Arc::new(
+            Catalog::open(w_io.clone(), Duration::from_secs(60))
+                .await
+                .unwrap(),
+        );
+        let writer = Kura::from_parts(w_io, w_cat, w_metrics, w_cfg);
+        let wal_receipt = writer
+            .ingest(SpanBatch {
+                batch_id: Some("rep-w1".into()),
+                spans: vec![make_span(901, 9001, "th-r", 0, "a", "ok", 1_000, "hi")],
+            })
+            .await
+            .unwrap();
+
+        let mut ro_cfg = Config::default();
+        ro_cfg.read_only = true;
+        ro_cfg.retired_deletion_grace_secs = 60;
+        let ro_metrics = Arc::new(Metrics::default());
+        let ro_io = Arc::new(
+            RunIo::with_shared_store(
+                shared,
+                &ro_cfg.s3.prefix,
+                ro_cfg.cache_max_bytes,
+                None,
+                0,
+                ro_metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let ro_cat = Arc::new(
+            Catalog::open_read_only(ro_io.clone(), Duration::from_secs(60))
+                .await
+                .unwrap(),
+        );
+        let replica = Kura::from_parts(ro_io, ro_cat, ro_metrics, ro_cfg);
+        assert!(replica.run_object_size(&wal_receipt.run_id).is_some());
+
+        writer.compact_all().await.unwrap();
+        assert!(replica.refresh_replica().await.unwrap());
+        assert!(
+            replica.run_object_size(&wal_receipt.run_id).is_some(),
+            "replica must keep retired run size during grace window for in-flight DuckDB Range reads"
+        );
+
+        // H4 + M7: Legacy pre-Cols / pre-footer-last runs reject silent-wrong searches and direct
+        // DuckDB S3 views with clear InvalidInput while still exposing valid Parquet length over HTTP.
+        let leg_store = Arc::new(object_store::memory::InMemory::new());
+        let leg_metrics = Arc::new(Metrics::default());
+        let leg_io = Arc::new(
+            RunIo::with_shared_store(
+                leg_store.clone(),
+                "legacy-test",
+                64 * 1024 * 1024,
+                None,
+                0,
+                leg_metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let built_leg = build_run(
+            vec![make_span(950, 9501, "th-leg", 0, "a", "error", 1_000, "boom")],
+            RunKind::Wal,
+            |id| leg_io.prefixed_key(&format!("runs/{id}.krun")),
+            1,
+        )
+        .unwrap();
+        leg_io
+            .put_if_absent(&built_leg.run_ref.object_key, built_leg.object_bytes.clone())
+            .await
+            .unwrap();
+        let mut fake_legacy_ref = built_leg.run_ref.clone();
+        fake_legacy_ref.cols = None;
+        fake_legacy_ref.routes.offset = fake_legacy_ref.parquet.len;
+        let expected_parquet_len = fake_legacy_ref.parquet.len;
+        let legacy_manifest = crate::catalog::Manifest {
+            version: 1,
+            generation: 1,
+            fence_nonce: "old".into(),
+            live_runs: vec![fake_legacy_ref.clone()],
+            recent_receipts: std::collections::VecDeque::new(),
+        };
+        leg_io
+            .put_if_absent(
+                &leg_io.prefixed_key("CURRENT"),
+                bytes::Bytes::from(serde_json::to_vec(&legacy_manifest).unwrap()),
+            )
+            .await
+            .unwrap();
+        let mut leg_cfg = Config::default();
+        leg_cfg.s3.prefix = "legacy-test".into();
+        leg_cfg.auto_compact_wal_runs = 0;
+        let leg_cat = Arc::new(Catalog::open(leg_io.clone(), Duration::ZERO).await.unwrap());
+        let leg_engine = Kura::from_parts(leg_io, leg_cat, leg_metrics, leg_cfg);
+        assert!(matches!(
+            leg_engine
+                .search(&SearchRequest {
+                    q: "status:error".into(),
+                    limit: 10,
+                    count: SearchCountMode::Exact,
+                    group_by: None,
+                    return_mode: SearchReturnMode::Spans,
+                })
+                .await,
+            Err(KuraError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            leg_engine.duckdb_view_sql("s3", "http://127.0.0.1:18095", "kura_spans"),
+            Err(KuraError::InvalidInput(_))
+        ));
+        assert!(leg_engine
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .is_ok());
+        assert_eq!(
+            leg_engine.run_object_size(&fake_legacy_ref.id),
+            Some(expected_parquet_len),
+            "HTTP Range size for legacy runs must clamp to valid Parquet length"
+        );
+        leg_engine.shutdown().await;
+
+        replica.shutdown().await;
+        writer.shutdown().await;
+        engine.shutdown().await;
     }
 }

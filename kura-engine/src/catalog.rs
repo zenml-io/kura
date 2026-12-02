@@ -61,7 +61,7 @@ struct PublisherState {
 struct RetiredRunMeta {
     id: String,
     object_key: String,
-    object_bytes: u64,
+    parquet_http_len: u64,
 }
 
 struct RetiredBatch {
@@ -71,6 +71,12 @@ struct RetiredBatch {
     retired_at: Instant,
     keys: Vec<String>,
     runs: Vec<RetiredRunMeta>,
+}
+
+#[derive(Default)]
+struct RetirementState {
+    active_snapshots: Vec<(u64, Weak<Manifest>)>,
+    retired: Vec<RetiredBatch>,
 }
 
 enum ReconcileState {
@@ -115,64 +121,75 @@ pub(crate) struct Catalog {
     deletion_grace: Duration,
     view: ArcSwap<Manifest>,
     publish_gate: Mutex<PublisherState>,
-    /// Weak pointers to every superseded snapshot `(generation, Weak<Manifest>)` so multi-hop
-    /// compactions never delete objects still pinned by an older generation reader.
-    active_snapshots: std::sync::Mutex<Vec<(u64, Weak<Manifest>)>>,
-    retired: std::sync::Mutex<Vec<RetiredBatch>>,
+    /// Single mutex protecting BOTH superseded snapshot pins AND retired batches so publication
+    /// and reclamation are strictly atomic with respect to each other.
+    retirement: std::sync::Mutex<RetirementState>,
     fenced_out: AtomicBool,
 }
 
 impl Catalog {
     /// Recover `CURRENT` from S3 and fence any stale writer via an atomic CAS before serving.
+    /// Reconciles ambiguous startup transport errors so a lost response never fences the incumbent
+    /// without starting the replacement.
     pub(crate) async fn open(io: Arc<RunIo>, deletion_grace: Duration) -> Result<Self> {
         let current_key = io.prefixed_key("CURRENT");
         for _attempt in 0..4 {
             match io.get_with_etag(&current_key).await? {
                 None => {
                     let initial = Manifest::empty();
+                    let new_nonce = initial.fence_nonce.clone();
                     let body = encode_manifest(&initial)?;
-                    match io.put_if_absent(&current_key, body).await? {
-                        PutOutcome::Stored { etag } => {
-                            return Ok(Self {
-                                io,
-                                current_key,
-                                read_only: false,
-                                deletion_grace,
-                                view: ArcSwap::from_pointee(initial.clone()),
-                                publish_gate: Mutex::new(PublisherState {
-                                    etag,
-                                    manifest: initial,
-                                }),
-                                active_snapshots: std::sync::Mutex::new(Vec::new()),
-                                retired: std::sync::Mutex::new(Vec::new()),
-                                fenced_out: AtomicBool::new(false),
-                            });
+                    match io.put_if_absent(&current_key, body).await {
+                        Ok(PutOutcome::Stored { etag }) => {
+                            return Ok(Self::from_initial(io, current_key, false, deletion_grace, etag, initial));
                         }
-                        PutOutcome::PreconditionFailed => continue,
+                        Ok(PutOutcome::PreconditionFailed) => continue,
+                        Err(orig_err) => {
+                            if let Ok(Some((raw, live_etag))) = io.get_with_etag(&current_key).await {
+                                if let Ok(live) = decode_manifest(&raw) {
+                                    if live.fence_nonce == new_nonce {
+                                        return Ok(Self::from_initial(
+                                            io,
+                                            current_key,
+                                            false,
+                                            deletion_grace,
+                                            live_etag,
+                                            live,
+                                        ));
+                                    }
+                                }
+                            }
+                            return Err(orig_err);
+                        }
                     }
                 }
                 Some((raw, etag)) => {
                     let mut manifest = decode_manifest(&raw)?;
-                    manifest.fence_nonce = Ulid::new().to_string();
+                    let new_nonce = Ulid::new().to_string();
+                    manifest.fence_nonce = new_nonce.clone();
                     let body = encode_manifest(&manifest)?;
-                    match io.put_if_match(&current_key, &etag, body).await? {
-                        PutOutcome::Stored { etag: new_etag } => {
-                            return Ok(Self {
-                                io,
-                                current_key,
-                                read_only: false,
-                                deletion_grace,
-                                view: ArcSwap::from_pointee(manifest.clone()),
-                                publish_gate: Mutex::new(PublisherState {
-                                    etag: new_etag,
-                                    manifest,
-                                }),
-                                active_snapshots: std::sync::Mutex::new(Vec::new()),
-                                retired: std::sync::Mutex::new(Vec::new()),
-                                fenced_out: AtomicBool::new(false),
-                            });
+                    match io.put_if_match(&current_key, &etag, body).await {
+                        Ok(PutOutcome::Stored { etag: new_etag }) => {
+                            return Ok(Self::from_initial(io, current_key, false, deletion_grace, new_etag, manifest));
                         }
-                        PutOutcome::PreconditionFailed => continue,
+                        Ok(PutOutcome::PreconditionFailed) => continue,
+                        Err(orig_err) => {
+                            if let Ok(Some((raw2, live_etag))) = io.get_with_etag(&current_key).await {
+                                if let Ok(live) = decode_manifest(&raw2) {
+                                    if live.fence_nonce == new_nonce {
+                                        return Ok(Self::from_initial(
+                                            io,
+                                            current_key,
+                                            false,
+                                            deletion_grace,
+                                            live_etag,
+                                            live,
+                                        ));
+                                    }
+                                }
+                            }
+                            return Err(orig_err);
+                        }
                     }
                 }
             }
@@ -182,87 +199,123 @@ impl Catalog {
         ))
     }
 
+    fn from_initial(
+        io: Arc<RunIo>,
+        current_key: String,
+        read_only: bool,
+        deletion_grace: Duration,
+        etag: String,
+        manifest: Manifest,
+    ) -> Self {
+        Self {
+            io,
+            current_key,
+            read_only,
+            deletion_grace,
+            view: ArcSwap::from_pointee(manifest.clone()),
+            publish_gate: Mutex::new(PublisherState { etag, manifest }),
+            retirement: std::sync::Mutex::new(RetirementState::default()),
+            fenced_out: AtomicBool::new(false),
+        }
+    }
+
     /// Open `CURRENT` in stateless read-only replica mode: NEVER writes or fences `CURRENT`.
-    pub(crate) async fn open_read_only(io: Arc<RunIo>) -> Result<Self> {
+    /// Retains removed run metadata for `deletion_grace` across refreshes so in-flight HTTP Range
+    /// / DuckDB queries against replicas do not 404 immediately after compaction.
+    pub(crate) async fn open_read_only(io: Arc<RunIo>, deletion_grace: Duration) -> Result<Self> {
         let current_key = io.prefixed_key("CURRENT");
         let (manifest, etag) = match io.get_with_etag(&current_key).await? {
             Some((raw, etag)) => (decode_manifest(&raw)?, etag),
             None => (Manifest::empty(), String::new()),
         };
-        Ok(Self {
+        Ok(Self::from_initial(
             io,
             current_key,
-            read_only: true,
-            deletion_grace: Duration::ZERO,
-            view: ArcSwap::from_pointee(manifest.clone()),
-            publish_gate: Mutex::new(PublisherState { etag, manifest }),
-            active_snapshots: std::sync::Mutex::new(Vec::new()),
-            retired: std::sync::Mutex::new(Vec::new()),
-            fenced_out: AtomicBool::new(false),
-        })
+            true,
+            deletion_grace,
+            etag,
+            manifest,
+        ))
     }
 
-    /// Install a new authoritative view while recording the superseded snapshot's weak pointer
-    /// so multi-generation readers stay protected across arbitrarily many subsequent commits.
-    fn install_view(&self, next: Manifest, retired_keys: Vec<String>) {
+    /// Install a new authoritative view atomically while recording both the superseded snapshot's
+    /// weak pointer AND every run removed between `prev` and `next` (plus any explicit retired keys).
+    fn install_view(&self, next: Manifest, explicit_retired_keys: Vec<String>) {
         let next_gen = next.generation;
+        let next_live_ids: HashSet<String> = next.live_runs.iter().map(|r| r.id.clone()).collect();
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
-        let retired_runs: Vec<RetiredRunMeta> = if retired_keys.is_empty() {
-            Vec::new()
-        } else {
-            let key_set: HashSet<&str> = retired_keys.iter().map(String::as_str).collect();
-            prev.live_runs
-                .iter()
-                .filter(|r| key_set.contains(r.object_key.as_str()))
-                .map(|r| RetiredRunMeta {
+
+        // Automatically derive any runs dropped between `prev` and `next` (covers adopted manifests
+        // after delayed compaction/retention CAS AND replica refreshes!).
+        let mut retired_keys: Vec<String> = explicit_retired_keys;
+        let mut seen_keys: HashSet<String> = retired_keys.iter().cloned().collect();
+        let mut retired_runs: Vec<RetiredRunMeta> = Vec::new();
+        for r in &prev.live_runs {
+            let removed = !next_live_ids.contains(&r.id) || seen_keys.contains(&r.object_key);
+            if removed {
+                if seen_keys.insert(r.object_key.clone()) {
+                    retired_keys.push(r.object_key.clone());
+                }
+                retired_runs.push(RetiredRunMeta {
                     id: r.id.clone(),
                     object_key: r.object_key.clone(),
-                    object_bytes: r.object_bytes,
-                })
-                .collect()
-        };
-        let weak = Arc::downgrade(&prev);
-        drop(prev);
-
-        {
-            let mut snaps = self.active_snapshots.lock().unwrap();
-            snaps.retain(|(_, w)| w.strong_count() > 0);
-            if weak.strong_count() > 0 {
-                snaps.push((prev_gen, weak));
+                    parquet_http_len: r.parquet_http_len(),
+                });
             }
         }
 
-        if !retired_keys.is_empty() {
-            self.retired.lock().unwrap().push(RetiredBatch {
+        let weak = Arc::downgrade(&prev);
+        drop(prev);
+
+        // Single-mutex update ensures `reclaim_drained_retired` can NEVER observe a retired batch
+        // without also observing the active snapshot weak pointer that references it.
+        let mut state = self.retirement.lock().unwrap();
+        state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
+        if weak.strong_count() > 0 {
+            state.active_snapshots.push((prev_gen, weak));
+        }
+        if !retired_keys.is_empty() || !retired_runs.is_empty() {
+            state.retired.push(RetiredBatch {
                 retired_at_gen: next_gen,
                 retired_at: Instant::now(),
                 keys: retired_keys,
                 runs: retired_runs,
             });
         }
+        // On read-only replicas, keep memory bounded by pruning grace-expired metadata entries
+        // (replicas never issue S3 DELETEs).
+        if self.read_only {
+            let min_live_gen = state.active_snapshots.iter().map(|(g, _)| *g).min();
+            let grace = self.deletion_grace;
+            state.retired.retain(|b| {
+                let readers_drained = min_live_gen.map_or(true, |mg| mg >= b.retired_at_gen);
+                let grace_elapsed = b.retired_at.elapsed() >= grace;
+                !(readers_drained && grace_elapsed)
+            });
+        }
     }
 
-    /// Look up `(object_key, object_bytes)` for a live run (or a recently retired run still
+    /// Look up `(object_key, parquet_http_len)` for a live run (or a recently retired run still
     /// protected inside its deletion grace window) so HTTP Range/DuckDB readers never 404 mid-query.
     pub(crate) fn lookup_run_for_range(&self, run_id: &str) -> Option<(String, u64)> {
         let snap = self.pin();
         if let Some(r) = snap.live_runs.iter().find(|r| r.id == run_id) {
-            return Some((r.object_key.clone(), r.object_bytes));
+            return Some((r.object_key.clone(), r.parquet_http_len()));
         }
-        let guard = self.retired.lock().unwrap();
-        for batch in guard.iter() {
+        let state = self.retirement.lock().unwrap();
+        for batch in &state.retired {
             if let Some(m) = batch.runs.iter().find(|r| r.id == run_id) {
-                return Some((m.object_key.clone(), m.object_bytes));
+                return Some((m.object_key.clone(), m.parquet_http_len));
             }
         }
         None
     }
 
     fn retired_keys_set(&self) -> HashSet<String> {
-        let guard = self.retired.lock().unwrap();
+        let state = self.retirement.lock().unwrap();
         let mut out = HashSet::new();
-        for batch in guard.iter() {
+        for batch in &state.retired {
             for k in &batch.keys {
                 out.insert(k.clone());
             }
@@ -949,21 +1002,18 @@ impl Catalog {
 
     /// Delete any retired S3 objects whose superseded `Manifest` snapshots (across ALL prior
     /// generations) have zero remaining active readers AND whose replica deletion grace window
-    /// has elapsed. Fenced writers never delete objects.
+    /// has elapsed. Checks pins and batches under one lock atomically. Fenced writers never delete.
     pub(crate) async fn reclaim_drained_retired(&self) {
         if self.read_only || self.is_fenced_out() {
             return;
         }
-        let min_live_gen: Option<u64> = {
-            let mut snaps = self.active_snapshots.lock().unwrap();
-            snaps.retain(|(_, w)| w.strong_count() > 0);
-            snaps.iter().map(|(g, _)| *g).min()
-        };
         let ready_keys: Vec<String> = {
-            let mut guard = self.retired.lock().unwrap();
+            let mut state = self.retirement.lock().unwrap();
+            state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
+            let min_live_gen = state.active_snapshots.iter().map(|(g, _)| *g).min();
             let mut ready = Vec::new();
-            let mut keep = Vec::with_capacity(guard.len());
-            for batch in guard.drain(..) {
+            let mut keep = Vec::with_capacity(state.retired.len());
+            for batch in state.retired.drain(..) {
                 let readers_drained =
                     min_live_gen.map_or(true, |min_g| min_g >= batch.retired_at_gen);
                 let grace_elapsed = batch.retired_at.elapsed() >= self.deletion_grace;
@@ -973,7 +1023,7 @@ impl Catalog {
                     keep.push(batch);
                 }
             }
-            *guard = keep;
+            state.retired = keep;
             ready
         };
         for key in ready_keys {

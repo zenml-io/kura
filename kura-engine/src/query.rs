@@ -27,8 +27,9 @@ use crate::run::{
     scan_row_group_fts_fallback_uncached, RowGroupRange, RoutesSidecar, RunRef,
 };
 use crate::search::{
-    eval_expr_in_run, expr_needs_cols, expr_verify_columns, parse_query, primary_snippet_needle,
-    row_group_key, run_may_match_time_bounds, verify_row_resolved,
+    eval_expr_in_run, expr_needs_cols, expr_requires_v3_fts, expr_verify_columns, parse_query,
+    primary_snippet_needle, row_group_key, run_may_match_time_bounds, validate_group_by,
+    verify_row_resolved,
 };
 use crate::store::RunIo;
 
@@ -730,6 +731,67 @@ fn span_to_complex_hit(s: &TraceSpan, snippet_needle: &str) -> SearchSpanHit {
     })
 }
 
+/// Fast ordinal -> `TraceId` lookup built from `RoutesSidecar::traces`.
+struct OrdinalTraceMap {
+    /// Sorted by `lo` ascending; intervals are disjoint `[lo, hi)` row ranges.
+    intervals: Vec<(u32, u32, TraceId)>,
+}
+
+impl OrdinalTraceMap {
+    fn from_routes(routes: &RoutesSidecar) -> Self {
+        let total: usize = routes.traces.iter().map(|(_, ivs)| ivs.len()).sum();
+        let mut intervals = Vec::with_capacity(total);
+        for &(tid, ref ivs) in &routes.traces {
+            for &(lo, hi) in ivs {
+                intervals.push((lo, hi, tid));
+            }
+        }
+        intervals.sort_unstable_by_key(|&(lo, _, _)| lo);
+        Self { intervals }
+    }
+
+    fn trace_for_ordinal(&self, ord: u32) -> Option<TraceId> {
+        let idx = self.intervals.partition_point(|&(lo, _, _)| lo <= ord);
+        if idx == 0 {
+            return None;
+        }
+        let (lo, hi, tid) = self.intervals[idx - 1];
+        if ord >= lo && ord < hi {
+            Some(tid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Select the top `limit` newest distinct traces from `matched` in one run.
+fn top_k_newest_distinct_traces(
+    fts: &crate::index::FtsIndex,
+    trace_map: &OrdinalTraceMap,
+    matched: &RoaringBitmap,
+    limit: usize,
+) -> Vec<(i64, u32, Option<TraceId>)> {
+    if limit == 0 || matched.is_empty() {
+        return Vec::new();
+    }
+    let ranked = fts.top_k_newest_ordinals(matched, matched.len() as usize);
+    let mut seen: HashSet<TraceId> = HashSet::with_capacity(limit);
+    let mut out = Vec::with_capacity(limit);
+    for (ts, ord) in ranked {
+        let tid = trace_map.trace_for_ordinal(ord);
+        if let Some(t) = tid {
+            if !seen.insert(t) {
+                continue;
+            }
+        }
+        out.push((ts, ord, tid));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 /// Complex boolean + phrase + wildcard + field-scoped + metadata + JSON-attribute search (`POST /v1/search`).
 pub(crate) async fn execute_complex_search(
     io: &RunIo,
@@ -753,8 +815,11 @@ pub(crate) async fn execute_complex_search(
     } else {
         group_by
     };
+    validate_group_by(&group_by)?;
 
-    let need_cols = expr_needs_cols(&expr) || group_by != "agent";
+    let need_cols =
+        expr_needs_cols(&expr) || (req.count != SearchCountMode::None && group_by != "agent");
+    let need_v3_fts = expr_requires_v3_fts(&expr);
     let (need_p, need_c, need_t) = expr_verify_columns(&expr);
     let snippet_needle = primary_snippet_needle(&expr);
 
@@ -766,21 +831,17 @@ pub(crate) async fn execute_complex_search(
         .collect();
     runs_newest.sort_by(|a, b| b.max_start_ms.cmp(&a.max_start_ms));
 
-    let take_per_run = match req.return_mode {
-        SearchReturnMode::Spans => limit,
-        SearchReturnMode::Traces => (limit * 4).min(1_000),
-    };
-
     let mut total_matches = 0u64;
     let mut total_matches_upper_bound = 0u64;
     let mut count_is_exact = true;
     let mut verified_rows = 0u64;
     let mut group_totals: BTreeMap<String, u64> = BTreeMap::new();
-    let mut global_candidates: Vec<(i64, usize, u32)> = Vec::new();
+    let mut global_candidates: Vec<(i64, usize, u32, Option<TraceId>)> = Vec::new();
 
     for (run_idx, run) in runs_newest.iter().enumerate() {
         // Early stop for `count == None` once we have `limit` hits strictly newer than remaining runs.
-        if req.count == SearchCountMode::None
+        if limit > 0
+            && req.count == SearchCountMode::None
             && req.return_mode == SearchReturnMode::Spans
             && global_candidates.len() >= limit
         {
@@ -797,6 +858,11 @@ pub(crate) async fn execute_complex_search(
         } else {
             None
         };
+        if (need_cols && cols.is_none()) || (need_v3_fts && !fts.is_field_prefixed()) {
+            return Err(KuraError::InvalidInput(
+                "legacy runs require POST /v1/compact before running this search query".into(),
+            ));
+        }
         let eval = eval_expr_in_run(io, run, &fts, cols.as_deref(), &expr).await?;
         if eval.surely.is_empty() && eval.maybe.is_empty() {
             continue;
@@ -804,49 +870,99 @@ pub(crate) async fn execute_complex_search(
 
         let mut matched: RoaringBitmap = eval.surely;
         let mut unverified_in_run = 0u64;
+        let mut cached_routes: Option<Arc<RoutesSidecar>> = None;
+        let mut cached_trace_map: Option<OrdinalTraceMap> = None;
 
         if !eval.maybe.is_empty() {
             let routes = load_routes(io, run).await?;
             match req.count {
                 SearchCountMode::Exact => {
-                    let all_maybe: Vec<u32> = eval.maybe.iter().collect();
-                    verified_rows += all_maybe.len() as u64;
-                    let text_rows = read_text_columns_for_ordinals_uncached(
-                        io, run, &routes, &all_maybe, need_p, need_c, need_t,
-                    )
-                    .await?;
-                    let resolved = eval.resolved;
-                    let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
-                        let mut ok = Vec::new();
-                        for (ord, p, c, t) in text_rows {
-                            let p_lo = p.as_deref().map(lower_like_duckdb);
-                            let c_lo = c.as_deref().map(lower_like_duckdb);
-                            let t_lo = t.as_deref().map(lower_like_duckdb);
-                            if verify_row_resolved(
-                                &resolved,
-                                ord,
-                                p_lo.as_deref(),
-                                c_lo.as_deref(),
-                                t_lo.as_deref(),
-                            ) {
-                                ok.push(ord);
+                    // Verify per row group so peak verification memory stays O(1 row group)
+                    // instead of materializing all candidate payloads in a run at once.
+                    let resolved = Arc::new(eval.resolved);
+                    let mut maybe_iter = eval.maybe.iter().peekable();
+                    for rg in &routes.row_groups {
+                        while let Some(&ord) = maybe_iter.peek() {
+                            if ord < rg.row_start {
+                                maybe_iter.next();
+                            } else {
+                                break;
                             }
                         }
-                        ok
-                    })
-                    .await
-                    .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
-                    for ord in confirmed {
-                        matched.insert(ord);
+                        let mut rg_ords = Vec::new();
+                        while let Some(&ord) = maybe_iter.peek() {
+                            if ord < rg.row_end {
+                                rg_ords.push(ord);
+                                maybe_iter.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        if rg_ords.is_empty() {
+                            continue;
+                        }
+                        verified_rows += rg_ords.len() as u64;
+                        let text_rows = read_text_columns_for_ordinals_uncached(
+                            io, run, &routes, &rg_ords, need_p, need_c, need_t,
+                        )
+                        .await?;
+                        let res_clone = resolved.clone();
+                        let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
+                            let mut ok = Vec::new();
+                            for (ord, p, c, t) in text_rows {
+                                let p_lo = p.as_deref().map(lower_like_duckdb);
+                                let c_lo = c.as_deref().map(lower_like_duckdb);
+                                let t_lo = t.as_deref().map(lower_like_duckdb);
+                                if verify_row_resolved(
+                                    &res_clone,
+                                    ord,
+                                    p_lo.as_deref(),
+                                    c_lo.as_deref(),
+                                    t_lo.as_deref(),
+                                ) {
+                                    ok.push(ord);
+                                }
+                            }
+                            ok
+                        })
+                        .await
+                        .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
+                        for ord in confirmed {
+                            matched.insert(ord);
+                        }
                     }
                 }
                 SearchCountMode::Bound | SearchCountMode::None => {
-                    // Verify newest `maybe` candidates first in batches until `take_per_run` is filled.
-                    let ranked_maybe = fts.top_k_newest_ordinals(&eval.maybe, eval.maybe.len() as usize);
-                    let batch_sz = (take_per_run * 2).clamp(64, 512);
+                    // Verify newest `maybe` candidates first in batches. Stop ONLY when we already
+                    // hold `limit` confirmed hits (or distinct traces) whose `limit`-th newest
+                    // timestamp is >= the newest remaining unverified candidate.
+                    if req.return_mode == SearchReturnMode::Traces {
+                        cached_trace_map = Some(OrdinalTraceMap::from_routes(&routes));
+                    }
+                    let ranked_maybe =
+                        fts.top_k_newest_ordinals(&eval.maybe, eval.maybe.len() as usize);
+                    let batch_sz = (limit * 2).clamp(64, 512);
                     let mut checked = 0usize;
                     let resolved = Arc::new(eval.resolved);
-                    while checked < ranked_maybe.len() && (matched.len() as usize) < take_per_run {
+                    while checked < ranked_maybe.len() {
+                        if limit == 0 {
+                            break;
+                        }
+                        let next_maybe_ts = ranked_maybe[checked].0;
+                        let threshold_met = match req.return_mode {
+                            SearchReturnMode::Spans => {
+                                let top = fts.top_k_newest_ordinals(&matched, limit);
+                                top.len() >= limit && top[limit - 1].0 >= next_maybe_ts
+                            }
+                            SearchReturnMode::Traces => {
+                                let tm = cached_trace_map.as_ref().unwrap();
+                                let top = top_k_newest_distinct_traces(&fts, tm, &matched, limit);
+                                top.len() >= limit && top[limit - 1].0 >= next_maybe_ts
+                            }
+                        };
+                        if threshold_met {
+                            break;
+                        }
                         let end = (checked + batch_sz).min(ranked_maybe.len());
                         let batch_ords: Vec<u32> =
                             ranked_maybe[checked..end].iter().map(|&(_, o)| o).collect();
@@ -887,6 +1003,7 @@ pub(crate) async fn execute_complex_search(
                     }
                 }
             }
+            cached_routes = Some(routes);
         }
 
         let matched_count = matched.len();
@@ -907,8 +1024,27 @@ pub(crate) async fn execute_complex_search(
             }
         }
 
-        for (ts, ord) in fts.top_k_newest_ordinals(&matched, take_per_run) {
-            global_candidates.push((ts, run_idx, ord));
+        if limit > 0 && !matched.is_empty() {
+            match req.return_mode {
+                SearchReturnMode::Spans => {
+                    for (ts, ord) in fts.top_k_newest_ordinals(&matched, limit) {
+                        global_candidates.push((ts, run_idx, ord, None));
+                    }
+                }
+                SearchReturnMode::Traces => {
+                    if cached_trace_map.is_none() {
+                        let routes = match cached_routes {
+                            Some(r) => r,
+                            None => load_routes(io, run).await?,
+                        };
+                        cached_trace_map = Some(OrdinalTraceMap::from_routes(&routes));
+                    }
+                    let tm = cached_trace_map.as_ref().unwrap();
+                    for (ts, ord, tid) in top_k_newest_distinct_traces(&fts, tm, &matched, limit) {
+                        global_candidates.push((ts, run_idx, ord, tid));
+                    }
+                }
+            }
         }
     }
 
@@ -917,14 +1053,17 @@ pub(crate) async fn execute_complex_search(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    let fetch_cap = match req.return_mode {
-        SearchReturnMode::Spans => limit,
-        SearchReturnMode::Traces => (limit * 4).min(1_000),
-    };
-    global_candidates.truncate(fetch_cap);
+    if req.return_mode == SearchReturnMode::Traces {
+        let mut seen_traces: HashSet<TraceId> = HashSet::with_capacity(limit);
+        global_candidates.retain(|&(_, _, _, tid)| match tid {
+            Some(t) => seen_traces.insert(t),
+            None => true,
+        });
+    }
+    global_candidates.truncate(limit);
 
     let mut by_run: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for (_, run_idx, ord) in global_candidates {
+    for (_, run_idx, ord, _) in global_candidates {
         by_run.entry(run_idx).or_default().push(ord);
     }
 

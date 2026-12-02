@@ -328,6 +328,9 @@ fn is_indexed_exact_term(s_lower: &str) -> bool {
     valid_ident && has_alpha && !has_edge_sep && bytes.len() >= 3
 }
 
+const MAX_SEARCH_QUERY_BYTES: usize = 8 * 1024;
+const MAX_PARSER_DEPTH: usize = 64;
+
 fn build_text_matcher(raw: &str, force_phrase: bool) -> Result<TextMatch> {
     if raw.is_empty() {
         return Err(KuraError::InvalidInput("empty search term".into()));
@@ -338,13 +341,24 @@ fn build_text_matcher(raw: &str, force_phrase: bool) -> Result<TextMatch> {
     }
     if lower.starts_with('*') && lower.ends_with('*') && lower.len() >= 3 {
         let inner = &lower[1..lower.len() - 1];
-        if !inner.is_empty() && !inner.contains('*') && inner.len() <= 64 {
-            return Ok(TextMatch::Infix(inner.to_string()));
+        if !inner.is_empty() && !inner.contains('*') {
+            if inner.len() <= 64 && inner.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Ok(TextMatch::Infix(inner.to_string()));
+            }
+            // Non-ASCII or separator-containing infix (e.g. `*café*`, `*b&rate*`, >64B):
+            // route through phrase candidate+verification for 100% exactness!
+            return Ok(TextMatch::Phrase(inner.to_string()));
         }
     }
     if let Some(prefix) = lower.strip_suffix('*') {
         if !prefix.is_empty() && !prefix.contains('*') && prefix.len() <= 64 {
-            return Ok(TextMatch::Prefix(prefix.to_string()));
+            if prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Ok(TextMatch::Prefix(prefix.to_string()));
+            }
+            return Ok(TextMatch::Phrase(prefix.to_string()));
         }
     }
     if is_indexed_exact_term(&lower) {
@@ -366,9 +380,24 @@ struct Parser {
     toks: Vec<Tok>,
     pos: usize,
     now_ms: i64,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSER_DEPTH {
+            return Err(KuraError::InvalidInput(format!(
+                "search query nesting exceeds maximum depth {MAX_PARSER_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -420,7 +449,9 @@ impl Parser {
     fn parse_not(&mut self) -> Result<Expr> {
         if matches!(self.peek(), Some(Tok::Not)) {
             self.next();
+            self.enter_depth()?;
             let inner = self.parse_not()?;
+            self.leave_depth();
             return Ok(Expr::Not(Box::new(inner)));
         }
         self.parse_primary()
@@ -429,7 +460,9 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr> {
         match self.next() {
             Some(Tok::LParen) => {
+                self.enter_depth()?;
                 let inner = self.parse_or()?;
+                self.leave_depth();
                 if !matches!(self.next(), Some(Tok::RParen)) {
                     return Err(KuraError::InvalidInput("missing closing ')' in search query".into()));
                 }
@@ -604,6 +637,12 @@ impl Parser {
 }
 
 pub(crate) fn parse_query(q: &str, now_ms: i64) -> Result<Expr> {
+    if q.len() > MAX_SEARCH_QUERY_BYTES {
+        return Err(KuraError::InvalidInput(format!(
+            "search query length {} exceeds {MAX_SEARCH_QUERY_BYTES}-byte limit",
+            q.len()
+        )));
+    }
     let trimmed = q.trim();
     if trimmed.is_empty() {
         return Ok(Expr::MatchAll);
@@ -616,6 +655,7 @@ pub(crate) fn parse_query(q: &str, now_ms: i64) -> Result<Expr> {
         toks,
         pos: 0,
         now_ms,
+        depth: 0,
     };
     let expr = parser.parse_or()?;
     if parser.pos < parser.toks.len() {
@@ -625,6 +665,37 @@ pub(crate) fn parse_query(q: &str, now_ms: i64) -> Result<Expr> {
         )));
     }
     Ok(expr)
+}
+
+pub(crate) fn validate_group_by(group_by: &str) -> Result<()> {
+    match group_by {
+        "agent" | "status" | "model" | "provider" | "tool_name" | "tool" | "span_type" => Ok(()),
+        other => Err(KuraError::InvalidInput(format!(
+            "unsupported group_by '{other}' (expected agent, status, model, provider, tool_name, or span_type)"
+        ))),
+    }
+}
+
+/// True if this query relies on FTS v3 features (field-prefixed terms, JSON `attr.*` terms,
+/// or compound identifiers containing separators) that legacy v1/v2 runs cannot answer accurately.
+pub(crate) fn expr_requires_v3_fts(expr: &Expr) -> bool {
+    match expr {
+        Expr::AttrEq { .. } => true,
+        Expr::Text { scope, matcher } => {
+            if *scope != TextScope::All {
+                return true;
+            }
+            match matcher {
+                TextMatch::Exact(s) | TextMatch::Prefix(s) => {
+                    !s.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+                _ => false,
+            }
+        }
+        Expr::Not(inner) => expr_requires_v3_fts(inner),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(expr_requires_v3_fts),
+        _ => false,
+    }
 }
 
 /// Check if a run's `[min_start_ms, max_start_ms]` can possibly match top-level time bounds.

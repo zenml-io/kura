@@ -94,6 +94,22 @@ impl RunRef {
             self.max_start_ms
         }
     }
+
+    /// True if this `.krun` object uses the footer-last Parquet-polyglot layout
+    /// (`[row_groups | sidecars | parquet_footer]`), false for legacy `[parquet | sidecars]` runs.
+    pub(crate) fn is_footer_last(&self) -> bool {
+        self.routes.offset < self.parquet.len
+    }
+
+    /// Byte length to expose over HTTP `/v1/runs/{id}.parquet` so DuckDB/PyArrow always see a
+    /// valid Parquet tail (`object_bytes` for footer-last runs, `parquet.len` for legacy runs).
+    pub(crate) fn parquet_http_len(&self) -> u64 {
+        if self.is_footer_last() {
+            self.object_bytes
+        } else {
+            self.parquet.len
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

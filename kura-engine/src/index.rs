@@ -202,7 +202,23 @@ fn index_field_tokens(
             let has_sep = slice.iter().any(|&b| is_ident_sep(b));
             let has_alpha = slice.iter().any(|&b| b.is_ascii_alphabetic());
             if has_sep && has_alpha {
-                insert_prefixed_term(field, &lower[start..end], row_ord, map);
+                let whole = &lower[start..end];
+                insert_prefixed_term(field, whole, row_ord, map);
+                // Also index sub-identifiers split on `/` and `:` so e.g. `claude-opus-4-6` inside
+                // `anthropic/claude-opus-4-6` or `rate_limit_exceeded` inside `error.code:rate_limit_exceeded`
+                // matches directly in O(len)!
+                if whole.contains('/') || whole.contains(':') {
+                    for part in whole.split(|c| c == '/' || c == ':') {
+                        let p = part.trim_matches(|c: char| is_ident_sep(c as u8));
+                        if p.len() >= 3
+                            && p.len() < whole.len()
+                            && p.bytes().any(is_ident_sep)
+                            && p.bytes().any(|b| b.is_ascii_alphabetic())
+                        {
+                            insert_prefixed_term(field, p, row_ord, map);
+                        }
+                    }
+                }
             }
         }
     }

@@ -317,7 +317,7 @@ async fn handle_otlp_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Response, (StatusCode, String)> {
-    let _permit = state
+    let permit = state
         .ingest_sem
         .clone()
         .acquire_owned()
@@ -345,7 +345,11 @@ async fn handle_otlp_traces(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
     .map_err(map_ingest_err)?;
 
-    let receipt = state.engine.ingest(batch).await.map_err(map_ingest_err)?;
+    let receipt = state
+        .engine
+        .ingest_with_permit(batch, Some(permit))
+        .await
+        .map_err(map_ingest_err)?;
     if is_proto {
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
@@ -369,7 +373,7 @@ async fn handle_ingest(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let _permit = state
+    let permit = state
         .ingest_sem
         .clone()
         .acquire_owned()
@@ -387,7 +391,11 @@ async fn handle_ingest(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
     .map_err(map_ingest_err)?;
 
-    let receipt = state.engine.ingest(batch).await.map_err(map_ingest_err)?;
+    let receipt = state
+        .engine
+        .ingest_with_permit(batch, Some(permit))
+        .await
+        .map_err(map_ingest_err)?;
     Ok(Json(receipt))
 }
 
@@ -642,28 +650,36 @@ async fn handle_get_run_range(
         return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
     };
 
-    if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        let Ok((start, end)) = parse_byte_range(range_hdr, total) else {
-            let mut h = HeaderMap::new();
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+    let expected_etag = format!("\"{run_id}\"");
+    let if_range_matches = match req_headers.get(header::IF_RANGE) {
+        None => true,
+        Some(v) => v.to_str().ok().map(str::trim) == Some(expected_etag.as_str()),
+    };
+
+    if if_range_matches {
+        if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let Ok((start, end)) = parse_byte_range(range_hdr, total) else {
+                let mut h = HeaderMap::new();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    h.insert(header::CONTENT_RANGE, v);
+                }
+                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
+            };
+            let len = end - start + 1;
+            let Some((bytes, total_sz)) = state
+                .engine
+                .read_run_range(run_id, start, len)
+                .await
+                .map_err(map_err)?
+            else {
+                return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+            };
+            let mut h = run_common_headers(run_id, bytes.len() as u64);
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_sz}")) {
                 h.insert(header::CONTENT_RANGE, v);
             }
-            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
-        };
-        let len = end - start + 1;
-        let Some((bytes, total_sz)) = state
-            .engine
-            .read_run_range(run_id, start, len)
-            .await
-            .map_err(map_err)?
-        else {
-            return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
-        };
-        let mut h = run_common_headers(run_id, bytes.len() as u64);
-        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_sz}")) {
-            h.insert(header::CONTENT_RANGE, v);
+            return Ok((StatusCode::PARTIAL_CONTENT, h, bytes).into_response());
         }
-        return Ok((StatusCode::PARTIAL_CONTENT, h, bytes).into_response());
     }
 
     let Some((bytes, _)) = state
