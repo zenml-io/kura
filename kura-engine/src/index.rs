@@ -15,7 +15,7 @@
 //!
 //! Transparently decodes legacy v1 and v2 FTS sidecars as well.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 use roaring::RoaringBitmap;
@@ -132,9 +132,20 @@ fn insert_prefixed_term(
     field: u8,
     term: &str,
     row_ord: u32,
-    map: &mut BTreeMap<Vec<u8>, RoaringBitmap>,
+    map: &mut HashMap<Vec<u8>, RoaringBitmap>,
 ) {
-    let mut key = Vec::with_capacity(1 + term.len());
+    // Repeat terms are found with a stack key, so only a new term allocates.
+    let mut stack = [0u8; 1 + MAX_WINDOW_BYTES];
+    let len = 1 + term.len();
+    if len <= stack.len() {
+        stack[0] = field;
+        stack[1..len].copy_from_slice(term.as_bytes());
+        if let Some(bm) = map.get_mut(&stack[..len]) {
+            bm.insert(row_ord);
+            return;
+        }
+    }
+    let mut key = Vec::with_capacity(len);
     key.push(field);
     key.extend_from_slice(term.as_bytes());
     map.entry(key).or_default().insert(row_ord);
@@ -144,11 +155,28 @@ fn index_field_tokens(
     field: u8,
     text: &str,
     row_ord: u32,
-    map: &mut BTreeMap<Vec<u8>, RoaringBitmap>,
+    map: &mut HashMap<Vec<u8>, RoaringBitmap>,
 ) {
     let lower = lower_like_duckdb(text);
-    let bytes = lower.as_bytes();
+    const MIN_DEDUP_BYTES: usize = 1024;
+    if lower.len() < MIN_DEDUP_BYTES {
+        visit_index_terms(&lower, |term| {
+            insert_prefixed_term(field, term, row_ord, map)
+        });
+        return;
+    }
 
+    let mut terms = HashSet::new();
+    visit_index_terms(&lower, |term| {
+        terms.insert(term);
+    });
+    for term in terms {
+        insert_prefixed_term(field, term, row_ord, map);
+    }
+}
+
+fn visit_index_terms<'a>(lower: &'a str, mut emit: impl FnMut(&'a str)) {
+    let bytes = lower.as_bytes();
     // 1. Standard ASCII alphanumeric tokens (with 128B/65B sliding windows for substring parity).
     let mut i = 0;
     while i < bytes.len() {
@@ -162,12 +190,12 @@ fn index_field_tokens(
         if i > start {
             let tok = &lower[start..i];
             if tok.len() <= MAX_WINDOW_BYTES {
-                insert_prefixed_term(field, tok, row_ord, map);
+                emit(tok);
             } else {
                 let mut pos = 0;
                 while pos < tok.len() {
                     let end = (pos + MAX_WINDOW_BYTES).min(tok.len());
-                    insert_prefixed_term(field, &tok[pos..end], row_ord, map);
+                    emit(&tok[pos..end]);
                     if end == tok.len() {
                         break;
                     }
@@ -203,7 +231,7 @@ fn index_field_tokens(
             let has_alpha = slice.iter().any(|&b| b.is_ascii_alphabetic());
             if has_sep && has_alpha {
                 let whole = &lower[start..end];
-                insert_prefixed_term(field, whole, row_ord, map);
+                emit(whole);
                 // Also index sub-identifiers split on `/` and `:` so e.g. `claude-opus-4-6` inside
                 // `anthropic/claude-opus-4-6` or `rate_limit_exceeded` inside `error.code:rate_limit_exceeded`
                 // matches directly in O(len)!
@@ -215,7 +243,7 @@ fn index_field_tokens(
                             && p.bytes().any(is_ident_sep)
                             && p.bytes().any(|b| b.is_ascii_alphabetic())
                         {
-                            insert_prefixed_term(field, p, row_ord, map);
+                            emit(p);
                         }
                     }
                 }
@@ -230,7 +258,7 @@ fn index_json_value(
     depth: usize,
     row_ord: u32,
     count: &mut usize,
-    map: &mut BTreeMap<Vec<u8>, RoaringBitmap>,
+    map: &mut HashMap<Vec<u8>, RoaringBitmap>,
 ) {
     if depth > 5 || *count >= MAX_ATTR_TERMS_PER_SPAN {
         return;
@@ -290,7 +318,7 @@ fn index_json_value(
 fn index_json_attributes(
     attrs_json: &str,
     row_ord: u32,
-    map: &mut BTreeMap<Vec<u8>, RoaringBitmap>,
+    map: &mut HashMap<Vec<u8>, RoaringBitmap>,
 ) {
     let trimmed = attrs_json.trim();
     if trimmed.len() <= 2 || trimmed == "{}" {
@@ -305,7 +333,7 @@ fn index_json_attributes(
 
 /// Build the split-fetch FTS v3 sidecar (`[dict_zstd | postings_blob]`) from spans in physical order.
 pub(crate) fn build_fts_v3(spans: &[Span], zstd_level: i32) -> Result<BuiltFts> {
-    let mut term_postings: BTreeMap<Vec<u8>, RoaringBitmap> = BTreeMap::new();
+    let mut term_postings: HashMap<Vec<u8>, RoaringBitmap> = HashMap::new();
     let mut agent_to_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut agent_dict: Vec<String> = Vec::new();
     let mut row_agents: Vec<u32> = Vec::with_capacity(spans.len());
@@ -338,6 +366,10 @@ pub(crate) fn build_fts_v3(spans: &[Span], zstd_level: i32) -> Result<BuiltFts> 
         }
         index_json_attributes(&span.attributes_json, row_ord, &mut term_postings);
     }
+
+    // The FST and postings blob are written in key order.
+    let mut term_postings: Vec<_> = term_postings.into_iter().collect();
+    term_postings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let mut fst_builder = MapBuilder::memory();
     let mut posting_offsets: Vec<(u32, u32)> = Vec::with_capacity(term_postings.len());
@@ -1070,5 +1102,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn repeated_terms_keep_identical_postings_per_row_and_field() {
+        let long = format!("{}{}", "x".repeat(100), "y".repeat(100));
+        let once = format!("anthropic/claude-opus-4-6 error.code:rate_limit_exceeded {long}");
+        let repeated = vec![once.as_str(); 5].join(" ");
+        let build = |text: &str| {
+            let spans = vec![
+                dummy_span("a1", Some(text), Some(text), "{}"),
+                dummy_span("a1", Some(text), None, "{}"),
+            ];
+            build_fts_v3(&spans, 3).unwrap()
+        };
+        let built = build(&repeated);
+        let baseline = build(&once);
+        assert_eq!(built.dict_len, baseline.dict_len);
+        assert_eq!(built.bytes, baseline.bytes);
+
+        let dict_len = built.dict_len as usize;
+        let dict = decode_fts_v3_dict(&built.bytes[..dict_len]).unwrap();
+        for term in [
+            "claude",
+            "anthropic/claude-opus-4-6",
+            "claude-opus-4-6",
+            "error.code:rate_limit_exceeded",
+            "rate_limit_exceeded",
+            &long[..128],
+            &long[65..193],
+            &long[130..],
+        ] {
+            for (field, rows) in [(FIELD_PROMPT, vec![0, 1]), (FIELD_TOOL, vec![0])] {
+                let refs = dict.lookup_exact_refs(&[field], term).unwrap();
+                let [PostingRef::Remote { offset, len }] = refs[..] else {
+                    panic!("expected one posting for {term}, got {refs:?}");
+                };
+                let start = dict_len + offset as usize;
+                let bm = RoaringBitmap::deserialize_from(&built.bytes[start..start + len as usize])
+                    .unwrap();
+                assert_eq!(bm.iter().collect::<Vec<u32>>(), rows, "{term}");
+            }
+        }
     }
 }

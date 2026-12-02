@@ -23,13 +23,13 @@ use crate::model::{
 use crate::run::{
     build_thread_summaries_from_spans, load_cols, load_filter, load_fts, load_routes,
     read_all_run_spans_uncached, read_row_groups_full_spans, read_row_groups_trace_spans,
-    read_row_groups_trace_spans_uncached, read_text_columns_for_ordinals_uncached,
-    scan_row_group_fts_fallback_uncached, RowGroupRange, RoutesSidecar, RunRef,
+    read_row_groups_trace_spans_uncached, scan_row_group_fts_fallback_uncached, RowGroupRange,
+    RoutesSidecar, RunRef, TextColumnReader,
 };
 use crate::search::{
     eval_expr_in_run, expr_needs_annotations, expr_needs_cols, expr_requires_v3_fts,
     expr_verify_columns, parse_annotations_once, parse_query, primary_snippet_needle,
-    row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved, Expr,
+    row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved, Expr, ResolvedExpr,
 };
 use crate::store::RunIo;
 
@@ -792,6 +792,25 @@ fn top_k_newest_distinct_traces(
     out
 }
 
+pub(crate) fn phrase_candidate_matcher(
+    resolved: ResolvedExpr,
+) -> impl Fn(u32, Option<&str>, Option<&str>, Option<&str>) -> Option<u32> + Clone {
+    let resolved = Arc::new(resolved);
+    move |ord, prompt, completion, tool| {
+        let prompt = prompt.map(lower_like_duckdb);
+        let completion = completion.map(lower_like_duckdb);
+        let tool = tool.map(lower_like_duckdb);
+        verify_row_resolved(
+            &resolved,
+            ord,
+            prompt.as_deref(),
+            completion.as_deref(),
+            tool.as_deref(),
+        )
+        .then_some(ord)
+    }
+}
+
 /// Complex boolean + phrase + wildcard + field-scoped + metadata + JSON-attribute search (`POST /v1/search`).
 pub(crate) async fn execute_complex_search(
     io: &RunIo,
@@ -907,11 +926,12 @@ pub(crate) async fn execute_complex_search_with_max_limit(
                 Some(r) => r,
                 None => load_routes(io, run).await?,
             };
+            let mut text_reader = TextColumnReader::new(io, run, &routes, need_p, need_c, need_t);
+            let confirm = phrase_candidate_matcher(eval.resolved);
             match req.count {
                 SearchCountMode::Exact => {
                     // Verify per row group so peak verification memory stays O(1 row group)
                     // instead of materializing all candidate payloads in a run at once.
-                    let resolved = Arc::new(eval.resolved);
                     let mut maybe_iter = eval.maybe.iter().peekable();
                     for rg in &routes.row_groups {
                         while let Some(&ord) = maybe_iter.peek() {
@@ -934,31 +954,9 @@ pub(crate) async fn execute_complex_search_with_max_limit(
                             continue;
                         }
                         verified_rows += rg_ords.len() as u64;
-                        let text_rows = read_text_columns_for_ordinals_uncached(
-                            io, run, &routes, &rg_ords, need_p, need_c, need_t,
-                        )
-                        .await?;
-                        let res_clone = resolved.clone();
-                        let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
-                            let mut ok = Vec::new();
-                            for (ord, p, c, t) in text_rows {
-                                let p_lo = p.as_deref().map(lower_like_duckdb);
-                                let c_lo = c.as_deref().map(lower_like_duckdb);
-                                let t_lo = t.as_deref().map(lower_like_duckdb);
-                                if verify_row_resolved(
-                                    &res_clone,
-                                    ord,
-                                    p_lo.as_deref(),
-                                    c_lo.as_deref(),
-                                    t_lo.as_deref(),
-                                ) {
-                                    ok.push(ord);
-                                }
-                            }
-                            ok
-                        })
-                        .await
-                        .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
+                        let confirmed = text_reader
+                            .filter_map_ordinals(&rg_ords, confirm.clone())
+                            .await?;
                         for ord in confirmed {
                             matched.insert(ord);
                         }
@@ -975,7 +973,6 @@ pub(crate) async fn execute_complex_search_with_max_limit(
                         fts.top_k_newest_ordinals(&eval.maybe, eval.maybe.len() as usize);
                     let batch_sz = (limit * 2).clamp(64, 512);
                     let mut checked = 0usize;
-                    let resolved = Arc::new(eval.resolved);
                     while checked < ranked_maybe.len() {
                         if limit == 0 {
                             break;
@@ -1000,31 +997,9 @@ pub(crate) async fn execute_complex_search_with_max_limit(
                             ranked_maybe[checked..end].iter().map(|&(_, o)| o).collect();
                         checked = end;
                         verified_rows += batch_ords.len() as u64;
-                        let text_rows = read_text_columns_for_ordinals_uncached(
-                            io, run, &routes, &batch_ords, need_p, need_c, need_t,
-                        )
-                        .await?;
-                        let res_clone = resolved.clone();
-                        let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
-                            let mut ok = Vec::new();
-                            for (ord, p, c, t) in text_rows {
-                                let p_lo = p.as_deref().map(lower_like_duckdb);
-                                let c_lo = c.as_deref().map(lower_like_duckdb);
-                                let t_lo = t.as_deref().map(lower_like_duckdb);
-                                if verify_row_resolved(
-                                    &res_clone,
-                                    ord,
-                                    p_lo.as_deref(),
-                                    c_lo.as_deref(),
-                                    t_lo.as_deref(),
-                                ) {
-                                    ok.push(ord);
-                                }
-                            }
-                            ok
-                        })
-                        .await
-                        .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
+                        let confirmed = text_reader
+                            .filter_map_ordinals(&batch_ords, confirm.clone())
+                            .await?;
                         for ord in confirmed {
                             matched.insert(ord);
                         }
@@ -1035,6 +1010,7 @@ pub(crate) async fn execute_complex_search_with_max_limit(
                     }
                 }
             }
+            drop(text_reader);
             cached_routes = Some(routes);
         }
 
@@ -1210,7 +1186,8 @@ pub(crate) async fn eval_tail_run(
             .await
             .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
         let (need_p, need_c, need_t) = expr_verify_columns(expr);
-        let resolved = Arc::new(eval.resolved);
+        let mut text_reader = TextColumnReader::new(io, run, &routes, need_p, need_c, need_t);
+        let confirm = phrase_candidate_matcher(eval.resolved);
         let mut maybe_iter = eval.maybe.iter().peekable();
         for rg in &routes.row_groups {
             if matched.len() as usize > MAX_TAIL_EVENTS_PER_BATCH {
@@ -1235,31 +1212,9 @@ pub(crate) async fn eval_tail_run(
             if rg_ords.is_empty() {
                 continue;
             }
-            let text_rows = read_text_columns_for_ordinals_uncached(
-                io, run, &routes, &rg_ords, need_p, need_c, need_t,
-            )
-            .await?;
-            let res_clone = resolved.clone();
-            let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
-                let mut ok = Vec::new();
-                for (ord, p, c, t) in text_rows {
-                    let p_lo = p.as_deref().map(lower_like_duckdb);
-                    let c_lo = c.as_deref().map(lower_like_duckdb);
-                    let t_lo = t.as_deref().map(lower_like_duckdb);
-                    if verify_row_resolved(
-                        &res_clone,
-                        ord,
-                        p_lo.as_deref(),
-                        c_lo.as_deref(),
-                        t_lo.as_deref(),
-                    ) {
-                        ok.push(ord);
-                    }
-                }
-                ok
-            })
-            .await
-            .map_err(|e| KuraError::Internal(format!("tail verify join: {e}")))?;
+            let confirmed = text_reader
+                .filter_map_ordinals(&rg_ords, confirm.clone())
+                .await?;
             for ord in confirmed {
                 matched.insert(ord);
             }
