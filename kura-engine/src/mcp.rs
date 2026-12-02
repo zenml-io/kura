@@ -12,13 +12,33 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::engine::Kura;
 use crate::model::{
-    AnnotationInput, SearchRequest, ThreadId, ThreadPatternQuery, TraceDiffRequest, TraceId,
-    TracePatternQuery,
+    AnnotationInput, SearchRequest, SpanDetailWireOut, ThreadId, ThreadPatternQuery,
+    TraceDiffRequest, TraceId, TracePatternQuery,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_SPANS_RETURNED: usize = 500;
+
+fn span_predicate_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "agent": { "type": "string" },
+            "status": { "type": "string" },
+            "span_type": { "type": "string" },
+            "tool_name": { "type": "string" },
+            "model": { "type": "string" },
+            "name": { "type": "string" },
+            "min_duration_ms": { "type": "integer" },
+            "min_input_tokens": { "type": "integer" },
+            "min_cost_usd": { "type": "number" }
+        }
+    })
+}
 
 fn tool_definitions() -> Value {
+    let pred = span_predicate_schema();
     json!([
         {
             "name": "kura_stats",
@@ -30,7 +50,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_search",
-            "description": "Run a complex text + metadata + JSON + score search over AI agent spans. Supports quoted phrases (completion:\"I cannot help with that\"), exact identifiers (tool:rate_limit_exceeded), wildcards (rate_limit*, *watchdog*), boolean AND/OR/NOT, metadata ranges (duration:>30s, cost:>0.05, start:>now-24h), JSON paths (attr.customer.tier:enterprise), and evaluator scores (score.correctness:<0.5, label:flagged).",
+            "description": "Run a complex text + metadata + JSON + score search over AI agent spans. Supports quoted phrases (completion:\"I cannot help with that\"), exact identifiers (tool:rate_limit_exceeded), wildcards (rate_limit*, *watchdog*), boolean AND/OR/NOT, metadata ranges (duration:>30s, cost:>0.05, start:>now-24h), JSON paths (attr.customer.tier:enterprise), and evaluator scores (score.correctness:<0.5, label:flagged, label.cluster:tool-timeout).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,19 +65,21 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_query_traces",
-            "description": "Run agent-native tree and trajectory pattern queries over traces with zero Parquet reads: root/child predicates (e.g. root ok + any child tool error), per-trace tool call counts (search > 5), sub-agent handoff depth, ordered step sequences, ordering checks (verify before submit), tool loop detection (same tool + same args N times), stuck-agent growing-token streaks, and evaluator score filters.",
+            "description": "Run agent-native tree and trajectory pattern queries over traces with zero Parquet reads: root/child predicates (e.g. root ok + any child tool error), per-trace tool call counts (search > 5), sub-agent handoff depth, ordered step sequences, ordering checks (verify before submit), tool loop detection (same tool + same args N times), stuck-agent growing-token streaks, total cost threshold, and evaluator score filters.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "agent": { "type": "string" },
                     "window_start_ms": { "type": "integer" },
                     "window_end_ms": { "type": "integer" },
-                    "root": { "type": "object" },
-                    "any_child": { "type": "object" },
-                    "any_node": { "type": "object" },
-                    "no_node": { "type": "object" },
+                    "root": pred,
+                    "any_child": pred,
+                    "any_node": pred,
+                    "no_node": pred,
                     "tool_count": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "tool_name": { "type": "string" },
                             "min_count": { "type": "integer" },
@@ -67,11 +89,38 @@ fn tool_definitions() -> Value {
                     },
                     "min_depth": { "type": "integer" },
                     "min_handoff_depth": { "type": "integer" },
-                    "sequence": { "type": "array", "items": { "type": "object" } },
-                    "ordering": { "type": "object" },
+                    "sequence": { "type": "array", "items": pred },
+                    "ordering": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "first": pred,
+                            "second": pred,
+                            "must_precede": { "type": "boolean", "default": true }
+                        },
+                        "required": ["first", "second"]
+                    },
                     "min_repeat_tool_loop": { "type": "integer" },
-                    "stuck_agent": { "type": "object" },
-                    "score_filter": { "type": "object" },
+                    "stuck_agent": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "min_growing_steps": { "type": "integer" },
+                            "require_no_final_ok": { "type": "boolean", "default": false }
+                        },
+                        "required": ["min_growing_steps"]
+                    },
+                    "score_filter": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "key": { "type": "string" },
+                            "cmp": { "type": "string", "enum": ["lt", "lte", "gt", "gte", "eq"] },
+                            "value": { "type": "number" },
+                            "label": { "type": "string" }
+                        }
+                    },
+                    "min_total_cost_usd": { "type": "number" },
                     "limit": { "type": "integer", "default": 25 }
                 }
             }
@@ -81,8 +130,11 @@ fn tool_definitions() -> Value {
             "description": "Find multi-turn agent sessions/threads matching frustration signals: repeated identical user prompts (min_repeated_prompts >= 2) or conversations ending right after an error (ended_after_error: true).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "agent": { "type": "string" },
+                    "window_start_ms": { "type": "integer" },
+                    "window_end_ms": { "type": "integer" },
                     "min_repeated_prompts": { "type": "integer" },
                     "ended_after_error": { "type": "boolean" },
                     "min_traces": { "type": "integer" },
@@ -92,7 +144,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_get_trace",
-            "description": "Fetch all spans (with full prompts, completions, tool I/O, attributes) and attached annotations for one trace_id (ULID or 32-char OTel hex).",
+            "description": "Fetch spans (with full prompts, completions, tool I/O, attributes, capped at 500 spans) and attached annotations for one trace_id (ULID or 32-char OTel hex).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -103,7 +155,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_get_thread",
-            "description": "Rebuild a full multi-turn conversation thread in chronological turn order for one thread_id.",
+            "description": "Rebuild a full multi-turn conversation thread in chronological turn order for one thread_id (capped at 500 spans).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,6 +169,7 @@ fn tool_definitions() -> Value {
             "description": "Compare two trace trajectories step-by-step, returning the exact first divergence step, tool additions/removals, and token/cost/latency deltas.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "trace_a": { "type": "string" },
                     "trace_b": { "type": "string" }
@@ -129,6 +182,7 @@ fn tool_definitions() -> Value {
             "description": "Attach a late evaluator score, label, or comment to an existing trace or span (persisted atomically in CURRENT).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "trace_id": { "type": "string" },
                     "span_id": { "type": "string" },
@@ -136,7 +190,8 @@ fn tool_definitions() -> Value {
                     "score": { "type": "number" },
                     "label": { "type": "string" },
                     "comment": { "type": "string" },
-                    "source": { "type": "string", "default": "mcp-agent" }
+                    "source": { "type": "string", "default": "mcp-agent" },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["trace_id", "key"]
             }
@@ -156,77 +211,125 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn execute_tool(engine: &Kura, name: &str, args: Value) -> Result<Value, String> {
+enum ToolCallErr {
+    UnknownTool(String),
+    Execution(String),
+}
+
+async fn execute_tool(
+    engine: &Kura,
+    name: &str,
+    args: Value,
+    allow_writes: bool,
+) -> Result<Value, ToolCallErr> {
     match name {
-        "kura_stats" => serde_json::to_value(engine.stats()).map_err(|e| e.to_string()),
+        "kura_stats" => serde_json::to_value(engine.stats()).map_err(|e| ToolCallErr::Execution(e.to_string())),
         "kura_search" => {
-            let req: SearchRequest =
-                serde_json::from_value(args).map_err(|e| format!("invalid kura_search args: {e}"))?;
-            let resp = engine.search(&req).await.map_err(|e| e.to_string())?;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+            let req: SearchRequest = serde_json::from_value(args)
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_search args: {e}")))?;
+            let resp = engine.search(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_query_traces" => {
             let req: TracePatternQuery = serde_json::from_value(args)
-                .map_err(|e| format!("invalid kura_query_traces args: {e}"))?;
-            let resp = engine.query_traces(&req).await.map_err(|e| e.to_string())?;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_query_traces args: {e}")))?;
+            let resp = engine
+                .query_traces(&req)
+                .await
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_query_threads" => {
             let req: ThreadPatternQuery = serde_json::from_value(args)
-                .map_err(|e| format!("invalid kura_query_threads args: {e}"))?;
-            let resp = engine.query_threads(&req).await.map_err(|e| e.to_string())?;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_query_threads args: {e}")))?;
+            let resp = engine
+                .query_threads(&req)
+                .await
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_get_trace" => {
             let tid_str = args
                 .get("trace_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing trace_id".to_string())?;
-            let tid = TraceId::parse(tid_str).map_err(|e| e.to_string())?;
+                .ok_or_else(|| ToolCallErr::Execution("missing trace_id".to_string()))?;
+            let tid = TraceId::parse(tid_str).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             let spans = engine
                 .query_trace_detail(tid)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let total_spans = spans.len();
+            let truncated = total_spans > MAX_MCP_SPANS_RETURNED;
+            let wire_spans: Vec<SpanDetailWireOut> = spans
+                .into_iter()
+                .take(MAX_MCP_SPANS_RETURNED)
+                .map(SpanDetailWireOut::from)
+                .collect();
             let annotations = engine
                 .list_annotations(Some(tid_str), None)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let spans_val =
+                serde_json::to_value(wire_spans).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let anns_val =
+                serde_json::to_value(annotations).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             Ok(json!({
                 "trace_id": tid.to_ulid_string(),
-                "span_count": spans.len(),
-                "spans": spans,
-                "annotations": annotations,
+                "total_spans": total_spans,
+                "span_count": spans_val.as_array().map_or(0, Vec::len),
+                "truncated": truncated,
+                "spans": spans_val,
+                "annotations": anns_val,
             }))
         }
         "kura_get_thread" => {
             let th_str = args
                 .get("thread_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing thread_id".to_string())?;
+                .ok_or_else(|| ToolCallErr::Execution("missing thread_id".to_string()))?;
             let spans = engine
                 .query_thread_detail(&ThreadId(th_str.to_string()))
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let total_spans = spans.len();
+            let truncated = total_spans > MAX_MCP_SPANS_RETURNED;
+            let wire_spans: Vec<SpanDetailWireOut> = spans
+                .into_iter()
+                .take(MAX_MCP_SPANS_RETURNED)
+                .map(SpanDetailWireOut::from)
+                .collect();
+            let spans_val =
+                serde_json::to_value(wire_spans).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             Ok(json!({
                 "thread_id": th_str,
-                "span_count": spans.len(),
-                "spans": spans,
+                "total_spans": total_spans,
+                "span_count": spans_val.as_array().map_or(0, Vec::len),
+                "truncated": truncated,
+                "spans": spans_val,
             }))
         }
         "kura_diff_traces" => {
             let req: TraceDiffRequest = serde_json::from_value(args)
-                .map_err(|e| format!("invalid kura_diff_traces args: {e}"))?;
-            let resp = engine.diff_traces(&req).await.map_err(|e| e.to_string())?;
-            serde_json::to_value(resp).map_err(|e| e.to_string())
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_diff_traces args: {e}")))?;
+            let resp = engine
+                .diff_traces(&req)
+                .await
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_annotate" => {
+            if !allow_writes {
+                return Err(ToolCallErr::Execution(
+                    "unauthorized: kura_annotate requires admin bearer token on HTTP /mcp".into(),
+                ));
+            }
             let inp: AnnotationInput = serde_json::from_value(args)
-                .map_err(|e| format!("invalid kura_annotate args: {e}"))?;
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_annotate args: {e}")))?;
             let receipt = engine
                 .add_annotations(vec![inp])
                 .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(receipt).map_err(|e| e.to_string())
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(receipt).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_duckdb_view_sql" => {
             let source = args
@@ -243,24 +346,53 @@ async fn execute_tool(engine: &Kura, name: &str, args: Value) -> Result<Value, S
                 .unwrap_or("kura_spans");
             let sql = engine
                 .duckdb_view_sql(source, base_url, view)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             Ok(json!({ "sql": sql }))
         }
-        other => Err(format!("unknown MCP tool '{other}'")),
+        other => Err(ToolCallErr::UnknownTool(format!("unknown MCP tool '{other}'"))),
     }
 }
 
-/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+/// Handle one MCP JSON-RPC 2.0 request object (with writes enabled; used by `--mcp-stdio` and tests).
 pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    handle_rpc_value_with_auth(engine, req, true).await
+}
 
-    if method.starts_with("notifications/") && id.is_none() {
+/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+pub async fn handle_rpc_value_with_auth(
+    engine: &Kura,
+    req: Value,
+    allow_writes: bool,
+) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: expected JSON-RPC object" }
+        }));
+    };
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": { "code": -32600, "message": "Invalid Request: missing string 'method'" }
+        }));
+    };
+    let id = obj.get("id").cloned();
+
+    // JSON-RPC 2.0 notifications omit `id` and expect no response. Never execute mutating
+    // `tools/call` or request-only methods as id-less notifications.
+    if id.is_none() {
         return None;
     }
 
     let id_val = id.unwrap_or(Value::Null);
+    let params = match obj.get("params") {
+        Some(Value::Null) | None => json!({}),
+        Some(v) => v.clone(),
+    };
+
     match method {
         "initialize" => Some(json!({
             "jsonrpc": "2.0",
@@ -289,15 +421,18 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
             }
         })),
         "tools/call" => {
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match execute_tool(engine, name, args).await {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32602, "message": "Invalid params: missing tool 'name'" }
+                }));
+            };
+            let args = match params.get("arguments") {
+                Some(Value::Null) | None => json!({}),
+                Some(v) => v.clone(),
+            };
+            match execute_tool(engine, name, args, allow_writes).await {
                 Ok(val) => {
                     let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
                     Some(json!({
@@ -309,7 +444,15 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
                         }
                     }))
                 }
-                Err(err_msg) => Some(json!({
+                Err(ToolCallErr::UnknownTool(msg)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {
+                        "code": -32602,
+                        "message": msg
+                    }
+                })),
+                Err(ToolCallErr::Execution(err_msg)) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
                     "result": {
@@ -331,7 +474,14 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
 }
 
 /// Run the MCP server over newline-delimited JSON-RPC on stdin/stdout (`kura --mcp-stdio`).
+/// Always shuts down `engine` cleanly even on malformed UTF-8 input or broken pipes.
 pub async fn serve_stdio(engine: Arc<Kura>) -> io::Result<()> {
+    let res = serve_stdio_inner(&engine).await;
+    engine.shutdown().await;
+    res
+}
+
+async fn serve_stdio_inner(engine: &Kura) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -341,7 +491,7 @@ pub async fn serve_stdio(engine: Arc<Kura>) -> io::Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_rpc_value(&engine, req).await,
+            Ok(req) => handle_rpc_value(engine, req).await,
             Err(e) => Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -355,6 +505,5 @@ pub async fn serve_stdio(engine: Arc<Kura>) -> io::Result<()> {
             stdout.flush().await?;
         }
     }
-    engine.shutdown().await;
     Ok(())
 }

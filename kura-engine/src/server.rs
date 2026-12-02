@@ -13,15 +13,15 @@ use axum::{Json, Router};
 use futures::stream;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::engine::Kura;
-use crate::mcp::handle_rpc_value;
+use crate::mcp::handle_rpc_value_with_auth;
 use crate::model::{
     AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter, RetentionRequest,
-    SearchRequest, Span, SpanId, ThreadId, ThreadPatternQuery, TraceDiffRequest, TraceId,
-    TracePatternQuery, TraceSpan,
+    SearchRequest, Span, SpanDetailWireOut, ThreadId, ThreadPatternQuery, TraceDiffRequest,
+    TraceId, TracePatternQuery, TraceSpan, TraceSpanWireOut,
 };
 use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
@@ -34,45 +34,7 @@ const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 struct ServerState {
     engine: Arc<Kura>,
     ingest_sem: Arc<Semaphore>,
-}
-
-#[derive(Serialize)]
-struct SpanWireOut {
-    trace_id: String,
-    span_id: String,
-    parent_span_id: Option<String>,
-    thread_id: String,
-    turn_index: i32,
-    agent: String,
-    name: String,
-    span_type: String,
-    status: String,
-    start_time_ms: i64,
-    end_time_ms: i64,
-    prompt: Option<String>,
-    completion: Option<String>,
-    tool_io_text: Option<String>,
-}
-
-impl From<TraceSpan> for SpanWireOut {
-    fn from(s: TraceSpan) -> Self {
-        Self {
-            trace_id: s.trace_id.to_ulid_string(),
-            span_id: s.span_id.to_ulid_string(),
-            parent_span_id: s.parent_span_id.map(SpanId::to_ulid_string),
-            thread_id: s.thread_id.0,
-            turn_index: s.turn_index,
-            agent: s.agent,
-            name: s.name,
-            span_type: s.span_type,
-            status: s.status,
-            start_time_ms: s.start_time_ms,
-            end_time_ms: s.end_time_ms,
-            prompt: s.prompt,
-            completion: s.completion,
-            tool_io_text: s.tool_io_text,
-        }
-    }
+    is_loopback: bool,
 }
 
 fn map_err(e: KuraError) -> (StatusCode, String) {
@@ -96,9 +58,19 @@ fn map_ingest_err(e: KuraError) -> (StatusCode, String) {
     }
 }
 
-fn verify_admin_auth(engine: &Kura, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, String)> {
-    let Some(expected) = engine.admin_token() else {
-        return Ok(());
+fn verify_admin_auth(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> std::result::Result<(), (StatusCode, String)> {
+    let Some(expected) = state.engine.admin_token() else {
+        if state.is_loopback {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "admin token required on non-loopback listener (set --admin-token / KURA_ADMIN_TOKEN)"
+                .into(),
+        ));
     };
     let provided = headers
         .get(header::AUTHORIZATION)
@@ -119,64 +91,9 @@ fn verify_admin_auth(engine: &Kura, headers: &HeaderMap) -> std::result::Result<
     Ok(())
 }
 
-#[derive(Serialize)]
-struct SpanDetailWireOut {
-    trace_id: String,
-    span_id: String,
-    parent_span_id: Option<String>,
-    thread_id: String,
-    turn_index: i32,
-    agent: String,
-    name: String,
-    span_type: String,
-    status: String,
-    model: Option<String>,
-    provider: Option<String>,
-    tool_name: Option<String>,
-    start_time_ms: i64,
-    end_time_ms: i64,
-    arrival_time_ms: i64,
-    input_tokens: i32,
-    output_tokens: i32,
-    cost_usd: f64,
-    prompt: Option<String>,
-    completion: Option<String>,
-    tool_io_text: Option<String>,
-    attributes_json: String,
-}
-
-impl From<Span> for SpanDetailWireOut {
-    fn from(s: Span) -> Self {
-        Self {
-            trace_id: s.trace_id.to_ulid_string(),
-            span_id: s.span_id.to_ulid_string(),
-            parent_span_id: s.parent_span_id.map(SpanId::to_ulid_string),
-            thread_id: s.thread_id.0,
-            turn_index: s.turn_index,
-            agent: s.agent,
-            name: s.name,
-            span_type: s.span_type,
-            status: s.status,
-            model: s.model,
-            provider: s.provider,
-            tool_name: s.tool_name,
-            start_time_ms: s.start_time_ms,
-            end_time_ms: s.end_time_ms,
-            arrival_time_ms: s.arrival_time_ms,
-            input_tokens: s.input_tokens,
-            output_tokens: s.output_tokens,
-            cost_usd: s.cost_usd,
-            prompt: s.prompt,
-            completion: s.completion,
-            tool_io_text: s.tool_io_text,
-            attributes_json: s.attributes_json,
-        }
-    }
-}
-
 fn stream_spans_ndjson(spans: Vec<TraceSpan>) -> Response {
     let iter = spans.into_iter().map(|span| {
-        let mut line = serde_json::to_vec(&SpanWireOut::from(span)).unwrap_or_default();
+        let mut line = serde_json::to_vec(&TraceSpanWireOut::from(span)).unwrap_or_default();
         line.push(b'\n');
         Ok::<Bytes, std::io::Error>(Bytes::from(line))
     });
@@ -205,8 +122,16 @@ fn stream_full_spans_ndjson(spans: Vec<Span>) -> Response {
 }
 
 pub fn router(engine: Arc<Kura>) -> Router {
+    router_with_loopback(engine, true)
+}
+
+pub fn router_with_loopback(engine: Arc<Kura>, is_loopback: bool) -> Router {
     let ingest_sem = Arc::new(Semaphore::new(engine.max_concurrent_ingests()));
-    let state = ServerState { engine, ingest_sem };
+    let state = ServerState {
+        engine,
+        ingest_sem,
+        is_loopback,
+    };
     Router::new()
         .route("/", get(handle_ui))
         .route("/metrics", get(handle_metrics))
@@ -265,7 +190,7 @@ async fn handle_admin_gc(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    verify_admin_auth(&state.engine, &headers)?;
+    verify_admin_auth(&state, &headers)?;
     let report = state.engine.gc_and_retention().await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -293,9 +218,15 @@ async fn shutdown_signal() {
 
 pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    tracing::info!(addr = %listen_addr, read_only = engine.is_read_only(), "kura http server listening");
+    let is_loopback = listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    tracing::info!(
+        addr = %listen_addr,
+        read_only = engine.is_read_only(),
+        loopback = is_loopback,
+        "kura http server listening"
+    );
     let eng_for_shutdown = engine.clone();
-    axum::serve(listener, router(engine))
+    axum::serve(listener, router_with_loopback(engine, is_loopback))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     eng_for_shutdown.shutdown().await;
@@ -417,7 +348,7 @@ async fn handle_compact(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    verify_admin_auth(&state.engine, &headers)?;
+    verify_admin_auth(&state, &headers)?;
     let report = state.engine.compact_all().await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -627,7 +558,7 @@ fn run_common_headers(run_id: &str, content_len: u64) -> HeaderMap {
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static("private, no-store"),
     );
     if let Ok(v) = HeaderValue::from_str(&format!("\"{run_id}\"")) {
         h.insert(header::ETAG, v);
@@ -782,9 +713,11 @@ async fn handle_list_annotations(
 async fn handle_admin_retention(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<RetentionRequest>,
+    body: Bytes,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    verify_admin_auth(&state.engine, &headers)?;
+    verify_admin_auth(&state, &headers)?;
+    let req: RetentionRequest = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid retention request: {e}")))?;
     let report = state.engine.apply_retention(&req).await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -792,9 +725,11 @@ async fn handle_admin_retention(
 async fn handle_admin_delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<DeleteRequest>,
+    body: Bytes,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    verify_admin_auth(&state.engine, &headers)?;
+    verify_admin_auth(&state, &headers)?;
+    let req: DeleteRequest = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid delete request: {e}")))?;
     let report = state.engine.delete_data(&req).await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -814,9 +749,25 @@ async fn handle_export(
 
 async fn handle_mcp_rpc(
     State(state): State<ServerState>,
-    Json(req): Json<serde_json::Value>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    match handle_rpc_value(&state.engine, req).await {
+    let req: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let allow_writes = verify_admin_auth(&state, &headers).is_ok();
+    match handle_rpc_value_with_auth(&state.engine, req, allow_writes).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

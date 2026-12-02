@@ -140,6 +140,11 @@ pub(crate) enum Expr {
     },
     /// Late-attached annotation label filter (`label:flagged`).
     AnnotationLabel(String),
+    /// Key-scoped annotation label filter (`label.cluster:tool-timeout`).
+    AnnotationKeyLabel {
+        key_lower: String,
+        label_lower: String,
+    },
     /// Matches any span/trace with at least one attached annotation (`has:annotation`).
     HasAnnotation,
     Not(Box<Expr>),
@@ -652,6 +657,12 @@ impl Parser {
                     "label" => {
                         return Ok(Expr::AnnotationLabel(lower_like_duckdb(val)));
                     }
+                    other if other.starts_with("label.") && other.len() > 6 => {
+                        return Ok(Expr::AnnotationKeyLabel {
+                            key_lower: other[6..].to_string(),
+                            label_lower: lower_like_duckdb(val),
+                        });
+                    }
                     "has" if val.eq_ignore_ascii_case("annotation")
                         || val.eq_ignore_ascii_case("annotations")
                         || val.eq_ignore_ascii_case("score") =>
@@ -759,6 +770,7 @@ pub(crate) fn expr_needs_cols(expr: &Expr) -> bool {
         | Expr::MetaCost { .. }
         | Expr::ScoreCmp { .. }
         | Expr::AnnotationLabel(_)
+        | Expr::AnnotationKeyLabel { .. }
         | Expr::HasAnnotation => true,
         Expr::Not(inner) => expr_needs_cols(inner),
         Expr::And(items) | Expr::Or(items) => items.iter().any(expr_needs_cols),
@@ -768,7 +780,10 @@ pub(crate) fn expr_needs_cols(expr: &Expr) -> bool {
 
 pub(crate) fn expr_needs_annotations(expr: &Expr) -> bool {
     match expr {
-        Expr::ScoreCmp { .. } | Expr::AnnotationLabel(_) | Expr::HasAnnotation => true,
+        Expr::ScoreCmp { .. }
+        | Expr::AnnotationLabel(_)
+        | Expr::AnnotationKeyLabel { .. }
+        | Expr::HasAnnotation => true,
         Expr::Not(inner) => expr_needs_annotations(inner),
         Expr::And(items) | Expr::Or(items) => items.iter().any(expr_needs_annotations),
         _ => false,
@@ -1099,15 +1114,48 @@ fn eval_meta_cost(cols: &ColsSidecar, op: CmpOp, value: f64) -> RoaringBitmap {
     bm
 }
 
+/// Pre-parsed annotation record built once per search query so ULIDs and lowercased keys/labels
+/// are not re-parsed on every run x predicate evaluation.
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedAnnotation {
+    pub trace_id: TraceId,
+    pub span_hash: Option<u64>,
+    pub key_lower: String,
+    pub score: Option<f64>,
+    pub label_lower: Option<String>,
+}
+
+pub(crate) fn parse_annotations_once(anns: &[Annotation]) -> Vec<ParsedAnnotation> {
+    let mut out = Vec::with_capacity(anns.len());
+    for a in anns {
+        let Ok(trace_id) = TraceId::parse(&a.trace_id) else {
+            continue;
+        };
+        let span_hash = a
+            .span_id
+            .as_deref()
+            .and_then(|s| SpanId::parse(s).ok())
+            .map(hash_span_id64);
+        out.push(ParsedAnnotation {
+            trace_id,
+            span_hash,
+            key_lower: a.key.to_ascii_lowercase(),
+            score: a.score,
+            label_lower: a.label.as_deref().map(lower_like_duckdb),
+        });
+    }
+    out
+}
+
 fn eval_annotation_predicate(
     routes: Option<&RoutesSidecar>,
     cols: Option<&ColsSidecar>,
-    annotations: &[Annotation],
-    pred: impl Fn(&Annotation) -> bool,
-) -> RoaringBitmap {
+    annotations: &[ParsedAnnotation],
+    pred: impl Fn(&ParsedAnnotation) -> bool,
+) -> Result<RoaringBitmap> {
     let mut bm = RoaringBitmap::new();
     let Some(routes) = routes else {
-        return bm;
+        return Ok(bm);
     };
     let mut trace_wide: HashSet<TraceId> = HashSet::new();
     let mut span_specific: std::collections::HashMap<TraceId, HashSet<u64>> =
@@ -1116,19 +1164,11 @@ fn eval_annotation_predicate(
         if !pred(a) {
             continue;
         }
-        let Ok(tid) = TraceId::parse(&a.trace_id) else {
-            continue;
-        };
-        if let Some(ref sid_str) = a.span_id {
-            if let Ok(sid) = SpanId::parse(sid_str) {
-                span_specific
-                    .entry(tid)
-                    .or_default()
-                    .insert(hash_span_id64(sid));
-                continue;
-            }
+        if let Some(sh) = a.span_hash {
+            span_specific.entry(a.trace_id).or_default().insert(sh);
+        } else {
+            trace_wide.insert(a.trace_id);
         }
-        trace_wide.insert(tid);
     }
     for tid in &trace_wide {
         if let Ok(pos) = routes.traces.binary_search_by_key(tid, |(t, _)| *t) {
@@ -1139,7 +1179,19 @@ fn eval_annotation_predicate(
             }
         }
     }
-    if let Some(cols) = cols {
+    if !span_specific.is_empty() {
+        let Some(cols) = cols else {
+            return Err(KuraError::InvalidInput(
+                "legacy runs require POST /v1/compact before running span-level annotation search"
+                    .into(),
+            ));
+        };
+        if !cols.has_tree_cols {
+            return Err(KuraError::InvalidInput(
+                "legacy runs require POST /v1/compact before running span-level annotation search"
+                    .into(),
+            ));
+        }
         for (tid, hashes) in &span_specific {
             if let Ok(pos) = routes.traces.binary_search_by_key(tid, |(t, _)| *t) {
                 for &(lo, hi) in &routes.traces[pos].1 {
@@ -1154,7 +1206,7 @@ fn eval_annotation_predicate(
             }
         }
     }
-    bm
+    Ok(bm)
 }
 
 /// Evaluate `expr` over one run using FTS v3 bitmaps, `ColsSidecar`, and optional annotations,
@@ -1165,7 +1217,7 @@ pub(crate) async fn eval_expr_in_run(
     fts: &FtsIndex,
     cols: Option<&ColsSidecar>,
     routes: Option<&RoutesSidecar>,
-    annotations: &[Annotation],
+    annotations: &[ParsedAnnotation],
     expr: &Expr,
 ) -> Result<EvalBits> {
     Box::pin(async move {
@@ -1342,7 +1394,7 @@ pub(crate) async fn eval_expr_in_run(
                 let target = *value;
                 let cmp = *op;
                 let bm = eval_annotation_predicate(routes, cols, annotations, |a| {
-                    if !a.key.eq_ignore_ascii_case(key_lower) {
+                    if a.key_lower != *key_lower {
                         return false;
                     }
                     let Some(s) = a.score else {
@@ -1355,7 +1407,7 @@ pub(crate) async fn eval_expr_in_run(
                         CmpOp::Lt => s < target,
                         CmpOp::Lte => s <= target,
                     }
-                });
+                })?;
                 Ok(EvalBits {
                     resolved: ResolvedExpr::Exact(bm.clone()),
                     surely: bm,
@@ -1364,10 +1416,22 @@ pub(crate) async fn eval_expr_in_run(
             }
             Expr::AnnotationLabel(lbl) => {
                 let bm = eval_annotation_predicate(routes, cols, annotations, |a| {
-                    a.label
-                        .as_deref()
-                        .map_or(false, |v| lower_like_duckdb(v) == *lbl)
-                });
+                    a.label_lower.as_deref() == Some(lbl.as_str())
+                })?;
+                Ok(EvalBits {
+                    resolved: ResolvedExpr::Exact(bm.clone()),
+                    surely: bm,
+                    maybe: RoaringBitmap::new(),
+                })
+            }
+            Expr::AnnotationKeyLabel {
+                key_lower,
+                label_lower,
+            } => {
+                let bm = eval_annotation_predicate(routes, cols, annotations, |a| {
+                    a.key_lower == *key_lower
+                        && a.label_lower.as_deref() == Some(label_lower.as_str())
+                })?;
                 Ok(EvalBits {
                     resolved: ResolvedExpr::Exact(bm.clone()),
                     surely: bm,
@@ -1375,7 +1439,7 @@ pub(crate) async fn eval_expr_in_run(
                 })
             }
             Expr::HasAnnotation => {
-                let bm = eval_annotation_predicate(routes, cols, annotations, |_| true);
+                let bm = eval_annotation_predicate(routes, cols, annotations, |_| true)?;
                 Ok(EvalBits {
                     resolved: ResolvedExpr::Exact(bm.clone()),
                     surely: bm,

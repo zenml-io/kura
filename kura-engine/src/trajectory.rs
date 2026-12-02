@@ -4,83 +4,214 @@
 //! `ColsSidecar` v2 (`KRCL2`) + `Annotation` logs with ZERO Parquet payload reads.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-use crate::catalog::Manifest;
+use crate::catalog::{effective_annotations, Manifest};
 use crate::model::{
-    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span, SpanPredicate, ThreadPatternHit,
-    ThreadPatternQuery, ThreadPatternResponse, TraceDiffRequest, TraceDiffResponse, TraceId,
-    TracePatternHit, TracePatternQuery, TracePatternResponse, TraceStepSummary,
+    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span, SpanId, SpanPredicate,
+    ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse, TraceDiffRequest,
+    TraceDiffResponse, TraceId, TracePatternHit, TracePatternQuery, TracePatternResponse,
+    TraceStepSummary,
 };
 use crate::query::execute_trace_detail_query;
-use crate::run::{hash_opt_text64, load_cols, load_routes, ColsSidecar};
+use crate::run::{hash_opt_text64, load_cols, load_routes, ColsSidecar, RoutesSidecar};
 use crate::store::RunIo;
 
-#[derive(Clone, Debug)]
-struct LightSpan {
-    thread_id: String,
-    agent: String,
-    status: String,
-    span_type: String,
-    tool_name: String,
-    model: String,
-    name: String,
-    start_time_ms: i64,
-    duration_ms: i64,
-    input_tokens: i32,
-    output_tokens: i32,
-    cost_usd: f64,
-    tool_io_hash: u64,
-    span_hash: u64,
-    parent_hash: u64,
+const MAX_TRAJECTORY_SCAN_SPANS: usize = 500_000;
+
+struct LoadedRun {
+    cols: Arc<ColsSidecar>,
+    routes: Arc<RoutesSidecar>,
+    ord_thread_idx: Vec<Option<u32>>,
 }
 
-fn span_matches_pred(s: &LightSpan, p: &SpanPredicate) -> bool {
+/// Zero-allocation compact span reference (16 bytes vs ~250 bytes of heap `String`s).
+#[derive(Copy, Clone, Debug)]
+struct CompactSpanRef {
+    run_idx: u32,
+    ord: u32,
+}
+
+impl CompactSpanRef {
+    #[inline]
+    fn cols<'a>(&self, runs: &'a [LoadedRun]) -> &'a ColsSidecar {
+        &runs[self.run_idx as usize].cols
+    }
+
+    #[inline]
+    fn thread_id<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let lr = &runs[self.run_idx as usize];
+        lr.ord_thread_idx
+            .get(self.ord as usize)
+            .and_then(|opt| *opt)
+            .and_then(|ti| lr.routes.threads.get(ti as usize))
+            .map(|(s, _, _)| s.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn agent<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.agent_dict
+            .get(c.agent_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn status<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.status_dict
+            .get(c.status_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn span_type<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.span_type_dict
+            .get(c.span_type_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn tool_name<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.tool_dict
+            .get(c.tool_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn model<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.model_dict
+            .get(c.model_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn name<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
+        let c = self.cols(runs);
+        c.name_dict
+            .get(c.name_ids[self.ord as usize] as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn start_time_ms(&self, runs: &[LoadedRun]) -> i64 {
+        self.cols(runs).start_time_ms[self.ord as usize]
+    }
+
+    #[inline]
+    fn duration_ms(&self, runs: &[LoadedRun]) -> i64 {
+        self.cols(runs).duration_ms[self.ord as usize]
+    }
+
+    #[inline]
+    fn input_tokens(&self, runs: &[LoadedRun]) -> i32 {
+        self.cols(runs).input_tokens[self.ord as usize]
+    }
+
+    #[inline]
+    fn output_tokens(&self, runs: &[LoadedRun]) -> i32 {
+        self.cols(runs).output_tokens[self.ord as usize]
+    }
+
+    #[inline]
+    fn cost_usd(&self, runs: &[LoadedRun]) -> f64 {
+        self.cols(runs).cost_usd[self.ord as usize]
+    }
+
+    #[inline]
+    fn tool_io_hash(&self, runs: &[LoadedRun]) -> u64 {
+        self.cols(runs).tool_io_hash[self.ord as usize]
+    }
+
+    #[inline]
+    fn span_hash(&self, runs: &[LoadedRun]) -> u64 {
+        self.cols(runs).span_hash[self.ord as usize]
+    }
+
+    #[inline]
+    fn parent_hash(&self, runs: &[LoadedRun]) -> u64 {
+        self.cols(runs).parent_hash[self.ord as usize]
+    }
+}
+
+fn span_matches_pred(runs: &[LoadedRun], s: CompactSpanRef, p: &SpanPredicate) -> bool {
     if let Some(ref a) = p.agent {
-        if !s.agent.eq_ignore_ascii_case(a) {
+        if !s.agent(runs).eq_ignore_ascii_case(a) {
             return false;
         }
     }
     if let Some(ref st) = p.status {
-        if !s.status.eq_ignore_ascii_case(st) {
+        if !s.status(runs).eq_ignore_ascii_case(st) {
             return false;
         }
     }
     if let Some(ref ty) = p.span_type {
-        if !s.span_type.eq_ignore_ascii_case(ty) {
+        if !s.span_type(runs).eq_ignore_ascii_case(ty) {
             return false;
         }
     }
     if let Some(ref tn) = p.tool_name {
-        if !s.tool_name.eq_ignore_ascii_case(tn) {
+        if !s.tool_name(runs).eq_ignore_ascii_case(tn) {
             return false;
         }
     }
     if let Some(ref m) = p.model {
-        if !s.model.eq_ignore_ascii_case(m) {
+        if !s.model(runs).eq_ignore_ascii_case(m) {
             return false;
         }
     }
     if let Some(ref nm) = p.name {
-        if !s.name.eq_ignore_ascii_case(nm) {
+        if !s.name(runs).eq_ignore_ascii_case(nm) {
             return false;
         }
     }
     if let Some(min_d) = p.min_duration_ms {
-        if s.duration_ms < min_d {
+        if s.duration_ms(runs) < min_d {
             return false;
         }
     }
     if let Some(min_t) = p.min_input_tokens {
-        if s.input_tokens < min_t {
+        if s.input_tokens(runs) < min_t {
             return false;
         }
     }
     if let Some(min_c) = p.min_cost_usd {
-        if s.cost_usd < min_c {
+        if s.cost_usd(runs) < min_c {
             return false;
         }
     }
     true
+}
+
+fn validate_score_filter(f: &ScoreFilter) -> Result<()> {
+    if f.cmp.is_some() != f.value.is_some() {
+        return Err(KuraError::InvalidInput(
+            "score_filter requires both 'cmp' and 'value' when comparing numeric scores".into(),
+        ));
+    }
+    if let Some(v) = f.value {
+        if !v.is_finite() {
+            return Err(KuraError::InvalidInput(
+                "score_filter value must be finite".into(),
+            ));
+        }
+    }
+    if f.key.is_none() && f.label.is_none() && f.cmp.is_none() {
+        return Err(KuraError::InvalidInput(
+            "score_filter must specify at least one of key, label, or cmp+value".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn annotation_matches_filter(a: &Annotation, f: &ScoreFilter) -> bool {
@@ -113,59 +244,20 @@ pub(crate) fn annotation_matches_filter(a: &Annotation, f: &ScoreFilter) -> bool
     true
 }
 
-fn light_span_from_cols(cols: &ColsSidecar, ord: usize, thread_id: &str) -> LightSpan {
-    let agent = cols
-        .agent_dict
-        .get(cols.agent_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-    let status = cols
-        .status_dict
-        .get(cols.status_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-    let span_type = cols
-        .span_type_dict
-        .get(cols.span_type_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-    let tool_name = cols
-        .tool_dict
-        .get(cols.tool_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-    let model = cols
-        .model_dict
-        .get(cols.model_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-    let name = cols
-        .name_dict
-        .get(cols.name_ids[ord] as usize)
-        .cloned()
-        .unwrap_or_default();
-
-    LightSpan {
-        thread_id: thread_id.to_string(),
-        agent,
-        status,
-        span_type,
-        tool_name,
-        model,
-        name,
-        start_time_ms: cols.start_time_ms[ord],
-        duration_ms: cols.duration_ms[ord],
-        input_tokens: cols.input_tokens[ord],
-        output_tokens: cols.output_tokens[ord],
-        cost_usd: cols.cost_usd[ord],
-        tool_io_hash: cols.tool_io_hash[ord],
-        span_hash: cols.span_hash[ord],
-        parent_hash: cols.parent_hash[ord],
+fn build_ordinal_thread_indices(routes: &RoutesSidecar, n_rows: usize) -> Vec<Option<u32>> {
+    let mut out = vec![None; n_rows];
+    for (ti, (_, lo, hi)) in routes.threads.iter().enumerate() {
+        let start = (*lo as usize).min(n_rows);
+        let end = (*hi as usize).min(n_rows);
+        for slot in &mut out[start..end] {
+            *slot = Some(ti as u32);
+        }
     }
+    out
 }
 
 /// Build an ordinal -> thread_id lookup slice from `routes.threads` (`(thread_id, lo, hi)`).
-fn build_ordinal_threads(routes: &crate::run::RoutesSidecar, n_rows: usize) -> Vec<&str> {
+fn build_ordinal_threads(routes: &RoutesSidecar, n_rows: usize) -> Vec<&str> {
     let mut out = vec![""; n_rows];
     for (th, lo, hi) in &routes.threads {
         let start = (*lo as usize).min(n_rows);
@@ -177,26 +269,30 @@ fn build_ordinal_threads(routes: &crate::run::RoutesSidecar, n_rows: usize) -> V
     out
 }
 
-/// Compute exact tree depths and parent indices for spans within one trace.
-/// Guards against malformed parent cycles cleanly.
-fn compute_tree_depths(spans: &[LightSpan]) -> (Vec<usize>, Vec<Option<usize>>) {
+/// Compute exact tree depths, parent indices, and true-root flags for spans within one trace.
+/// ONLY spans with `parent_hash == 0` are true roots (`is_root == true, depth == 0`).
+/// Spans with a non-zero `parent_hash` whose parent is missing are treated as orphans (`is_root == false, depth >= 1`).
+fn compute_tree_depths(
+    runs: &[LoadedRun],
+    spans: &[CompactSpanRef],
+) -> (Vec<usize>, Vec<Option<usize>>, Vec<bool>) {
     let mut hash_to_idx: HashMap<u64, usize> = HashMap::with_capacity(spans.len());
-    for (i, s) in spans.iter().enumerate() {
-        if s.span_hash != 0 {
-            hash_to_idx.entry(s.span_hash).or_insert(i);
+    for (i, &s) in spans.iter().enumerate() {
+        let sh = s.span_hash(runs);
+        if sh != 0 {
+            hash_to_idx.entry(sh).or_insert(i);
         }
     }
+    let is_root: Vec<bool> = spans.iter().map(|s| s.parent_hash(runs) == 0).collect();
     let parent_idx: Vec<Option<usize>> = spans
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            if s.parent_hash == 0 {
+            let ph = s.parent_hash(runs);
+            if ph == 0 {
                 None
             } else {
-                hash_to_idx
-                    .get(&s.parent_hash)
-                    .copied()
-                    .filter(|&p| p != i)
+                hash_to_idx.get(&ph).copied().filter(|&p| p != i)
             }
         })
         .collect();
@@ -215,13 +311,13 @@ fn compute_tree_depths(spans: &[LightSpan]) -> (Vec<usize>, Vec<Option<usize>>) 
                 break depths[cur];
             }
             if !seen.insert(cur) {
-                // Malformed cycle: break cleanly at depth 0.
-                break 0;
+                // Malformed cycle: treat cycle participants as non-root depth 1.
+                break if is_root[cur] { 0 } else { 1 };
             }
             chain.push(cur);
             match parent_idx[cur] {
                 Some(p) => cur = p,
-                None => break 0,
+                None => break if is_root[cur] { 0 } else { 1 },
             }
         };
         let mut d = base_depth;
@@ -236,20 +332,22 @@ fn compute_tree_depths(spans: &[LightSpan]) -> (Vec<usize>, Vec<Option<usize>>) 
             d += 1;
         }
     }
-    (depths, parent_idx)
+    (depths, parent_idx, is_root)
 }
 
 /// Compute longest consecutive identical `(tool_name, tool_io_hash)` loop among tool spans.
-fn max_repeat_tool_loop(sorted_spans: &[LightSpan]) -> usize {
+fn max_repeat_tool_loop(runs: &[LoadedRun], sorted_spans: &[CompactSpanRef]) -> usize {
     let mut best = 0usize;
     let mut cur = 0usize;
     let mut prev: Option<(&str, u64)> = None;
-    for s in sorted_spans {
-        let is_tool = s.span_type.eq_ignore_ascii_case("tool") || !s.tool_name.is_empty();
-        if !is_tool || s.tool_name.is_empty() || s.tool_io_hash == 0 {
+    for &s in sorted_spans {
+        let tn = s.tool_name(runs);
+        let is_tool = s.span_type(runs).eq_ignore_ascii_case("tool") || !tn.is_empty();
+        let io_h = s.tool_io_hash(runs);
+        if !is_tool || tn.is_empty() || io_h == 0 {
             continue;
         }
-        let key = (s.tool_name.as_str(), s.tool_io_hash);
+        let key = (tn, io_h);
         if prev == Some(key) {
             cur += 1;
         } else {
@@ -262,60 +360,76 @@ fn max_repeat_tool_loop(sorted_spans: &[LightSpan]) -> usize {
 }
 
 /// Compute longest consecutive streak of LLM spans with strictly increasing `input_tokens`.
-fn max_growing_token_streak(sorted_spans: &[LightSpan]) -> usize {
+fn max_growing_token_streak(runs: &[LoadedRun], sorted_spans: &[CompactSpanRef]) -> usize {
     let mut best = 0usize;
     let mut cur = 0usize;
     let mut prev_tokens: Option<i32> = None;
-    for s in sorted_spans {
-        if !s.span_type.eq_ignore_ascii_case("llm") && s.input_tokens <= 0 {
-            continue;
-        }
-        if s.input_tokens <= 0 {
+    for &s in sorted_spans {
+        let in_tok = s.input_tokens(runs);
+        if !s.span_type(runs).eq_ignore_ascii_case("llm") || in_tok <= 0 {
             continue;
         }
         match prev_tokens {
-            Some(pt) if s.input_tokens > pt => cur += 1,
+            Some(pt) if in_tok > pt => cur += 1,
             _ => cur = 1,
         }
-        prev_tokens = Some(s.input_tokens);
+        prev_tokens = Some(in_tok);
         best = best.max(cur);
     }
     best
 }
 
-/// Execute tree-aware, sequence, loop, stuck-agent, and score trace queries (`POST /v1/traces/query`).
+/// Execute tree-aware, sequence, loop, stuck-agent, cost, and score trace queries (`POST /v1/traces/query`).
 pub(crate) async fn execute_trace_pattern_query(
     io: &RunIo,
     manifest: &Manifest,
     annotations: &[Annotation],
     req: &TracePatternQuery,
 ) -> Result<TracePatternResponse> {
+    if let Some(ref sf) = req.score_filter {
+        validate_score_filter(sf)?;
+    }
+    if let Some(mc) = req.min_total_cost_usd {
+        if !mc.is_finite() {
+            return Err(KuraError::InvalidInput(
+                "min_total_cost_usd must be finite".into(),
+            ));
+        }
+    }
     let limit = req.limit.clamp(1, 500);
     let need_tree = req.root.is_some()
         || req.any_child.is_some()
         || req.min_depth.is_some()
         || req.min_handoff_depth.is_some();
 
+    let eff_anns = effective_annotations(annotations);
     let mut ann_by_trace: HashMap<String, Vec<Annotation>> = HashMap::new();
-    for a in annotations {
+    for a in eff_anns {
         ann_by_trace
             .entry(a.trace_id.clone())
             .or_default()
-            .push(a.clone());
+            .push(a);
     }
 
-    let mut traces: BTreeMap<TraceId, Vec<LightSpan>> = BTreeMap::new();
+    let has_window = req.window_start_ms.is_some() || req.window_end_ms.is_some();
+    let mut primary_runs = Vec::new();
+    let mut secondary_runs = Vec::new();
     for run in &manifest.live_runs {
-        if let Some(ws) = req.window_start_ms {
-            if run.max_start_ms < ws {
-                continue;
-            }
+        let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
+            && req.window_end_ms.map_or(true, |we| run.min_start_ms <= we);
+        if overlaps || !has_window {
+            primary_runs.push(run);
+        } else {
+            secondary_runs.push(run);
         }
-        if let Some(we) = req.window_end_ms {
-            if run.min_start_ms > we {
-                continue;
-            }
-        }
+    }
+
+    let mut loaded_runs: Vec<LoadedRun> = Vec::with_capacity(primary_runs.len());
+    let mut traces: BTreeMap<TraceId, Vec<CompactSpanRef>> = BTreeMap::new();
+    let mut scanned_spans = 0usize;
+
+    // Phase 1: load overlapping runs (or all runs when no window is specified) and collect candidate traces.
+    for run in primary_runs {
         let cols = load_cols(io, run).await?.ok_or_else(|| {
             KuraError::InvalidInput(
                 "legacy runs require POST /v1/compact before running trace pattern queries".into(),
@@ -329,17 +443,96 @@ pub(crate) async fn execute_trace_pattern_query(
         }
         let routes = load_routes(io, run).await?;
         let n_rows = cols.start_time_ms.len();
-        let ord_threads = build_ordinal_threads(&routes, n_rows);
-
+        let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
+        let run_idx = loaded_runs.len() as u32;
         for &(tid, ref intervals) in &routes.traces {
             let entry = traces.entry(tid).or_default();
             for &(lo, hi) in intervals {
                 let start = (lo as usize).min(n_rows);
                 let end = (hi as usize).min(n_rows);
+                scanned_spans += end.saturating_sub(start);
+                if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                    return Err(KuraError::InvalidInput(format!(
+                        "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
+                    )));
+                }
                 for ord in start..end {
-                    entry.push(light_span_from_cols(&cols, ord, ord_threads[ord]));
+                    entry.push(CompactSpanRef {
+                        run_idx,
+                        ord: ord as u32,
+                    });
                 }
             }
+        }
+        loaded_runs.push(LoadedRun {
+            cols,
+            routes,
+            ord_thread_idx,
+        });
+    }
+
+    // Phase 2: if a time window skipped older/newer runs, complete any multi-run candidate trace
+    // via Bloom pruning so a trace split across runs is NEVER cut in half before or after compaction.
+    if has_window && !traces.is_empty() && !secondary_runs.is_empty() {
+        let candidate_tids: Vec<TraceId> = traces.keys().copied().collect();
+        for run in secondary_runs {
+            let matching_tids: Vec<TraceId> = candidate_tids
+                .iter()
+                .copied()
+                .filter(|&tid| run.may_contain_trace(tid))
+                .collect();
+            if matching_tids.is_empty() {
+                continue;
+            }
+            let routes = load_routes(io, run).await?;
+            let mut present: Vec<(TraceId, Vec<(u32, u32)>)> = Vec::new();
+            for tid in matching_tids {
+                if let Ok(pos) = routes.traces.binary_search_by_key(&tid, |(t, _)| *t) {
+                    present.push((tid, routes.traces[pos].1.clone()));
+                }
+            }
+            if present.is_empty() {
+                continue;
+            }
+            let cols = load_cols(io, run).await?.ok_or_else(|| {
+                KuraError::InvalidInput(
+                    "legacy runs require POST /v1/compact before running trace pattern queries"
+                        .into(),
+                )
+            })?;
+            if need_tree && !cols.has_tree_cols {
+                return Err(KuraError::InvalidInput(
+                    "legacy v1 ColsSidecar runs require POST /v1/compact before running tree queries"
+                        .into(),
+                ));
+            }
+            let n_rows = cols.start_time_ms.len();
+            let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
+            let run_idx = loaded_runs.len() as u32;
+            for (tid, intervals) in present {
+                let entry = traces.entry(tid).or_default();
+                for (lo, hi) in intervals {
+                    let start = (lo as usize).min(n_rows);
+                    let end = (hi as usize).min(n_rows);
+                    scanned_spans += end.saturating_sub(start);
+                    if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                        return Err(KuraError::InvalidInput(format!(
+                            "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
+                        )));
+                    }
+                    for ord in start..end {
+                        entry.push(CompactSpanRef {
+                            run_idx,
+                            ord: ord as u32,
+                        });
+                    }
+                }
+            }
+            loaded_runs.push(LoadedRun {
+                cols,
+                routes,
+                ord_thread_idx,
+            });
         }
     }
 
@@ -350,16 +543,26 @@ pub(crate) async fn execute_trace_pattern_query(
         if spans.is_empty() {
             continue;
         }
-        spans.sort_by(|a, b| {
-            a.start_time_ms
-                .cmp(&b.start_time_ms)
-                .then_with(|| a.span_hash.cmp(&b.span_hash))
+        // Compute tree depths BEFORE sorting so same-millisecond ties order parent before child!
+        let (pre_depths, _, _) = compute_tree_depths(&loaded_runs, &spans);
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_by(|&a, &b| {
+            spans[a]
+                .start_time_ms(&loaded_runs)
+                .cmp(&spans[b].start_time_ms(&loaded_runs))
+                .then_with(|| pre_depths[a].cmp(&pre_depths[b]))
+                .then_with(|| spans[a].span_hash(&loaded_runs).cmp(&spans[b].span_hash(&loaded_runs)))
         });
+        spans = order.into_iter().map(|i| spans[i]).collect();
 
-        let trace_start = spans.iter().map(|s| s.start_time_ms).min().unwrap_or(0);
+        let trace_start = spans
+            .iter()
+            .map(|s| s.start_time_ms(&loaded_runs))
+            .min()
+            .unwrap_or(0);
         let trace_end = spans
             .iter()
-            .map(|s| s.start_time_ms.saturating_add(s.duration_ms))
+            .map(|s| s.start_time_ms(&loaded_runs).saturating_add(s.duration_ms(&loaded_runs)))
             .max()
             .unwrap_or(trace_start);
         if let Some(ws) = req.window_start_ms {
@@ -376,19 +579,19 @@ pub(crate) async fn execute_trace_pattern_query(
         if let Some(ref agent_filter) = req.agent {
             if !spans
                 .iter()
-                .any(|s| s.agent.eq_ignore_ascii_case(agent_filter))
+                .any(|s| s.agent(&loaded_runs).eq_ignore_ascii_case(agent_filter))
             {
                 continue;
             }
         }
 
-        let (depths, parent_idx) = compute_tree_depths(&spans);
+        let (depths, parent_idx, is_root) = compute_tree_depths(&loaded_runs, &spans);
         let max_depth = depths.iter().copied().max().unwrap_or(0);
         let mut max_handoff_depth: Option<usize> = None;
-        for (i, s) in spans.iter().enumerate() {
+        for (i, &s) in spans.iter().enumerate() {
             if let Some(p) = parent_idx[i] {
-                let agent_changed = !s.agent.eq_ignore_ascii_case(&spans[p].agent);
-                let is_subagent = s.span_type.eq_ignore_ascii_case("agent") && depths[i] >= 1;
+                let agent_changed = !s.agent(&loaded_runs).eq_ignore_ascii_case(spans[p].agent(&loaded_runs));
+                let is_subagent = s.span_type(&loaded_runs).eq_ignore_ascii_case("agent") && depths[i] >= 1;
                 if agent_changed || is_subagent {
                     max_handoff_depth = Some(max_handoff_depth.map_or(depths[i], |m| m.max(depths[i])));
                 }
@@ -397,24 +600,24 @@ pub(crate) async fn execute_trace_pattern_query(
 
         let mut reasons = Vec::new();
 
-        // 1. Root predicate (spans with depth == 0)
+        // 1. Root predicate (true root spans with parent_hash == 0; never matches orphans)
         if let Some(ref root_pred) = req.root {
             let ok = spans
                 .iter()
                 .enumerate()
-                .any(|(i, s)| depths[i] == 0 && span_matches_pred(s, root_pred));
+                .any(|(i, &s)| is_root[i] && span_matches_pred(&loaded_runs, s, root_pred));
             if !ok {
                 continue;
             }
             reasons.push("root_match".into());
         }
 
-        // 2. Any child predicate (spans with depth >= 1)
+        // 2. Any child predicate (spans with parent_hash != 0)
         if let Some(ref child_pred) = req.any_child {
             let ok = spans
                 .iter()
                 .enumerate()
-                .any(|(i, s)| depths[i] >= 1 && span_matches_pred(s, child_pred));
+                .any(|(i, &s)| !is_root[i] && span_matches_pred(&loaded_runs, s, child_pred));
             if !ok {
                 continue;
             }
@@ -423,13 +626,13 @@ pub(crate) async fn execute_trace_pattern_query(
 
         // 3. Any-node and no-node predicates
         if let Some(ref any_pred) = req.any_node {
-            if !spans.iter().any(|s| span_matches_pred(s, any_pred)) {
+            if !spans.iter().any(|&s| span_matches_pred(&loaded_runs, s, any_pred)) {
                 continue;
             }
             reasons.push("any_node_match".into());
         }
         if let Some(ref no_pred) = req.no_node {
-            if spans.iter().any(|s| span_matches_pred(s, no_pred)) {
+            if spans.iter().any(|&s| span_matches_pred(&loaded_runs, s, no_pred)) {
                 continue;
             }
         }
@@ -438,7 +641,7 @@ pub(crate) async fn execute_trace_pattern_query(
         if let Some(ref tc) = req.tool_count {
             let count = spans
                 .iter()
-                .filter(|s| s.tool_name.eq_ignore_ascii_case(&tc.tool_name))
+                .filter(|s| s.tool_name(&loaded_runs).eq_ignore_ascii_case(&tc.tool_name))
                 .count();
             if let Some(min_c) = tc.min_count {
                 if count < min_c {
@@ -470,8 +673,8 @@ pub(crate) async fn execute_trace_pattern_query(
         // 6. Ordered sequence / funnel pattern (greedy chronological subsequence)
         if !req.sequence.is_empty() {
             let mut seq_idx = 0usize;
-            for s in &spans {
-                if span_matches_pred(s, &req.sequence[seq_idx]) {
+            for &s in &spans {
+                if span_matches_pred(&loaded_runs, s, &req.sequence[seq_idx]) {
                     seq_idx += 1;
                     if seq_idx == req.sequence.len() {
                         break;
@@ -486,11 +689,13 @@ pub(crate) async fn execute_trace_pattern_query(
 
         // 7. Ordering check (`first` before `second`, or `second` WITHOUT prior `first`)
         if let Some(ref ord_rule) = req.ordering {
-            let first_pos = spans.iter().position(|s| span_matches_pred(s, &ord_rule.first));
+            let first_pos = spans
+                .iter()
+                .position(|&s| span_matches_pred(&loaded_runs, s, &ord_rule.first));
             let second_positions: Vec<usize> = spans
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| span_matches_pred(s, &ord_rule.second))
+                .filter(|&(_, &s)| span_matches_pred(&loaded_runs, s, &ord_rule.second))
                 .map(|(i, _)| i)
                 .collect();
             if ord_rule.must_precede {
@@ -515,7 +720,7 @@ pub(crate) async fn execute_trace_pattern_query(
         }
 
         // 8. Loop detection (same tool + same tool_io_hash repeated consecutively)
-        let repeat_loop = max_repeat_tool_loop(&spans);
+        let repeat_loop = max_repeat_tool_loop(&loaded_runs, &spans);
         if let Some(min_loop) = req.min_repeat_tool_loop {
             if repeat_loop < min_loop {
                 continue;
@@ -524,15 +729,16 @@ pub(crate) async fn execute_trace_pattern_query(
         }
 
         // 9. Stuck agent detection (strictly growing LLM input_tokens streak)
-        let growing_streak = max_growing_token_streak(&spans);
+        let growing_streak = max_growing_token_streak(&loaded_runs, &spans);
         if let Some(ref stuck) = req.stuck_agent {
             if growing_streak < stuck.min_growing_steps {
                 continue;
             }
             if stuck.require_no_final_ok {
-                let last_ok = spans
-                    .last()
-                    .map_or(false, |s| s.status.eq_ignore_ascii_case("ok") && !s.span_type.eq_ignore_ascii_case("tool"));
+                let last_ok = spans.last().map_or(false, |s| {
+                    s.status(&loaded_runs).eq_ignore_ascii_case("ok")
+                        && !s.span_type(&loaded_runs).eq_ignore_ascii_case("tool")
+                });
                 if last_ok {
                     continue;
                 }
@@ -540,7 +746,16 @@ pub(crate) async fn execute_trace_pattern_query(
             reasons.push(format!("growing_tokens={growing_streak}"));
         }
 
-        // 10. Attached annotation / score filter (Wave 5B integration!)
+        // 10. Total trace cost threshold (e.g. "traces costing > $5")
+        let total_cost_usd: f64 = spans.iter().map(|s| s.cost_usd(&loaded_runs)).sum();
+        if let Some(min_cost) = req.min_total_cost_usd {
+            if total_cost_usd < min_cost {
+                continue;
+            }
+            reasons.push(format!("total_cost_usd={total_cost_usd:.4}"));
+        }
+
+        // 11. Attached annotation / score filter (Wave 5B integration, latest-wins!)
         let tid_str = tid.to_ulid_string();
         let trace_anns = ann_by_trace.get(&tid_str).cloned().unwrap_or_default();
         if let Some(ref sf) = req.score_filter {
@@ -553,20 +768,19 @@ pub(crate) async fn execute_trace_pattern_query(
         let root_span = spans
             .iter()
             .enumerate()
-            .find(|(i, _)| depths[*i] == 0)
-            .map(|(_, s)| s)
-            .unwrap_or(&spans[0]);
+            .find(|(i, _)| is_root[*i])
+            .map(|(_, &s)| s)
+            .unwrap_or(spans[0]);
         let total_tokens: i64 = spans
             .iter()
-            .map(|s| i64::from(s.input_tokens) + i64::from(s.output_tokens))
+            .map(|s| i64::from(s.input_tokens(&loaded_runs)) + i64::from(s.output_tokens(&loaded_runs)))
             .sum();
-        let total_cost_usd: f64 = spans.iter().map(|s| s.cost_usd).sum();
 
         hits.push(TracePatternHit {
             trace_id: tid_str,
-            thread_id: root_span.thread_id.clone(),
-            root_agent: root_span.agent.clone(),
-            root_status: root_span.status.clone(),
+            thread_id: root_span.thread_id(&loaded_runs).to_string(),
+            root_agent: root_span.agent(&loaded_runs).to_string(),
+            root_status: root_span.status(&loaded_runs).to_string(),
             start_time_ms: trace_start,
             end_time_ms: trace_end,
             span_count: spans.len(),
@@ -616,28 +830,30 @@ pub(crate) async fn execute_thread_pattern_query(
         prompt_turns: HashMap<u64, HashSet<(TraceId, i32)>>,
     }
 
-    let mut threads: BTreeMap<String, ThreadAccum> = BTreeMap::new();
-
+    let has_window = req.window_start_ms.is_some() || req.window_end_ms.is_some();
+    let mut primary_runs = Vec::new();
+    let mut secondary_runs = Vec::new();
     for run in &manifest.live_runs {
-        if let Some(ws) = req.window_start_ms {
-            if run.max_start_ms < ws {
-                continue;
-            }
+        let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
+            && req.window_end_ms.map_or(true, |we| run.min_start_ms <= we);
+        if overlaps || !has_window {
+            primary_runs.push(run);
+        } else {
+            secondary_runs.push(run);
         }
-        if let Some(we) = req.window_end_ms {
-            if run.min_start_ms > we {
-                continue;
-            }
-        }
-        let cols = load_cols(io, run).await?.ok_or_else(|| {
-            KuraError::InvalidInput(
-                "legacy runs require POST /v1/compact before running thread pattern queries".into(),
-            )
-        })?;
-        let routes = load_routes(io, run).await?;
-        let n_rows = cols.start_time_ms.len();
-        let ord_threads = build_ordinal_threads(&routes, n_rows);
+    }
 
+    let mut threads: BTreeMap<String, ThreadAccum> = BTreeMap::new();
+    let mut scanned_spans = 0usize;
+
+    let accumulate_run = |threads: &mut BTreeMap<String, ThreadAccum>,
+                          cols: &ColsSidecar,
+                          routes: &RoutesSidecar,
+                          filter_threads: Option<&HashSet<String>>,
+                          scanned_spans: &mut usize|
+     -> Result<()> {
+        let n_rows = cols.start_time_ms.len();
+        let ord_threads = build_ordinal_threads(routes, n_rows);
         for &(tid, ref intervals) in &routes.traces {
             for &(lo, hi) in intervals {
                 let start = (lo as usize).min(n_rows);
@@ -646,6 +862,17 @@ pub(crate) async fn execute_thread_pattern_query(
                     let th_name = ord_threads[ord];
                     if th_name.is_empty() {
                         continue;
+                    }
+                    if let Some(allowed) = filter_threads {
+                        if !allowed.contains(th_name) {
+                            continue;
+                        }
+                    }
+                    *scanned_spans += 1;
+                    if *scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                        return Err(KuraError::InvalidInput(format!(
+                            "thread pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
+                        )));
                     }
                     let ts = cols.start_time_ms[ord];
                     let turn = cols.turn_index[ord];
@@ -690,6 +917,60 @@ pub(crate) async fn execute_thread_pattern_query(
                     }
                 }
             }
+        }
+        Ok(())
+    };
+
+    for run in primary_runs {
+        let cols = load_cols(io, run).await?.ok_or_else(|| {
+            KuraError::InvalidInput(
+                "legacy runs require POST /v1/compact before running thread pattern queries".into(),
+            )
+        })?;
+        if !cols.has_tree_cols {
+            return Err(KuraError::InvalidInput(
+                "legacy v1 ColsSidecar runs require POST /v1/compact before running thread pattern queries"
+                    .into(),
+            ));
+        }
+        let routes = load_routes(io, run).await?;
+        accumulate_run(&mut threads, &cols, &routes, None, &mut scanned_spans)?;
+    }
+
+    // Phase 2: complete multi-run candidate threads across non-overlapping runs via Bloom pruning.
+    if has_window && !threads.is_empty() && !secondary_runs.is_empty() {
+        let candidate_threads: HashSet<String> = threads.keys().cloned().collect();
+        for run in secondary_runs {
+            if !candidate_threads.iter().any(|th| run.may_contain_thread(th)) {
+                continue;
+            }
+            let routes = load_routes(io, run).await?;
+            if !routes
+                .threads
+                .iter()
+                .any(|(th, _, _)| candidate_threads.contains(th))
+            {
+                continue;
+            }
+            let cols = load_cols(io, run).await?.ok_or_else(|| {
+                KuraError::InvalidInput(
+                    "legacy runs require POST /v1/compact before running thread pattern queries"
+                        .into(),
+                )
+            })?;
+            if !cols.has_tree_cols {
+                return Err(KuraError::InvalidInput(
+                    "legacy v1 ColsSidecar runs require POST /v1/compact before running thread pattern queries"
+                        .into(),
+                ));
+            }
+            accumulate_run(
+                &mut threads,
+                &cols,
+                &routes,
+                Some(&candidate_threads),
+                &mut scanned_spans,
+            )?;
         }
     }
 
@@ -760,29 +1041,84 @@ pub(crate) async fn execute_thread_pattern_query(
     })
 }
 
-fn spans_to_steps(mut spans: Vec<Span>) -> Vec<TraceStepSummary> {
-    spans.sort_by(|a, b| {
-        a.start_time_ms
-            .cmp(&b.start_time_ms)
-            .then_with(|| a.span_id.cmp(&b.span_id))
+fn spans_to_steps(spans: Vec<Span>) -> Vec<TraceStepSummary> {
+    let mut id_to_idx: HashMap<SpanId, usize> = HashMap::with_capacity(spans.len());
+    for (i, s) in spans.iter().enumerate() {
+        id_to_idx.entry(s.span_id).or_insert(i);
+    }
+    let mut depths = vec![0usize; spans.len()];
+    let mut computed = vec![false; spans.len()];
+    for i in 0..spans.len() {
+        if computed[i] {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = i;
+        let mut seen = HashSet::new();
+        let base_depth = loop {
+            if computed[cur] {
+                break depths[cur];
+            }
+            if !seen.insert(cur) {
+                break if spans[cur].parent_span_id.is_none() { 0 } else { 1 };
+            }
+            chain.push(cur);
+            match spans[cur]
+                .parent_span_id
+                .and_then(|pid| id_to_idx.get(&pid).copied())
+                .filter(|&p| p != cur)
+            {
+                Some(p) => cur = p,
+                None => break if spans[cur].parent_span_id.is_none() { 0 } else { 1 },
+            }
+        };
+        let mut d = base_depth;
+        if let Some(&top) = chain.last() {
+            if let Some(p) = spans[top]
+                .parent_span_id
+                .and_then(|pid| id_to_idx.get(&pid).copied())
+                .filter(|&p| p != top)
+            {
+                if computed[p] {
+                    d += 1;
+                }
+            }
+        }
+        for &node in chain.iter().rev() {
+            depths[node] = d;
+            computed[node] = true;
+            d += 1;
+        }
+    }
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|&a, &b| {
+        spans[a]
+            .start_time_ms
+            .cmp(&spans[b].start_time_ms)
+            .then_with(|| depths[a].cmp(&depths[b]))
+            .then_with(|| spans[a].span_id.cmp(&spans[b].span_id))
     });
-    spans
+    let mut indexed: Vec<Option<Span>> = spans.into_iter().map(Some).collect();
+    order
         .into_iter()
         .enumerate()
-        .map(|(i, s)| TraceStepSummary {
-            step_index: i,
-            span_id: s.span_id.to_ulid_string(),
-            agent: s.agent,
-            name: s.name,
-            span_type: s.span_type,
-            tool_name: s.tool_name,
-            status: s.status,
-            model: s.model,
-            duration_ms: s.end_time_ms.saturating_sub(s.start_time_ms),
-            input_tokens: s.input_tokens,
-            output_tokens: s.output_tokens,
-            cost_usd: s.cost_usd,
-            tool_io_hash: hash_opt_text64(s.tool_io_text.as_deref()),
+        .map(|(step_index, orig_idx)| {
+            let s = indexed[orig_idx].take().unwrap();
+            TraceStepSummary {
+                step_index,
+                span_id: s.span_id.to_ulid_string(),
+                agent: s.agent,
+                name: s.name,
+                span_type: s.span_type,
+                tool_name: s.tool_name,
+                status: s.status,
+                model: s.model,
+                duration_ms: s.end_time_ms.saturating_sub(s.start_time_ms),
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cost_usd: s.cost_usd,
+                tool_io_hash: hash_opt_text64(s.tool_io_text.as_deref()),
+            }
         })
         .collect()
 }

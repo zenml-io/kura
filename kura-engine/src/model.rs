@@ -336,6 +336,7 @@ pub struct GcReport {
 
 /// Predicate matching one span using row-aligned `ColsSidecar` metadata (zero Parquet reads).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpanPredicate {
     #[serde(default)]
     pub agent: Option<String>,
@@ -358,6 +359,7 @@ pub struct SpanPredicate {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCountRule {
     pub tool_name: String,
     #[serde(default)]
@@ -370,6 +372,7 @@ pub struct ToolCountRule {
 /// - `must_precede: true`: at least one `first` span occurs BEFORE a `second` span.
 /// - `must_precede: false`: a `second` span occurs WITHOUT any earlier `first` span (violation finder!).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderingRule {
     pub first: SpanPredicate,
     pub second: SpanPredicate,
@@ -383,6 +386,7 @@ fn default_true() -> bool {
 
 /// Detects stuck agents whose input tokens keep growing across consecutive LLM steps.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StuckAgentRule {
     pub min_growing_steps: usize,
     #[serde(default)]
@@ -400,6 +404,7 @@ pub enum ScoreCmp {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScoreFilter {
     #[serde(default)]
     pub key: Option<String>,
@@ -413,6 +418,7 @@ pub struct ScoreFilter {
 
 /// Request for `POST /v1/traces/query` (tree-aware + sequence + loop + stuck-agent + score queries).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TracePatternQuery {
     #[serde(default)]
     pub window_start_ms: Option<i64>,
@@ -444,6 +450,8 @@ pub struct TracePatternQuery {
     pub stuck_agent: Option<StuckAgentRule>,
     #[serde(default)]
     pub score_filter: Option<ScoreFilter>,
+    #[serde(default)]
+    pub min_total_cost_usd: Option<f64>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }
@@ -476,6 +484,7 @@ pub struct TracePatternResponse {
 
 /// Request for `POST /v1/threads/query` (session frustration & multi-turn thread analysis).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadPatternQuery {
     #[serde(default)]
     pub agent: Option<String>,
@@ -516,6 +525,7 @@ pub struct ThreadPatternResponse {
 
 /// Request for `POST /v1/traces/diff` (compare two run trajectories step-by-step).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceDiffRequest {
     pub trace_a: String,
     pub trace_b: String,
@@ -582,6 +592,7 @@ pub struct Annotation {
 
 /// Request payload for `POST /v1/annotations` (single or batch).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnnotationInput {
     pub trace_id: String,
     #[serde(default)]
@@ -595,6 +606,8 @@ pub struct AnnotationInput {
     pub comment: Option<String>,
     #[serde(default = "default_annotation_source")]
     pub source: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 fn default_annotation_source() -> String {
@@ -610,6 +623,7 @@ pub struct AnnotationReceipt {
 
 /// Request payload for `POST /v1/admin/delete` (GDPR / PII targeted deletion).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteRequest {
     #[serde(default)]
     pub thread_id: Option<String>,
@@ -628,10 +642,13 @@ pub struct DeleteReport {
     pub runs_rewritten: usize,
     pub runs_dropped: usize,
     pub annotations_deleted: usize,
+    pub purged_immediately: bool,
+    pub pending_physical_purge: usize,
 }
 
 /// Request payload for `POST /v1/admin/retention` (content-aware retention run).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetentionRequest {
     pub retention_days: u32,
     #[serde(default)]
@@ -659,6 +676,7 @@ pub enum ExportFormat {
 
 /// Request payload for `POST /v1/export` (turn search hits or trace IDs into an eval dataset).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportRequest {
     #[serde(default)]
     pub q: Option<String>,
@@ -668,6 +686,103 @@ pub struct ExportRequest {
     pub format: ExportFormat,
     #[serde(default = "default_export_limit")]
     pub limit: usize,
+}
+
+/// JSON-safe span wire representation using ULID strings for `trace_id`/`span_id`/`parent_span_id`
+/// (avoids `u128` overflow in `serde_json::Value` and JS/jq/pandas float precision loss).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpanDetailWireOut {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub thread_id: String,
+    pub turn_index: i32,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub status: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub tool_name: Option<String>,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub arrival_time_ms: i64,
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub cost_usd: f64,
+    pub prompt: Option<String>,
+    pub completion: Option<String>,
+    pub tool_io_text: Option<String>,
+    pub attributes_json: String,
+}
+
+impl From<Span> for SpanDetailWireOut {
+    fn from(s: Span) -> Self {
+        Self {
+            trace_id: s.trace_id.to_ulid_string(),
+            span_id: s.span_id.to_ulid_string(),
+            parent_span_id: s.parent_span_id.map(SpanId::to_ulid_string),
+            thread_id: s.thread_id.0,
+            turn_index: s.turn_index,
+            agent: s.agent,
+            name: s.name,
+            span_type: s.span_type,
+            status: s.status,
+            model: s.model,
+            provider: s.provider,
+            tool_name: s.tool_name,
+            start_time_ms: s.start_time_ms,
+            end_time_ms: s.end_time_ms,
+            arrival_time_ms: s.arrival_time_ms,
+            input_tokens: s.input_tokens,
+            output_tokens: s.output_tokens,
+            cost_usd: s.cost_usd,
+            prompt: s.prompt,
+            completion: s.completion,
+            tool_io_text: s.tool_io_text,
+            attributes_json: s.attributes_json,
+        }
+    }
+}
+
+/// Narrow trace span wire representation using ULID strings for `trace_id`/`span_id`/`parent_span_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceSpanWireOut {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub thread_id: String,
+    pub turn_index: i32,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub status: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub prompt: Option<String>,
+    pub completion: Option<String>,
+    pub tool_io_text: Option<String>,
+}
+
+impl From<TraceSpan> for TraceSpanWireOut {
+    fn from(s: TraceSpan) -> Self {
+        Self {
+            trace_id: s.trace_id.to_ulid_string(),
+            span_id: s.span_id.to_ulid_string(),
+            parent_span_id: s.parent_span_id.map(SpanId::to_ulid_string),
+            thread_id: s.thread_id.0,
+            turn_index: s.turn_index,
+            agent: s.agent,
+            name: s.name,
+            span_type: s.span_type,
+            status: s.status,
+            start_time_ms: s.start_time_ms,
+            end_time_ms: s.end_time_ms,
+            prompt: s.prompt,
+            completion: s.completion,
+            tool_io_text: s.tool_io_text,
+        }
+    }
 }
 
 fn default_export_limit() -> usize {

@@ -117,13 +117,19 @@ impl DiskRangeCache {
         Ok(cache)
     }
 
+    fn key_tag(key: &str) -> String {
+        let hex = blake3::hash(key.as_bytes()).to_hex();
+        hex.as_str()[..16].to_string()
+    }
+
     fn range_hash(key: &str, start: u64, len: u64) -> String {
         let mut hasher = blake3::Hasher::new();
         hasher.update(key.as_bytes());
         hasher.update(&[0u8]);
         hasher.update(&start.to_le_bytes());
         hasher.update(&len.to_le_bytes());
-        hasher.finalize().to_hex().to_string()
+        let range_hex = hasher.finalize().to_hex();
+        format!("{}_{}", Self::key_tag(key), &range_hex.as_str()[..48])
     }
 
     fn entry_path(&self, hash: &str) -> PathBuf {
@@ -139,6 +145,31 @@ impl DiskRangeCache {
     pub(crate) fn invalidate(&self, key: &str, start: u64, len: u64) {
         let hash = Self::range_hash(key, start, len);
         Self::remove_entry(&self.index, &hash);
+    }
+
+    /// Evict and delete ALL cached ranges belonging to `key` (e.g. on GDPR erasure or object GC).
+    pub(crate) fn invalidate_key(&self, key: &str) {
+        let prefix = format!("{}_", Self::key_tag(key));
+        let victims: Vec<PathBuf> = {
+            let mut idx = self.index.lock().unwrap();
+            let matching: Vec<String> = idx
+                .entries
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let mut paths = Vec::with_capacity(matching.len());
+            for k in matching {
+                if let Some(ent) = idx.entries.remove(&k) {
+                    idx.total_bytes = idx.total_bytes.saturating_sub(ent.size);
+                    paths.push(ent.path);
+                }
+            }
+            paths
+        };
+        for p in victims {
+            let _ = fs::remove_file(p);
+        }
     }
 
     fn remove_entry(index: &Arc<Mutex<DiskIndex>>, hash: &str) {

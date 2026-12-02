@@ -7,7 +7,7 @@
 //! - Retired S3 run keys are tracked alongside `Weak<Manifest>` and deleted only once every
 //!   pinned reader of the superseded snapshot has dropped (`strong_count() == 0`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,8 +22,10 @@ use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
 
-const MANIFEST_FORMAT_VERSION: u16 = 1;
+const MANIFEST_FORMAT_VERSION: u16 = 2;
 const MAX_RECENT_RECEIPTS: usize = 1_000;
+const MAX_RECENT_OPS: usize = 256;
+const MAX_REVOKED_RUN_IDS: usize = 4_096;
 
 /// Wall-clock source for `retired_at_ms`, retention cutoffs, and deletion grace checks.
 /// Production uses [`SystemClock`]; deterministic simulation tests inject a controllable fake clock.
@@ -82,6 +84,14 @@ pub(crate) struct Manifest {
     pub retired_runs: Vec<RetiredRunEntry>,
     #[serde(default)]
     pub annotation_runs: Vec<AnnotationRunRef>,
+    /// Bounded operation receipts (`op_id` / caller `idempotency_key`) used for unambiguous
+    /// lost-response reconciliation even across drop-only deletes and subsequent compactions.
+    #[serde(default)]
+    pub recent_ops: VecDeque<String>,
+    /// Run IDs revoked immediately by GDPR/PII erasure; refused by `/v1/runs/{id}.parquet`
+    /// even before physical object deletion completes.
+    #[serde(default)]
+    pub revoked_run_ids: Vec<String>,
 }
 
 impl Manifest {
@@ -94,6 +104,17 @@ impl Manifest {
             recent_receipts: VecDeque::new(),
             retired_runs: Vec::new(),
             annotation_runs: Vec::new(),
+            recent_ops: VecDeque::new(),
+            revoked_run_ids: Vec::new(),
+        }
+    }
+
+    fn record_op(&mut self, op_id: String) {
+        if !self.recent_ops.iter().any(|x| x == &op_id) {
+            self.recent_ops.push_back(op_id);
+            while self.recent_ops.len() > MAX_RECENT_OPS {
+                self.recent_ops.pop_front();
+            }
         }
     }
 }
@@ -122,6 +143,30 @@ struct RetiredBatch {
 struct RetirementState {
     active_snapshots: Vec<(u64, Weak<Manifest>)>,
     retired: Vec<RetiredBatch>,
+    /// Explicit per-object pin counts for async HTTP Range reads targeting already-retired runs.
+    retired_object_pins: HashMap<String, usize>,
+}
+
+/// RAII pin holding a `Manifest` snapshot and (for already-retired objects) an explicit per-key
+/// pin so reclamation cannot delete the underlying object while an HTTP Range read is in flight.
+pub(crate) struct RangePinGuard {
+    _snap: Arc<Manifest>,
+    retired_pin: Option<(Arc<std::sync::Mutex<RetirementState>>, String)>,
+}
+
+impl Drop for RangePinGuard {
+    fn drop(&mut self) {
+        if let Some((retirement, key)) = self.retired_pin.take() {
+            let mut state = retirement.lock().unwrap();
+            if let Some(cnt) = state.retired_object_pins.get_mut(&key) {
+                if *cnt <= 1 {
+                    state.retired_object_pins.remove(&key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
 }
 
 enum ReconcileState {
@@ -169,7 +214,7 @@ pub(crate) struct Catalog {
     publish_gate: Mutex<PublisherState>,
     /// Single mutex protecting BOTH superseded snapshot pins AND retired batches so publication
     /// and reclamation are strictly atomic with respect to each other.
-    retirement: std::sync::Mutex<RetirementState>,
+    retirement: Arc<std::sync::Mutex<RetirementState>>,
     fenced_out: AtomicBool,
 }
 
@@ -229,6 +274,7 @@ impl Catalog {
                 Some((raw, etag)) => {
                     let mut manifest = decode_manifest(&raw)?;
                     let new_nonce = Ulid::new().to_string();
+                    manifest.version = MANIFEST_FORMAT_VERSION;
                     manifest.fence_nonce = new_nonce.clone();
                     let body = encode_manifest(&manifest)?;
                     match io.put_if_match(&current_key, &etag, body).await {
@@ -285,15 +331,20 @@ impl Catalog {
         // them cleanly once grace elapses.
         let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
         for entry in &manifest.retired_runs {
+            let runs = if entry.parquet_http_len > 0 {
+                vec![RetiredRunMeta {
+                    id: entry.id.clone(),
+                    object_key: entry.object_key.clone(),
+                    parquet_http_len: entry.parquet_http_len,
+                }]
+            } else {
+                Vec::new()
+            };
             initial_retired.push(RetiredBatch {
                 retired_at_gen: entry.retired_at_gen,
                 retired_at_ms: entry.retired_at_ms,
                 keys: vec![entry.object_key.clone()],
-                runs: vec![RetiredRunMeta {
-                    id: entry.id.clone(),
-                    object_key: entry.object_key.clone(),
-                    parquet_http_len: entry.parquet_http_len,
-                }],
+                runs,
             });
         }
         Self {
@@ -304,10 +355,11 @@ impl Catalog {
             clock,
             view: ArcSwap::from_pointee(manifest.clone()),
             publish_gate: Mutex::new(PublisherState { etag, manifest }),
-            retirement: std::sync::Mutex::new(RetirementState {
+            retirement: Arc::new(std::sync::Mutex::new(RetirementState {
                 active_snapshots: Vec::new(),
                 retired: initial_retired,
-            }),
+                retired_object_pins: HashMap::new(),
+            })),
             fenced_out: AtomicBool::new(false),
         }
     }
@@ -350,6 +402,18 @@ impl Catalog {
             let in_grace = now_ms.saturating_sub(e.retired_at_ms) < grace_ms;
             in_grace || still_tracked.contains(&e.object_key)
         });
+        let still_retired_ids: HashSet<&str> = manifest
+            .retired_runs
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        manifest
+            .revoked_run_ids
+            .retain(|id| still_retired_ids.contains(id.as_str()));
+        if manifest.revoked_run_ids.len() > MAX_REVOKED_RUN_IDS {
+            let drop_n = manifest.revoked_run_ids.len() - MAX_REVOKED_RUN_IDS;
+            manifest.revoked_run_ids.drain(0..drop_n);
+        }
     }
 
     /// Install a new authoritative view atomically while recording both the superseded snapshot's
@@ -407,15 +471,20 @@ impl Catalog {
         // Merge any persisted `CURRENT.retired_runs` we hadn't recorded locally yet.
         for entry in persisted_retired {
             if already_tracked.insert(entry.object_key.clone()) {
+                let runs = if entry.parquet_http_len > 0 {
+                    vec![RetiredRunMeta {
+                        id: entry.id,
+                        object_key: entry.object_key.clone(),
+                        parquet_http_len: entry.parquet_http_len,
+                    }]
+                } else {
+                    Vec::new()
+                };
                 state.retired.push(RetiredBatch {
                     retired_at_gen: entry.retired_at_gen,
                     retired_at_ms: entry.retired_at_ms,
-                    keys: vec![entry.object_key.clone()],
-                    runs: vec![RetiredRunMeta {
-                        id: entry.id,
-                        object_key: entry.object_key,
-                        parquet_http_len: entry.parquet_http_len,
-                    }],
+                    keys: vec![entry.object_key],
+                    runs,
                 });
             }
         }
@@ -457,18 +526,34 @@ impl Catalog {
 
     /// Pin the current `Manifest` snapshot alongside `(object_key, parquet_http_len)` so callers
     /// can hold the pin across async HTTP Range reads (preventing reclamation mid-read).
-    pub(crate) fn pin_run_for_range(&self, run_id: &str) -> Option<(Arc<Manifest>, String, u64)> {
+    /// Immediately refuses any run ID revoked by GDPR/PII erasure.
+    pub(crate) fn pin_run_for_range(&self, run_id: &str) -> Option<(RangePinGuard, String, u64)> {
         let snap = self.pin();
-        if let Some(r) = snap.live_runs.iter().find(|r| r.id == run_id) {
-            return Some((snap.clone(), r.object_key.clone(), r.parquet_http_len()));
+        if snap.revoked_run_ids.iter().any(|id| id == run_id) {
+            return None;
         }
-        let state = self.retirement.lock().unwrap();
+        if let Some(r) = snap.live_runs.iter().find(|r| r.id == run_id) {
+            let guard = RangePinGuard {
+                _snap: snap.clone(),
+                retired_pin: None,
+            };
+            return Some((guard, r.object_key.clone(), r.parquet_http_len()));
+        }
+        let mut state = self.retirement.lock().unwrap();
+        let mut found: Option<(String, u64)> = None;
         for batch in &state.retired {
-            if let Some(m) = batch.runs.iter().find(|r| r.id == run_id) {
-                return Some((snap, m.object_key.clone(), m.parquet_http_len));
+            if let Some(m) = batch.runs.iter().find(|r| r.id == run_id && r.parquet_http_len > 0) {
+                found = Some((m.object_key.clone(), m.parquet_http_len));
+                break;
             }
         }
-        None
+        let (key, len) = found?;
+        *state.retired_object_pins.entry(key.clone()).or_insert(0) += 1;
+        let guard = RangePinGuard {
+            _snap: snap,
+            retired_pin: Some((Arc::clone(&self.retirement), key.clone())),
+        };
+        Some((guard, key, len))
     }
 
     fn retired_keys_set(&self) -> HashSet<String> {
@@ -677,7 +762,6 @@ impl Catalog {
                 ));
             }
             let mut keep = Vec::with_capacity(gate.manifest.live_runs.len());
-            let mut expired_ids = Vec::new();
             let mut retired_keys = Vec::new();
             let mut new_retired_entries = Vec::new();
             let prev_gen = gate.manifest.generation;
@@ -685,7 +769,6 @@ impl Catalog {
             let now_ms = self.clock.now_ms();
             for run in &gate.manifest.live_runs {
                 if run.retention_timestamp_ms() < cutoff_ms {
-                    expired_ids.push(run.id.clone());
                     retired_keys.push(run.object_key.clone());
                     new_retired_entries.push(RetiredRunEntry {
                         id: run.id.clone(),
@@ -704,18 +787,18 @@ impl Catalog {
             let expired_count = retired_keys.len();
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
+            let op_id = format!("expire:{}", Ulid::new());
             let mut next = gate.manifest.clone();
+            next.version = MANIFEST_FORMAT_VERSION;
             next.generation = next_gen;
             next.live_runs = keep;
+            next.record_op(op_id.clone());
             self.prune_manifest_retired(&mut next);
             next.retired_runs.extend(new_retired_entries);
             let body = encode_manifest(&next)?;
 
             let change_present = |m: &Manifest| -> bool {
-                m.generation > prev_gen
-                    && expired_ids
-                        .iter()
-                        .all(|id| !m.live_runs.iter().any(|r| r.id == *id))
+                m.recent_ops.iter().any(|x| x == &op_id)
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
@@ -1202,12 +1285,22 @@ impl Catalog {
     }
 
     /// Atomically append one immutable annotation batch (`annotations/{ulid}.kannot`) to `CURRENT`.
-    pub(crate) async fn publish_annotations(&self, ann_ref: AnnotationRunRef) -> Result<u64> {
+    /// When `idempotency_key` is supplied and already present in `recent_ops`, returns `(gen, false)`
+    /// without publishing a duplicate batch.
+    pub(crate) async fn publish_annotations(
+        &self,
+        ann_ref: AnnotationRunRef,
+        idempotency_key: Option<&str>,
+    ) -> Result<(u64, bool)> {
         if self.read_only {
             return Err(KuraError::ReadOnly(
                 "read-only replica cannot publish annotations".into(),
             ));
         }
+        let op_id = match idempotency_key {
+            Some(k) if !k.trim().is_empty() => format!("ann-idem:{}", k.trim()),
+            _ => format!("ann:{}", ann_ref.id),
+        };
         let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
@@ -1215,15 +1308,23 @@ impl Catalog {
                     "writer fenced out by another owner".into(),
                 ));
             }
+            if gate.manifest.recent_ops.iter().any(|x| x == &op_id) {
+                return Ok((gate.manifest.generation, false));
+            }
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
             let ann_id = ann_ref.id.clone();
             let mut next = gate.manifest.clone();
+            next.version = MANIFEST_FORMAT_VERSION;
             next.generation += 1;
+            next.record_op(op_id.clone());
             self.prune_manifest_retired(&mut next);
             next.annotation_runs.push(ann_ref.clone());
             let body = encode_manifest(&next)?;
-            let present = |m: &Manifest| m.annotation_runs.iter().any(|a| a.id == ann_id);
+            let present = |m: &Manifest| {
+                m.recent_ops.iter().any(|x| x == &op_id)
+                    || m.annotation_runs.iter().any(|a| a.id == ann_id)
+            };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
                 Ok(PutOutcome::Stored { etag: new_etag }) => {
@@ -1231,19 +1332,20 @@ impl Catalog {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
-                    return Ok(generation);
+                    return Ok((generation, true));
                 }
                 Ok(PutOutcome::PreconditionFailed) => {
                     match self.reconcile_current(&our_nonce, &expected_etag, present).await? {
                         ReconcileState::Committed { etag, manifest } => {
                             let generation = manifest.generation;
+                            let used = manifest.annotation_runs.iter().any(|a| a.id == ann_id);
                             gate.etag = etag;
                             gate.manifest = manifest.clone();
                             self.install_view(manifest, Vec::new());
-                            return Ok(generation);
+                            return Ok((generation, used));
                         }
                         ReconcileState::CommittedThenFenced { live_generation } => {
-                            return Ok(live_generation);
+                            return Ok((live_generation, true));
                         }
                         ReconcileState::SameOwnerAdvanced { etag, manifest } => {
                             gate.etag = etag;
@@ -1262,13 +1364,14 @@ impl Catalog {
                     match self.reconcile_current(&our_nonce, &expected_etag, present).await {
                         Ok(ReconcileState::Committed { etag, manifest }) => {
                             let generation = manifest.generation;
+                            let used = manifest.annotation_runs.iter().any(|a| a.id == ann_id);
                             gate.etag = etag;
                             gate.manifest = manifest.clone();
                             self.install_view(manifest, Vec::new());
-                            return Ok(generation);
+                            return Ok((generation, used));
                         }
                         Ok(ReconcileState::CommittedThenFenced { live_generation }) => {
-                            return Ok(live_generation);
+                            return Ok((live_generation, true));
                         }
                         Ok(ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
                             gate.etag = etag;
@@ -1293,26 +1396,72 @@ impl Catalog {
         ))
     }
 
+    /// Strongly verify that `CURRENT` on storage still matches `expected_gen` and our fence nonce.
+    /// Used on the zero-match path of GDPR delete so a stale/fenced writer or missed commit cannot
+    /// falsely report zero matches.
+    pub(crate) async fn verify_current_generation(&self, expected_gen: u64) -> Result<bool> {
+        if self.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot perform writer verification".into(),
+            ));
+        }
+        let mut gate = self.publish_gate.lock().await;
+        if self.is_fenced_out() {
+            return Err(KuraError::ManifestConflict(
+                "writer fenced out by another owner".into(),
+            ));
+        }
+        let Some((raw, live_etag)) = self.io.get_with_etag(&self.current_key).await? else {
+            return Err(KuraError::ManifestConflict("CURRENT disappeared".into()));
+        };
+        let live = decode_manifest(&raw)?;
+        if live.fence_nonce != gate.manifest.fence_nonce {
+            self.fenced_out.store(true, Ordering::SeqCst);
+            return Err(KuraError::ManifestConflict(
+                "writer fenced out by another owner".into(),
+            ));
+        }
+        if live_etag != gate.etag || live.generation != gate.manifest.generation {
+            gate.etag = live_etag;
+            gate.manifest = live.clone();
+            self.install_view(live.clone(), Vec::new());
+        }
+        Ok(live.generation == expected_gen)
+    }
+
     /// Atomically replace subsets of `live_runs` and `annotation_runs` in ONE `CURRENT` CAS
     /// (used by GDPR deletion, content-aware retention rewrites, and annotation compaction).
+    /// Returns `(new_generation, retired_object_keys)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_runs_and_annotations(
         &self,
         replaced_run_ids: &[String],
         new_runs: Vec<RunRef>,
         replaced_ann_ids: &[String],
         new_anns: Vec<AnnotationRunRef>,
-    ) -> Result<u64> {
+        strict_expected_gen: Option<u64>,
+        revoke_replaced_runs: bool,
+    ) -> Result<(u64, Vec<String>)> {
         if self.read_only {
             return Err(KuraError::ReadOnly(
                 "read-only replica cannot rewrite runs or annotations".into(),
             ));
         }
+        let op_id = format!("rewrite:{}", Ulid::new());
         let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
                 return Err(KuraError::ManifestConflict(
                     "writer fenced out by another owner".into(),
                 ));
+            }
+            if let Some(exp_gen) = strict_expected_gen {
+                if gate.manifest.generation != exp_gen {
+                    return Err(KuraError::ManifestConflict(format!(
+                        "manifest advanced from gen {exp_gen} to {} during scan; rescan required",
+                        gate.manifest.generation
+                    )));
+                }
             }
             let replace_runs: HashSet<&str> = replaced_run_ids.iter().map(String::as_str).collect();
             let replace_anns: HashSet<&str> = replaced_ann_ids.iter().map(String::as_str).collect();
@@ -1336,11 +1485,15 @@ impl Catalog {
             let now_ms = self.clock.now_ms();
             let mut retired_keys = Vec::new();
             let mut new_retired_entries = Vec::new();
+            let mut revoked_ids = Vec::new();
             let mut next_live = Vec::new();
             next_live.extend(new_runs.iter().cloned());
             for run in &gate.manifest.live_runs {
                 if replace_runs.contains(run.id.as_str()) {
                     retired_keys.push(run.object_key.clone());
+                    if revoke_replaced_runs {
+                        revoked_ids.push(run.id.clone());
+                    }
                     new_retired_entries.push(RetiredRunEntry {
                         id: run.id.clone(),
                         object_key: run.object_key.clone(),
@@ -1356,6 +1509,15 @@ impl Catalog {
             for ann in &gate.manifest.annotation_runs {
                 if replace_anns.contains(ann.id.as_str()) {
                     retired_keys.push(ann.object_key.clone());
+                    // Persist retired `.kannot` objects in `CURRENT.retired_runs` so restarts
+                    // and failovers never leak deleted/compacted annotation files!
+                    new_retired_entries.push(RetiredRunEntry {
+                        id: ann.id.clone(),
+                        object_key: ann.object_key.clone(),
+                        parquet_http_len: 0,
+                        retired_at_gen: next_gen,
+                        retired_at_ms: now_ms,
+                    });
                 } else {
                     next_anns.push(ann.clone());
                 }
@@ -1365,37 +1527,26 @@ impl Catalog {
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
             let mut next = gate.manifest.clone();
+            next.version = MANIFEST_FORMAT_VERSION;
             next.generation = next_gen;
             next.live_runs = next_live;
             next.annotation_runs = next_anns;
+            next.record_op(op_id.clone());
             self.prune_manifest_retired(&mut next);
             next.retired_runs.extend(new_retired_entries);
+            next.revoked_run_ids.extend(revoked_ids);
             let body = encode_manifest(&next)?;
 
-            let new_run_ids: Vec<String> = new_runs.iter().map(|r| r.id.clone()).collect();
-            let new_ann_ids: Vec<String> = new_anns.iter().map(|a| a.id.clone()).collect();
             let change_present = |m: &Manifest| -> bool {
-                m.generation > prev_gen
-                    && replaced_run_ids
-                        .iter()
-                        .all(|id| !m.live_runs.iter().any(|r| r.id == *id))
-                    && replaced_ann_ids
-                        .iter()
-                        .all(|id| !m.annotation_runs.iter().any(|a| a.id == *id))
-                    && new_run_ids
-                        .iter()
-                        .all(|id| m.live_runs.iter().any(|r| r.id == *id))
-                    && new_ann_ids
-                        .iter()
-                        .all(|id| m.annotation_runs.iter().any(|a| a.id == *id))
+                m.recent_ops.iter().any(|x| x == &op_id)
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
                 Ok(PutOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
-                    self.install_view(next, retired_keys);
-                    return Ok(next_gen);
+                    self.install_view(next, retired_keys.clone());
+                    return Ok((next_gen, retired_keys));
                 }
                 Ok(PutOutcome::PreconditionFailed) => {
                     match self
@@ -1406,11 +1557,11 @@ impl Catalog {
                             let generation = manifest.generation;
                             gate.etag = etag;
                             gate.manifest = manifest.clone();
-                            self.install_view(manifest, retired_keys);
-                            return Ok(generation);
+                            self.install_view(manifest, retired_keys.clone());
+                            return Ok((generation, retired_keys));
                         }
                         ReconcileState::CommittedThenFenced { live_generation } => {
-                            return Ok(live_generation);
+                            return Ok((live_generation, retired_keys));
                         }
                         ReconcileState::SameOwnerAdvanced { etag, manifest } => {
                             gate.etag = etag;
@@ -1434,11 +1585,11 @@ impl Catalog {
                             let generation = manifest.generation;
                             gate.etag = etag;
                             gate.manifest = manifest.clone();
-                            self.install_view(manifest, retired_keys);
-                            return Ok(generation);
+                            self.install_view(manifest, retired_keys.clone());
+                            return Ok((generation, retired_keys));
                         }
                         Ok(ReconcileState::CommittedThenFenced { live_generation }) => {
-                            return Ok(live_generation);
+                            return Ok((live_generation, retired_keys));
                         }
                         Ok(ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
                             gate.etag = etag;
@@ -1463,36 +1614,108 @@ impl Catalog {
         ))
     }
 
+    /// Immediately invalidate local RAM/NVMe caches for revoked object keys and physically delete
+    /// any keys that have no active local reader or range pins. Returns `(purged_now, still_pending)`.
+    pub(crate) async fn reclaim_revoked_immediately(&self, keys: &[String]) -> (usize, usize) {
+        for key in keys {
+            self.io.invalidate_key(key);
+        }
+        if self.read_only || self.is_fenced_out() || keys.is_empty() {
+            return (0, keys.len());
+        }
+        let target_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        let deletable: Vec<String> = {
+            let mut state = self.retirement.lock().unwrap();
+            state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
+            let min_live_gen = state.active_snapshots.iter().map(|(g, _)| *g).min();
+            let mut ok = Vec::new();
+            for batch in &state.retired {
+                let readers_drained =
+                    min_live_gen.map_or(true, |min_g| min_g >= batch.retired_at_gen);
+                if !readers_drained {
+                    continue;
+                }
+                for k in &batch.keys {
+                    if target_set.contains(k.as_str())
+                        && state.retired_object_pins.get(k).copied().unwrap_or(0) == 0
+                    {
+                        ok.push(k.clone());
+                    }
+                }
+            }
+            ok
+        };
+        let mut confirmed = HashSet::new();
+        for key in deletable {
+            match self.io.delete_object(&key).await {
+                Ok(_) => {
+                    confirmed.insert(key);
+                }
+                Err(e) => {
+                    tracing::warn!(key = %key, error = %e, "immediate revoked object delete failed; retaining for GC");
+                }
+            }
+        }
+        if !confirmed.is_empty() {
+            let mut state = self.retirement.lock().unwrap();
+            for batch in &mut state.retired {
+                batch.keys.retain(|k| !confirmed.contains(k));
+                batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+            }
+            state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
+        }
+        let purged = confirmed.len();
+        let pending = keys.len().saturating_sub(purged);
+        (purged, pending)
+    }
+
     /// Delete any retired S3 objects whose superseded `Manifest` snapshots (across ALL prior
-    /// generations) have zero remaining active readers AND whose replica deletion grace window
-    /// has elapsed. Checks pins and batches under one lock atomically. Fenced writers never delete.
+    /// generations) have zero remaining active readers, zero explicit range pins, AND whose replica
+    /// deletion grace window has elapsed. Keys whose DELETE fails are retained for the next GC tick.
     pub(crate) async fn reclaim_drained_retired(&self) {
         if self.read_only || self.is_fenced_out() {
             return;
         }
         let now_ms = self.clock.now_ms();
         let grace_ms = self.deletion_grace.as_millis() as i64;
-        let ready_keys: Vec<String> = {
+        let candidates: Vec<String> = {
             let mut state = self.retirement.lock().unwrap();
             state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
             let min_live_gen = state.active_snapshots.iter().map(|(g, _)| *g).min();
             let mut ready = Vec::new();
-            let mut keep = Vec::with_capacity(state.retired.len());
-            for batch in state.retired.drain(..) {
+            for batch in &state.retired {
                 let readers_drained =
                     min_live_gen.map_or(true, |min_g| min_g >= batch.retired_at_gen);
                 let grace_elapsed = now_ms.saturating_sub(batch.retired_at_ms) >= grace_ms;
                 if readers_drained && grace_elapsed {
-                    ready.extend(batch.keys);
-                } else {
-                    keep.push(batch);
+                    for k in &batch.keys {
+                        if state.retired_object_pins.get(k).copied().unwrap_or(0) == 0 {
+                            ready.push(k.clone());
+                        }
+                    }
                 }
             }
-            state.retired = keep;
             ready
         };
-        for key in ready_keys {
-            self.io.delete_best_effort(&key).await;
+        let mut confirmed = HashSet::new();
+        for key in candidates {
+            self.io.invalidate_key(&key);
+            match self.io.delete_object(&key).await {
+                Ok(_) => {
+                    confirmed.insert(key);
+                }
+                Err(e) => {
+                    tracing::warn!(key = %key, error = %e, "retired object delete failed; will retry on next GC tick");
+                }
+            }
+        }
+        if !confirmed.is_empty() {
+            let mut state = self.retirement.lock().unwrap();
+            for batch in &mut state.retired {
+                batch.keys.retain(|k| !confirmed.contains(k));
+                batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+            }
+            state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
         }
     }
 }
@@ -1533,6 +1756,31 @@ pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Res
     Ok(out)
 }
 
+/// Deduplicate annotations using latest-wins semantics per `(trace_id, span_id, key, source)`
+/// ordered by `created_at_ms` with manifest commit order breaking same-millisecond ties, so
+/// re-scoring a trace/span replaces its prior score deterministically even within one millisecond.
+pub(crate) fn effective_annotations(raw: &[Annotation]) -> Vec<Annotation> {
+    let mut latest: HashMap<(String, Option<String>, String, String), (i64, usize, Annotation)> =
+        HashMap::with_capacity(raw.len());
+    for (seq, a) in raw.iter().enumerate() {
+        let key = (
+            a.trace_id.clone(),
+            a.span_id.clone(),
+            a.key.to_ascii_lowercase(),
+            a.source.to_ascii_lowercase(),
+        );
+        match latest.get(&key) {
+            Some((prev_ts, _, _)) if *prev_ts > a.created_at_ms => {}
+            _ => {
+                latest.insert(key, (a.created_at_ms, seq, a.clone()));
+            }
+        }
+    }
+    let mut ordered: Vec<(i64, usize, Annotation)> = latest.into_values().collect();
+    ordered.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+    ordered.into_iter().map(|(_, _, a)| a).collect()
+}
+
 fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {
     let json = serde_json::to_vec(manifest)
         .map_err(|e| KuraError::Internal(format!("manifest json encode: {e}")))?;
@@ -1542,7 +1790,7 @@ fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {
 fn decode_manifest(raw: &[u8]) -> Result<Manifest> {
     let m: Manifest = serde_json::from_slice(raw)
         .map_err(|e| KuraError::CorruptData(format!("manifest json decode: {e}")))?;
-    if m.version != MANIFEST_FORMAT_VERSION {
+    if m.version == 0 || m.version > MANIFEST_FORMAT_VERSION {
         return Err(KuraError::CorruptData(format!(
             "unsupported manifest version {}",
             m.version

@@ -12,9 +12,10 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `query`, `wire`, `metrics`, `engine`, `server`).
-  - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly with zero extra bytes.
-  - Supports S3-only mode (default) and single-process local disk mode (`--data-dir ./traces` via `LocalCasStore` + `.kura.lock`, zero Docker required).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`).
+  - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly with zero extra bytes.
+  - Late evaluator scores/labels live in immutable compacted `annotations/{ulid}.kannot` objects referenced in `CURRENT` (v2 manifest with persisted `retired_runs`, `recent_ops`, and `revoked_run_ids`).
+  - Supports S3-only mode (default), single-process local disk mode (`--data-dir ./traces` via `LocalCasStore` + `.kura.lock`, zero Docker required), and stdio MCP mode (`--mcp-stdio`).
 - `src/kura_bench/` — Frozen Phase 1 deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
 - `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).

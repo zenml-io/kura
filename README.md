@@ -18,7 +18,8 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 - **Zero S3 calls after a container restart** when local NVMe caching is enabled (**6–48 ms** post-restart across all 4 queries at 1M spans).
 - **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
 - **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--data-dir` local single-process mode (zero Docker/S3), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
-- **Complex text search + zero-ETL DuckDB analytics:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), and JSON paths (`attr.customer.tier:enterprise`) — verified at **0.38–8.5 ms** with 100% DuckDB parity on a 45k-word vocabulary. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query live runs directly (via `GET /v1/duckdb/view.sql` and Kura's cached HTTP `Range` endpoint) with zero extra bytes and zero ETL.
+- **Complex text search + zero-ETL DuckDB analytics:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), JSON paths (`attr.customer.tier:enterprise`), and evaluator scores (`score.correctness:<0.5`, `label.cluster:tool-timeout`) — verified at **0.38–8.5 ms** with 100% DuckDB parity on a 45k-word vocabulary. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query live runs directly (via `GET /v1/duckdb/view.sql` and Kura's cached HTTP `Range` endpoint) with zero extra bytes and zero ETL.
+- **Agent-native trajectory queries, annotations, GDPR delete & built-in MCP:** `POST /v1/traces/query`, `/v1/threads/query`, and `/v1/traces/diff` detect hidden child tool failures under `ok` roots, tool loops, stuck growing-token streaks, repeated user prompts, and exact step-level divergence with zero Parquet reads (`KRCL2`). `POST /v1/annotations` attaches late evaluator scores/labels in immutable compacted `.kannot` objects; `POST /v1/admin/retention` (`--retention-keep-errors` / `--retention-keep-annotated`) and `POST /v1/admin/delete` handle content-aware retention and targeted GDPR erasure; `POST /v1/export` exports JSONL or Parquet eval datasets; and Kura speaks **MCP JSON-RPC 2.0** over both `POST /mcp` and `--mcp-stdio` out of the box.
 
 ---
 
@@ -127,6 +128,14 @@ curl -s http://127.0.0.1:8080/v1/search \
 # Ad-hoc SQL analytics (p95 latency, cost/token rollups, dataset COPY) straight in stock DuckDB:
 duckdb -c "$(curl -s http://127.0.0.1:8080/v1/duckdb/view.sql)" \
        -c "SELECT tool_name, count(*), quantile_cont(end_time_ms - start_time_ms, 0.95) AS p95_ms FROM kura_spans WHERE tool_name IS NOT NULL GROUP BY 1"
+
+# Agent-native tree/loop query (find traces where root succeeded, a child tool errored, or a tool looped 3x):
+curl -s http://127.0.0.1:8080/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{"root": {"status": "ok"}, "any_child": {"span_type": "tool", "status": "error"}}'
+
+# Connect Claude Code / Cursor / Codex directly via stdio MCP (use --read-only alongside a live server):
+./target/release/kura --mcp-stdio --read-only --data-dir ./traces
 ```
 
 Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI semantic conventions & span events, and both ULID and 32-char hex trace IDs. Query over HTTP (`/v1/search`, `/v1/threads`, `/v1/traces/{id}`, `/v1/duckdb/view.sql`) or open `http://127.0.0.1:8080/` for the built-in zero-dependency debug explorer.

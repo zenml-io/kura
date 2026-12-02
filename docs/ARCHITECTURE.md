@@ -22,9 +22,17 @@ One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres require
 ```text
 POST /v1/traces                 OTLP/protobuf (gzip/zstd, returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
 POST /v1/ingest                 Canonical JSON span batch (supports gzip/zstd) → 200 only after durable S3 commit
-POST /v1/compact                Compacts live WAL runs in bounded-RAM batches; returns after swap is visible (optional --admin-token)
-POST /v1/admin/gc               Runs retention expiry + fenced orphan GC (optional --admin-token)
-POST /v1/search                 Complex text + metadata search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y)
+POST /v1/compact                Compacts live WAL runs + annotation batches; returns after swap is visible (optional --admin-token)
+POST /v1/admin/gc               Runs retention expiry + fenced orphan GC over runs/ and annotations/ (optional --admin-token)
+POST /v1/admin/retention        Content-aware retention (optional keep_errors / keep_annotated; requires admin auth off loopback)
+POST /v1/admin/delete           Targeted GDPR/PII erasure by trace_id, thread_id, or attr_path+attr_value (AND semantics; immediate revocation + cache purge)
+POST /v1/search                 Complex text + metadata + score search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y, score.x:<0.5, label.k:v)
+POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, tool_count, min_depth, min_handoff_depth, sequence, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
+POST /v1/threads/query          Zero-Parquet session frustration queries (min_repeated_prompts across turns, ended_after_error, min_traces)
+POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas)
+GET|POST /v1/annotations        List or append late evaluator scores/labels/comments (stored in immutable compacted .kannot objects)
+POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes)
+POST /mcp                       Built-in MCP JSON-RPC 2.0 server (9 tools; also available via `--mcp-stdio`)
 GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
 GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
 GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)
@@ -65,7 +73,8 @@ let report = kura.compact_all().await?;                         // atomic CURREN
      - **`routes`** (`KRRT` v2, Zstd-compressed): sorted `trace_id -> row_range`, sorted `thread_id -> row_range`, per-thread summaries, exact byte range of every Parquet row group in the object, and the raw Parquet footer. A cold trace or thread lookup reads only `routes` (~50 KB) + the 1 matching Parquet row group (~0.5–1.0 MB) = **2 S3 GETs (~45–80 ms)**, with zero hidden startup preloading.
      - **`filter`** (Zstd-compressed): covering metadata index grouped by `(agent, status)` sorted by `(start_time_ms DESC, span_id ASC)` with per-group `(min_start_ms, max_start_ms)` summaries. Cold Query (b) reads only the tiny `filter` extent (**1 S3 GET, ~25–45 ms, 0 wide bytes**).
      - **`fts`** (`KRFT` v3 split-fetch): `[dict_zstd | postings_blob]`. One sorted `fst::Map` keyed by `[field_byte][term]` (`p` prompt, `c` completion, `t` tool, `a` JSON `path=value`) storing lowercase alphanumeric tokens + compound identifiers (`rate_limit_exceeded`, `claude-opus-4-6`), pointing to exact `(offset, len)` ranges inside `postings_blob`. Cold queries download only the compact dictionary plus the matching Roaring bitmaps!
-     - **`cols`** (`KRCL` v1, Zstd-compressed): row-aligned narrow metadata (`agent`, `status`, `model`, `provider`, `tool_name`, `span_type`, `name`, `start_time_ms`, `duration_ms`, tokens, `cost_usd`, plus `tool_io_hash` & `prompt_hash`) for fast combined text + metadata queries (`POST /v1/search`) with zero Parquet reads.
+     - **`cols`** (`KRCL` v2, Zstd-compressed, backward-compatible with v1): row-aligned narrow metadata (`agent`, `status`, `model`, `provider`, `tool_name`, `span_type`, `name`, `start_time_ms`, `duration_ms`, tokens, `cost_usd`, `tool_io_hash`, `prompt_hash`, plus `span_hash`, `parent_hash`, and `turn_index`) for zero-Parquet combined search (`POST /v1/search`) and tree/loop/session queries (`POST /v1/traces/query`, `/v1/threads/query`).
+   - **Immutable `.kannot` annotation logs (`annotations/{ulid}.kannot`):** Late evaluator scores, labels, and comments live outside `.krun` Parquet files, referenced in `CURRENT` (v2 manifest) and automatically compacted with latest-wins deduplication so 100k+ score writes keep `CURRENT` O(1).
 3. **Immutable byte-bounded RAM (+ optional NVMe) range cache:**
    - `RunIo` caches `(object_key, offset, len)` byte slices in a byte-weighted `moka` cache. Because object keys are immutable ULIDs, **warm queries issue 0 S3 GETs and 0 S3 HEADs** (eliminating DuckDB's 48–61 ms `HEAD` floor).
    - Freshly committed WAL objects are admitted write-through into the local cache on commit, so OTLP freshness read-back hits RAM with 0 S3 GETs.

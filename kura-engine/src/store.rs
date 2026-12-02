@@ -526,8 +526,33 @@ impl RunIo {
         }
     }
 
+    /// Evict all RAM (raw + decoded) and NVMe disk-cache entries for an object key.
+    /// Used immediately upon GDPR erasure and after physical object deletion.
+    pub(crate) fn invalidate_key(&self, key: &str) {
+        let raw_keys: Vec<RangeKey> = self
+            .cache
+            .iter()
+            .filter_map(|(k, _)| (k.key == key).then(|| (*k).clone()))
+            .collect();
+        for rk in raw_keys {
+            self.cache.invalidate(&rk);
+        }
+        let dec_keys: Vec<RangeKey> = self
+            .decoded_cache
+            .iter()
+            .filter_map(|(k, _)| (k.key == key).then(|| (*k).clone()))
+            .collect();
+        for rk in dec_keys {
+            self.decoded_cache.invalidate(&rk);
+        }
+        if let Some(ref disk) = self.disk_cache {
+            disk.invalidate_key(key);
+        }
+    }
+
     /// Best-effort delete for retired immutable artifacts.
     pub(crate) async fn delete_best_effort(&self, key: &str) {
+        self.invalidate_key(key);
         if let Err(e) = self.delete_object(key).await {
             tracing::warn!(key = %key, error = %e, "best-effort object delete failed");
         }

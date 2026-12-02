@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
 
-use crate::catalog::{load_all_annotations, Manifest};
+use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
 use crate::index::{
     can_use_fast_fts, candidate_rows_for_fragments_async, extract_alnum_fragments,
     lower_like_duckdb, match_substring_rows_and_counts,
@@ -28,8 +28,8 @@ use crate::run::{
 };
 use crate::search::{
     eval_expr_in_run, expr_needs_annotations, expr_needs_cols, expr_requires_v3_fts,
-    expr_verify_columns, parse_query, primary_snippet_needle, row_group_key,
-    run_may_match_time_bounds, validate_group_by, verify_row_resolved,
+    expr_verify_columns, parse_annotations_once, parse_query, primary_snippet_needle,
+    row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved,
 };
 use crate::store::RunIo;
 
@@ -798,12 +798,21 @@ pub(crate) async fn execute_complex_search(
     manifest: &Manifest,
     req: &SearchRequest,
 ) -> Result<SearchResponse> {
+    execute_complex_search_with_max_limit(io, manifest, req, 500).await
+}
+
+pub(crate) async fn execute_complex_search_with_max_limit(
+    io: &RunIo,
+    manifest: &Manifest,
+    req: &SearchRequest,
+    max_limit: usize,
+) -> Result<SearchResponse> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
     let expr = parse_query(&req.q, now_ms)?;
-    let limit = req.limit.min(500);
+    let limit = req.limit.min(max_limit);
     let group_by = req
         .group_by
         .as_deref()
@@ -821,7 +830,8 @@ pub(crate) async fn execute_complex_search(
         expr_needs_cols(&expr) || (req.count != SearchCountMode::None && group_by != "agent");
     let need_annotations = expr_needs_annotations(&expr);
     let annotations = if need_annotations {
-        load_all_annotations(io, manifest).await?
+        let raw = load_all_annotations(io, manifest).await?;
+        parse_annotations_once(&effective_annotations(&raw))
     } else {
         Vec::new()
     };
