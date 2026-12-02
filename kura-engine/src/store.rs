@@ -1,6 +1,7 @@
 //! S3 object-storage wrapper with explicit conditional PUTs, PutOutcome classification,
 //! and a byte-weighted immutable range cache (zero warm S3 GETs or HEADs).
 
+use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,6 +59,7 @@ pub(crate) struct RunIo {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     cache: Cache<RangeKey, Bytes>,
+    decoded_cache: Cache<RangeKey, (Arc<dyn Any + Send + Sync>, u32)>,
     max_cache_entry_bytes: u64,
 }
 
@@ -106,10 +108,15 @@ impl RunIo {
             .max_capacity(max_bytes)
             .weigher(|_k: &RangeKey, v: &Bytes| -> u32 { v.len().min(u32::MAX as usize) as u32 })
             .build();
+        let decoded_cache = Cache::builder()
+            .max_capacity(max_bytes / 2)
+            .weigher(|_k: &RangeKey, v: &(Arc<dyn Any + Send + Sync>, u32)| -> u32 { v.1 })
+            .build();
         Self {
             store,
             prefix,
             cache,
+            decoded_cache,
             // Avoid letting a single 200 MB stress trace evict all cached sidecars
             max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
         }
@@ -124,11 +131,44 @@ impl RunIo {
     }
 
     pub(crate) fn cache_weighted_bytes(&self) -> u64 {
-        self.cache.weighted_size()
+        self.cache.weighted_size() + self.decoded_cache.weighted_size()
     }
 
     pub(crate) fn cache_entry_count(&self) -> u64 {
-        self.cache.entry_count()
+        self.cache.entry_count() + self.decoded_cache.entry_count()
+    }
+
+    /// Look up or decode-and-cache a parsed immutable sidecar keyed by `(object_key, start, len)`.
+    pub(crate) async fn get_decoded_cached<T, F>(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+        decode_fn: F,
+    ) -> Result<Arc<T>>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&[u8]) -> Result<(T, usize)>,
+    {
+        let rk = RangeKey {
+            key: key.to_string(),
+            start,
+            len,
+        };
+        if let Some((val, _)) = self.decoded_cache.get(&rk) {
+            if let Ok(typed) = val.downcast::<T>() {
+                return Ok(typed);
+            }
+        }
+        let raw = self.get_range_cached(key, start, len).await?;
+        let (decoded, est_bytes) = decode_fn(&raw)?;
+        let arc = Arc::new(decoded);
+        let weight = est_bytes.clamp(64, u32::MAX as usize) as u32;
+        if (weight as u64) <= self.max_cache_entry_bytes {
+            let erased: Arc<dyn Any + Send + Sync> = arc.clone();
+            self.decoded_cache.insert(rk, (erased, weight));
+        }
+        Ok(arc)
     }
 
     /// Admit an immutable byte range into the local cache (write-through for fresh WAL runs).

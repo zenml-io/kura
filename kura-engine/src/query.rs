@@ -11,7 +11,8 @@ use crate::catalog::Manifest;
 use crate::index::can_use_fast_fts;
 use crate::model::{AgentCount, MetadataFilter, MetadataRow, Result, Span, ThreadId, TraceId};
 use crate::run::{
-    load_filter, load_fts, load_routes, read_row_group_spans, RowGroupRange, RunRef,
+    load_filter, load_fts, load_routes, read_row_group_spans, read_row_groups_coalesced,
+    RowGroupRange, RunRef,
 };
 use crate::store::RunIo;
 
@@ -49,18 +50,8 @@ pub(crate) async fn execute_trace_query(
         };
         let intervals = &routes.traces[pos].1;
         let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
-        let rg_futs = rgs
-            .into_iter()
-            .map(|rg| read_row_group_spans(io, run, &routes, rg, true));
-        let chunks = try_join_all(rg_futs).await?;
-        let mut matched = Vec::new();
-        for chunk in chunks {
-            for span in chunk {
-                if span.trace_id == trace_id {
-                    matched.push(span);
-                }
-            }
-        }
+        let spans = read_row_groups_coalesced(io, run, &routes, &rgs, true, Some(intervals)).await?;
+        let matched: Vec<Span> = spans.into_iter().filter(|s| s.trace_id == trace_id).collect();
         Ok(matched)
     });
 
@@ -102,19 +93,13 @@ pub(crate) async fn execute_thread_query(
             return Ok::<Vec<Span>, crate::model::KuraError>(Vec::new());
         };
         let (_, lo, hi) = &routes.threads[pos];
-        let rgs = select_overlapping_row_groups(&routes.row_groups, &[(*lo, *hi)]);
-        let rg_futs = rgs
+        let intervals = [(*lo, *hi)];
+        let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
+        let spans = read_row_groups_coalesced(io, run, &routes, &rgs, true, Some(&intervals)).await?;
+        let matched: Vec<Span> = spans
             .into_iter()
-            .map(|rg| read_row_group_spans(io, run, &routes, rg, true));
-        let chunks = try_join_all(rg_futs).await?;
-        let mut matched = Vec::new();
-        for chunk in chunks {
-            for span in chunk {
-                if span.thread_id == *thread_id {
-                    matched.push(span);
-                }
-            }
-        }
+            .filter(|s| s.thread_id == *thread_id)
+            .collect();
         Ok(matched)
     });
 
@@ -193,7 +178,7 @@ pub(crate) async fn execute_fts_count_by_agent(
         for run in &manifest.live_runs {
             let routes = load_routes(io, run).await?;
             for rg in &routes.row_groups {
-                let spans = read_row_group_spans(io, run, &routes, rg, true).await?;
+                let spans = read_row_group_spans(io, run, &routes, rg, true, None).await?;
                 for s in spans {
                     let hit = s
                         .prompt
