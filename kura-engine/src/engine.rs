@@ -12,19 +12,20 @@ use tokio::sync::{broadcast, watch, Mutex, Notify, OwnedSemaphorePermit, Semapho
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
+use crate::aggregate::execute_aggregate_query;
 use crate::catalog::{
-    effective_annotations, encode_annotations_zstd, load_all_annotations, AnnotationRunRef, Catalog,
-    WalPublishError, WalPublishResult,
+    effective_annotations, encode_annotations_parquet, encode_annotations_zstd,
+    load_all_annotations, AnnotationRunRef, Catalog, WalPublishError, WalPublishResult,
 };
 use crate::metrics::Metrics;
 use crate::model::{
-    AgentCount, Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport,
-    DeleteRequest, ExportFormat, ExportRequest, GcReport, KuraError, MetadataFilter, MetadataRow,
-    Result, RetentionReport, RetentionRequest, SearchCountMode, SearchRequest, SearchResponse,
-    SearchReturnMode, SearchSpansResponse, Span, SpanBatch, SpanDetailWireOut, TailGapEvent,
-    TailSpanEvent, ThreadId, ThreadPatternQuery, ThreadPatternResponse, ThreadSummary,
-    TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternQuery, TracePatternResponse,
-    TraceSpan,
+    AgentCount, AggregateRequest, AggregateResponse, Annotation, AnnotationInput,
+    AnnotationReceipt, CommitReceipt, DeleteReport, DeleteRequest, ExportFormat, ExportRequest,
+    GcReport, KuraError, MetadataFilter, MetadataRow, Result, RetentionReport, RetentionRequest,
+    SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpansResponse, Span,
+    SpanBatch, SpanDetailWireOut, TailGapEvent, TailSpanEvent, ThreadId, ThreadPatternQuery,
+    ThreadPatternResponse, ThreadSummary, TraceDiffRequest, TraceDiffResponse, TraceId,
+    TracePatternQuery, TracePatternResponse, TraceSpan,
 };
 use crate::query::{
     eval_tail_run, execute_complex_search, execute_complex_search_with_max_limit,
@@ -87,9 +88,23 @@ pub struct Config {
     pub retired_deletion_grace_secs: u64,
     /// Maximum number of concurrent HTTP ingest requests admitted before backpressure (default 16).
     pub max_concurrent_ingests: usize,
+    /// Maximum number of concurrent read queries admitted before returning `429 Too Many Requests` (default 8).
+    #[serde(default = "default_max_concurrent_queries")]
+    pub max_concurrent_queries: usize,
+    /// Per-query execution timeout in seconds before returning `504 Gateway Timeout` (default 30s).
+    #[serde(default = "default_query_timeout_secs")]
+    pub query_timeout_secs: u64,
     /// Optional bearer token protecting admin endpoints (`/v1/compact`, `/v1/admin/gc`).
     #[serde(default)]
     pub admin_token: Option<String>,
+}
+
+fn default_max_concurrent_queries() -> usize {
+    8
+}
+
+fn default_query_timeout_secs() -> u64 {
+    30
 }
 
 impl Default for Config {
@@ -114,6 +129,8 @@ impl Default for Config {
             orphan_gc_grace_secs: 3_600,
             retired_deletion_grace_secs: 30,
             max_concurrent_ingests: 16,
+            max_concurrent_queries: default_max_concurrent_queries(),
+            query_timeout_secs: default_query_timeout_secs(),
             admin_token: None,
         }
     }
@@ -450,7 +467,7 @@ pub struct Kura {
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
-    heavy_query_sem: Arc<Semaphore>,
+    query_sem: Arc<Semaphore>,
     tail_tx: broadcast::Sender<TailNotification>,
     tail_shutdown_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
@@ -678,6 +695,7 @@ impl Kura {
             }));
         }
 
+        let max_q = cfg.max_concurrent_queries.max(1);
         Self {
             io,
             catalog,
@@ -688,7 +706,7 @@ impl Kura {
             bg_tasks: Mutex::new(bg_tasks),
             compact_lock,
             compact_notify,
-            heavy_query_sem: Arc::new(Semaphore::new(4)),
+            query_sem: Arc::new(Semaphore::new(max_q)),
             tail_tx,
             tail_shutdown_tx,
             shutdown_tx,
@@ -728,11 +746,41 @@ impl Kura {
         Ok(TailSubscription {
             io: self.io.clone(),
             catalog: self.catalog.clone(),
-            heavy_sem: self.heavy_query_sem.clone(),
+            heavy_sem: self.query_sem.clone(),
             query: q.to_string(),
             rx: self.tail_tx.subscribe(),
             tail_shutdown_rx: self.tail_shutdown_tx.subscribe(),
         })
+    }
+
+    /// Guard a read query with `query_sem` (`429 Too Many Requests` when saturated) and
+    /// `query_timeout_secs` (`504 Gateway Timeout` on runaway scans).
+    async fn run_guarded_query<T, F>(&self, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let _permit = match self.query_sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                self.metrics
+                    .query_rejected_429
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(KuraError::RateLimited(format!(
+                    "concurrent query limit ({}) reached; retry shortly or route analytics to a --read-only replica",
+                    self.cfg.max_concurrent_queries.max(1)
+                )));
+            }
+        };
+        let timeout_secs = self.cfg.query_timeout_secs.max(1);
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                self.metrics.query_timeouts.fetch_add(1, Ordering::Relaxed);
+                Err(KuraError::QueryTimeout(format!(
+                    "query exceeded {timeout_secs}s timeout; narrow window_start_ms/window_end_ms or filter"
+                )))
+            }
+        }
     }
 
     /// Close open SSE `/v1/tail` streams immediately when `SIGTERM` arrives while STILL allowing
@@ -1132,8 +1180,12 @@ impl Kura {
         self.metrics
             .q_search_spans_count
             .fetch_add(1, Ordering::Relaxed);
-        let snap = self.catalog.pin();
-        let res = execute_complex_search(&self.io, &snap, req).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_complex_search(&self.io, &snap, req).await
+            })
+            .await;
         self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_fts_us_sum
@@ -1141,37 +1193,54 @@ impl Kura {
         res
     }
 
-    /// Wave 5A: Tree-aware, sequence, loop, stuck-agent, and score trace pattern queries (`POST /v1/traces/query`).
-    pub async fn query_traces(&self, req: &TracePatternQuery) -> Result<TracePatternResponse> {
-        let _permit = self
-            .heavy_query_sem
-            .acquire()
-            .await
-            .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
-        let snap = self.catalog.pin();
-        let annotations = if req.score_filter.is_some() {
-            load_all_annotations(&self.io, &snap).await?
-        } else {
-            Vec::new()
-        };
-        execute_trace_pattern_query(&self.io, &snap, &annotations, req, self.catalog.now_ms()).await
+    /// Wave 7: Sidecar-only grouped & time-bucketed aggregate analytics (`POST /v1/aggregate`).
+    pub async fn aggregate(&self, req: &AggregateRequest) -> Result<AggregateResponse> {
+        self.metrics
+            .q_aggregate_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            execute_aggregate_query(&self.io, &snap, req, self.catalog.now_ms()).await
+        })
+        .await
     }
 
-    /// Wave 5A: Multi-turn session & frustration queries (`POST /v1/threads/query`).
+    /// Wave 5A: Tree-aware, sequence, loop, stuck-agent, open-trace, and score trace queries (`POST /v1/traces/query`).
+    pub async fn query_traces(&self, req: &TracePatternQuery) -> Result<TracePatternResponse> {
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            let annotations = if req.score_filter.is_some() {
+                load_all_annotations(&self.io, &snap).await?
+            } else {
+                Vec::new()
+            };
+            execute_trace_pattern_query(&self.io, &snap, &annotations, req, self.catalog.now_ms())
+                .await
+        })
+        .await
+    }
+
+    /// Wave 5A + 7: Multi-turn session, frustration, and thread-annotation queries (`POST /v1/threads/query`).
     pub async fn query_threads(&self, req: &ThreadPatternQuery) -> Result<ThreadPatternResponse> {
-        let _permit = self
-            .heavy_query_sem
-            .acquire()
-            .await
-            .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
-        let snap = self.catalog.pin();
-        execute_thread_pattern_query(&self.io, &snap, req).await
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            let annotations = if req.score_filter.is_some() {
+                load_all_annotations(&self.io, &snap).await?
+            } else {
+                Vec::new()
+            };
+            execute_thread_pattern_query(&self.io, &snap, &annotations, req).await
+        })
+        .await
     }
 
     /// Wave 5A: Step-by-step trajectory diff between two traces (`POST /v1/traces/diff`).
     pub async fn diff_traces(&self, req: &TraceDiffRequest) -> Result<TraceDiffResponse> {
-        let snap = self.catalog.pin();
-        execute_trace_diff(&self.io, &snap, req).await
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            execute_trace_diff(&self.io, &snap, req).await
+        })
+        .await
     }
 
     /// Wave 5B: Attach late feedback, evaluator scores, or labels (`POST /v1/annotations`).
@@ -1225,11 +1294,39 @@ impl Kura {
         let now_ms = self.catalog.now_ms();
         let mut anns = Vec::with_capacity(inputs.len());
         for inp in inputs {
-            let tid = TraceId::parse(&inp.trace_id)?;
-            let sid = match inp.span_id {
-                Some(ref s) if !s.trim().is_empty() => Some(crate::model::SpanId::parse(s)?.to_ulid_string()),
+            let tid = match inp.trace_id {
+                Some(ref s) if !s.trim().is_empty() => Some(TraceId::parse(s)?.to_ulid_string()),
                 _ => None,
             };
+            let sid = match inp.span_id {
+                Some(ref s) if !s.trim().is_empty() => {
+                    if tid.is_none() {
+                        return Err(KuraError::InvalidInput(
+                            "span_id annotation requires trace_id".into(),
+                        ));
+                    }
+                    Some(crate::model::SpanId::parse(s)?.to_ulid_string())
+                }
+                _ => None,
+            };
+            let thread_id = inp
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref th) = thread_id {
+                if th.len() > 256 {
+                    return Err(KuraError::InvalidInput(
+                        "annotation thread_id must be <= 256 bytes".into(),
+                    ));
+                }
+            }
+            if tid.is_none() && thread_id.is_none() {
+                return Err(KuraError::InvalidInput(
+                    "annotation requires at least one of trace_id or thread_id".into(),
+                ));
+            }
             let key = inp.key.trim().to_string();
             if key.is_empty() || key.len() > 128 {
                 return Err(KuraError::InvalidInput(
@@ -1269,8 +1366,9 @@ impl Kura {
             }
             anns.push(Annotation {
                 id: Ulid::new().to_string(),
-                trace_id: tid.to_ulid_string(),
+                trace_id: tid,
                 span_id: sid,
+                thread_id,
                 key,
                 score: inp.score,
                 label,
@@ -1315,10 +1413,11 @@ impl Kura {
         })
     }
 
-    /// Wave 5B: Query live annotations (`GET /v1/annotations?trace_id=...&key=...`).
+    /// Wave 5B + 7: Query live annotations (`GET /v1/annotations?trace_id=...&thread_id=...&key=...`).
     pub async fn list_annotations(
         &self,
         trace_id: Option<&str>,
+        thread_id: Option<&str>,
         key: Option<&str>,
     ) -> Result<Vec<Annotation>> {
         let snap = self.catalog.pin();
@@ -1326,12 +1425,18 @@ impl Kura {
             Some(s) if !s.trim().is_empty() => Some(TraceId::parse(s)?.to_ulid_string()),
             _ => None,
         };
+        let want_th = thread_id.map(str::trim).filter(|s| !s.is_empty());
         let all = load_all_annotations(&self.io, &snap).await?;
         let mut out: Vec<Annotation> = all
             .into_iter()
             .filter(|a| {
                 if let Some(ref tid) = want_tid {
-                    if a.trace_id != *tid {
+                    if a.trace_id.as_deref() != Some(tid.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(th) = want_th {
+                    if a.thread_id.as_deref() != Some(th) {
                         return false;
                     }
                 }
@@ -1345,6 +1450,21 @@ impl Kura {
             .collect();
         out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
         Ok(out)
+    }
+
+    /// Wave 7: Export effective live annotations as a standard Zstd Parquet file for DuckDB's
+    /// `kura_annotations` view (`GET /v1/annotations.parquet`).
+    pub async fn export_annotations_parquet(&self) -> Result<Vec<u8>> {
+        self.run_guarded_query(async {
+            let snap = self.catalog.pin();
+            let raw = load_all_annotations(&self.io, &snap).await?;
+            let eff = effective_annotations(&raw);
+            let zstd_level = self.cfg.compact_zstd_level;
+            tokio::task::spawn_blocking(move || encode_annotations_parquet(&eff, zstd_level))
+                .await
+                .map_err(|e| KuraError::Internal(format!("annotations parquet join: {e}")))?
+        })
+        .await
     }
 
     /// Wave 5B: Content-aware retention (`POST /v1/admin/retention`):
@@ -1413,7 +1533,7 @@ impl Kura {
         }
 
         let _permit = self
-            .heavy_query_sem
+            .query_sem
             .acquire()
             .await
             .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
@@ -1438,6 +1558,8 @@ impl Kura {
             let mut runs_dropped = 0usize;
             let mut touched_trace_ids: HashSet<TraceId> = HashSet::new();
             let mut surviving_in_rewritten: HashSet<TraceId> = HashSet::new();
+            let mut touched_threads: HashSet<String> = HashSet::new();
+            let mut surviving_threads_in_rewritten: HashSet<String> = HashSet::new();
             let mut deleted_span_ids: HashSet<String> = HashSet::new();
 
             let mut built_replacements = Vec::new();
@@ -1480,6 +1602,7 @@ impl Kura {
                     if matches {
                         removed_here += 1;
                         touched_trace_ids.insert(s.trace_id);
+                        touched_threads.insert(s.thread_id.0.clone());
                         deleted_span_ids.insert(s.span_id.to_ulid_string());
                     } else {
                         kept.push(s);
@@ -1491,6 +1614,9 @@ impl Kura {
                 for s in &kept {
                     if touched_trace_ids.contains(&s.trace_id) {
                         surviving_in_rewritten.insert(s.trace_id);
+                    }
+                    if touched_threads.contains(&s.thread_id.0) {
+                        surviving_threads_in_rewritten.insert(s.thread_id.0.clone());
                     }
                 }
                 spans_deleted += removed_here;
@@ -1548,20 +1674,60 @@ impl Kura {
                 }
             }
 
+            // Also determine which threads were COMPLETELY deleted (zero surviving spans in ANY live run).
+            let mut completely_deleted_threads: HashSet<String> = HashSet::new();
+            if let Some(th) = target_thread {
+                if target_tid.is_none() && target_attr.is_none() {
+                    touched_threads.insert(th.to_string());
+                }
+            }
+            for th in &touched_threads {
+                if surviving_threads_in_rewritten.contains(th) {
+                    continue;
+                }
+                let mut survives_elsewhere = false;
+                for run in &snap.live_runs {
+                    if replaced_run_set.contains(&run.id) || !run.may_contain_thread(th) {
+                        continue;
+                    }
+                    let routes = load_routes(&self.io, run).await?;
+                    if routes
+                        .threads
+                        .binary_search_by(|(t, _, _)| t.as_str().cmp(th.as_str()))
+                        .is_ok()
+                    {
+                        survives_elsewhere = true;
+                        break;
+                    }
+                }
+                if !survives_elsewhere {
+                    completely_deleted_threads.insert(th.clone());
+                }
+            }
+
             // Prune annotations:
             // - Trace-level annotations (`span_id == None`) are deleted iff the entire trace was deleted.
             // - Span-level annotations (`span_id == Some(sid)`) are deleted if `sid` was deleted OR its trace was completely deleted.
+            // - Thread-level annotations (`thread_id == Some(th)`) are deleted if the entire thread was deleted.
             let mut replaced_ann_ids = Vec::new();
             let mut pending_ann_upload: Option<(AnnotationRunRef, bytes::Bytes)> = None;
             let mut annotations_deleted = 0usize;
-            if (!completely_deleted_traces.is_empty() || !deleted_span_ids.is_empty())
+            if (!completely_deleted_traces.is_empty()
+                || !completely_deleted_threads.is_empty()
+                || !deleted_span_ids.is_empty())
                 && !snap.annotation_runs.is_empty()
             {
                 let all_anns = load_all_annotations(&self.io, &snap).await?;
                 let kept_anns: Vec<Annotation> = all_anns
                     .into_iter()
                     .filter(|a| {
-                        let delete_ann = completely_deleted_traces.contains(&a.trace_id)
+                        let delete_ann = a
+                            .trace_id
+                            .as_deref()
+                            .is_some_and(|tid| completely_deleted_traces.contains(tid))
+                            || a.thread_id
+                                .as_deref()
+                                .is_some_and(|th| completely_deleted_threads.contains(th))
                             || a.span_id
                                 .as_deref()
                                 .is_some_and(|sid| deleted_span_ids.contains(sid));
@@ -1679,13 +1845,9 @@ impl Kura {
     /// Wave 5B: Export matching traces as an eval dataset (`jsonl` or `parquet`, `POST /v1/export`).
     /// Both formats use canonical ULID string IDs and enforce bounded span and byte ceilings.
     pub async fn export_dataset(&self, req: &ExportRequest) -> Result<(Vec<u8>, &'static str)> {
+        self.run_guarded_query(async {
         const MAX_EXPORT_SPANS: usize = 50_000;
         const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
-        let _permit = self
-            .heavy_query_sem
-            .acquire()
-            .await
-            .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
         let limit = req.limit.clamp(1, 2_000);
         let snap = self.catalog.pin();
         let mut trace_ids: Vec<TraceId> = Vec::new();
@@ -1768,6 +1930,8 @@ impl Kura {
                 Ok((buf, "application/vnd.apache.parquet"))
             }
         }
+        })
+        .await
     }
 
     /// Snapshot live runs for external SQL engines (DuckDB, Polars, Athena) so they read the
@@ -1839,6 +2003,52 @@ impl Kura {
                 "legacy pre-footer-last runs present; run POST /v1/compact before direct DuckDB S3/local reads or use source=http".into(),
             ));
         }
+        let trimmed_base = base_url.trim_end_matches('/');
+        let prefix = view_name.strip_suffix("_spans").unwrap_or(view_name);
+        let traces_view = format!("{prefix}_traces");
+        let threads_view = format!("{prefix}_threads");
+        let annotations_view = format!("{prefix}_annotations");
+        let ann_url = format!("{trimmed_base}/v1/annotations.parquet").replace('\'', "''");
+        let derived_views = format!(
+            "\nCREATE OR REPLACE VIEW {traces_view} AS\n\
+             SELECT\n\
+               trace_id,\n\
+               any_value(thread_id) AS thread_id,\n\
+               arg_min(agent, start_time_ms) AS root_agent,\n\
+               arg_min(status, start_time_ms) AS root_status,\n\
+               min(start_time_ms) AS start_time_ms,\n\
+               max(end_time_ms) AS end_time_ms,\n\
+               max(end_time_ms) - min(start_time_ms) AS duration_ms,\n\
+               count(*) AS span_count,\n\
+               count(*) FILTER (WHERE lower(status) IN ('error', 'timeout')) AS error_span_count,\n\
+               bool_or(lower(status) IN ('error', 'timeout')) AS has_error,\n\
+               sum(input_tokens) AS total_input_tokens,\n\
+               sum(output_tokens) AS total_output_tokens,\n\
+               sum(cost_usd) AS total_cost_usd\n\
+             FROM {view_name}\n\
+             GROUP BY trace_id;\n\
+             \n\
+             CREATE OR REPLACE VIEW {threads_view} AS\n\
+             SELECT\n\
+               thread_id,\n\
+               arg_min(agent, start_time_ms) AS agent,\n\
+               count(DISTINCT trace_id) AS trace_count,\n\
+               count(*) AS span_count,\n\
+               min(start_time_ms) AS first_start_ms,\n\
+               max(end_time_ms) AS last_end_ms,\n\
+               max(end_time_ms) - min(start_time_ms) AS duration_ms,\n\
+               count(*) FILTER (WHERE lower(status) IN ('error', 'timeout')) AS error_span_count,\n\
+               bool_or(lower(status) IN ('error', 'timeout')) AS has_error,\n\
+               sum(input_tokens) AS total_input_tokens,\n\
+               sum(output_tokens) AS total_output_tokens,\n\
+               sum(cost_usd) AS total_cost_usd\n\
+             FROM {view_name}\n\
+             GROUP BY thread_id;\n\
+             \n\
+             CREATE OR REPLACE VIEW {annotations_view} AS\n\
+             SELECT * FROM read_parquet('{ann_url}');\n"
+        );
+
         if snap.live_runs.is_empty() {
             return Ok(format!(
                 "-- Kura generation {} (0 live runs)\n\
@@ -1866,12 +2076,11 @@ impl Kura {
                    CAST(NULL AS VARCHAR) AS completion,\n\
                    CAST(NULL AS VARCHAR) AS tool_io_text,\n\
                    CAST(NULL AS VARCHAR) AS attributes_json\n\
-                 WHERE FALSE;\n",
+                 WHERE FALSE;\n{derived_views}",
                 snap.generation
             ));
         }
 
-        let trimmed_base = base_url.trim_end_matches('/');
         let mut uris = Vec::with_capacity(snap.live_runs.len());
         for r in &snap.live_runs {
             let uri = match source {
@@ -1903,7 +2112,7 @@ impl Kura {
         Ok(format!(
             "-- Kura generation {} ({} live Parquet-polyglot runs, source={source})\n\
              CREATE OR REPLACE VIEW {view_name} AS\n\
-             SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n",
+             SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n{derived_views}",
             snap.generation,
             snap.live_runs.len(),
             uris.join(",\n")
@@ -2283,15 +2492,26 @@ async fn run_content_retention(
             }
         }
 
-        let annotated_traces: HashSet<TraceId> = if req.keep_annotated {
-            load_all_annotations(io, &snap)
-                .await?
-                .into_iter()
-                .filter_map(|a| TraceId::parse(&a.trace_id).ok())
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let (annotated_traces, annotated_threads): (HashSet<TraceId>, HashSet<String>) =
+            if req.keep_annotated {
+                let mut tr = HashSet::new();
+                let mut th = HashSet::new();
+                for a in load_all_annotations(io, &snap).await? {
+                    if let Some(ref tid_s) = a.trace_id {
+                        if let Ok(tid) = TraceId::parse(tid_s) {
+                            tr.insert(tid);
+                        }
+                    }
+                    if let Some(ref thread_id) = a.thread_id {
+                        if !thread_id.is_empty() {
+                            th.insert(thread_id.clone());
+                        }
+                    }
+                }
+                (tr, th)
+            } else {
+                (HashSet::new(), HashSet::new())
+            };
 
         let mut replaced_ids = Vec::new();
         let mut kept_spans_all = Vec::new();
@@ -2304,32 +2524,41 @@ async fn run_content_retention(
             if run.retention_timestamp_ms() >= cutoff_ms {
                 continue;
             }
-            // Fast zero-Parquet check via `routes.traces`: if 100% of traces in this expired run
+            // Fast zero-Parquet check via `routes`: if 100% of rows in this expired run
             // are protected (or 0% are protected), avoid reading Parquet completely!
             let routes = load_routes(io, run).await?;
-            let mut protected_rows = 0usize;
-            let mut total_rows = 0usize;
+            let n_rows = run.row_count as usize;
+            let mut keep_ord = vec![false; n_rows];
             for &(tid, ref intervals) in &routes.traces {
-                let rows_here: usize = intervals
-                    .iter()
-                    .map(|&(lo, hi)| hi.saturating_sub(lo) as usize)
-                    .sum();
-                total_rows += rows_here;
                 let keep_trace = (req.keep_errors && global_error_traces.contains(&tid))
                     || (req.keep_annotated && annotated_traces.contains(&tid));
                 if keep_trace {
-                    protected_rows += rows_here;
+                    for &(lo, hi) in intervals {
+                        for slot in &mut keep_ord[(lo as usize).min(n_rows)..(hi as usize).min(n_rows)] {
+                            *slot = true;
+                        }
+                    }
                 }
             }
-            if protected_rows == total_rows && total_rows > 0 {
+            if req.keep_annotated && !annotated_threads.is_empty() {
+                for (th, lo, hi) in &routes.threads {
+                    if annotated_threads.contains(th) {
+                        for slot in &mut keep_ord[(*lo as usize).min(n_rows)..(*hi as usize).min(n_rows)] {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            let protected_rows = keep_ord.iter().filter(|&&b| b).count();
+            if protected_rows == n_rows && n_rows > 0 {
                 // Every row in this run is kept: skip rewriting AND skip reading Parquet!
-                spans_kept += total_rows;
+                spans_kept += n_rows;
                 continue;
             }
             if protected_rows == 0 {
                 replaced_ids.push(run.id.clone());
                 runs_dropped += 1;
-                spans_expired += run.row_count as usize;
+                spans_expired += n_rows;
                 continue;
             }
 
@@ -2338,7 +2567,9 @@ async fn run_content_retention(
             let mut kept_in_run = Vec::with_capacity(protected_rows);
             for s in spans {
                 let keep = (req.keep_errors && global_error_traces.contains(&s.trace_id))
-                    || (req.keep_annotated && annotated_traces.contains(&s.trace_id));
+                    || (req.keep_annotated
+                        && (annotated_traces.contains(&s.trace_id)
+                            || annotated_threads.contains(&s.thread_id.0)));
                 if keep {
                     kept_in_run.push(s);
                 } else {
@@ -4544,8 +4775,9 @@ mod tests {
         // 1. Attach late evaluator score + label hours later to Trace 2003!
         let rec = engine
             .add_annotations(vec![AnnotationInput {
-                trace_id: TraceId(2003).to_ulid_string(),
+                trace_id: Some(TraceId(2003).to_ulid_string()),
                 span_id: None,
+                thread_id: None,
                 key: "correctness".into(),
                 score: Some(0.32),
                 label: Some("flagged".into()),
@@ -4640,7 +4872,7 @@ mod tests {
         assert_eq!(del.spans_deleted, 1);
         assert_eq!(del.annotations_deleted, 1);
         assert!(engine.query_trace(TraceId(2003)).await.unwrap().is_empty());
-        assert!(engine.list_annotations(None, None).await.unwrap().is_empty());
+        assert!(engine.list_annotations(None, None, None).await.unwrap().is_empty());
         assert_eq!(engine.query_trace(TraceId(2002)).await.unwrap().len(), 1);
 
         engine.shutdown().await;
@@ -4676,11 +4908,11 @@ mod tests {
         .await
         .is_none());
 
-        // tools/list returns all 9 tools
+        // tools/list returns all 10 tools
         let list = handle_rpc_value(&engine, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
         // tools/call -> kura_annotate -> kura_search with score filter -> kura_get_trace!
         let ann = handle_rpc_value(
@@ -4821,7 +5053,7 @@ mod tests {
         )
         .await;
         assert!(notif.is_none());
-        assert!(engine.list_annotations(None, None).await.unwrap().is_empty());
+        assert!(engine.list_annotations(None, None, None).await.unwrap().is_empty());
 
         let unauth = handle_rpc_value_with_auth(
             &engine,
@@ -4940,8 +5172,9 @@ mod tests {
         for i in 0..3 {
             engine
                 .add_annotations(vec![AnnotationInput {
-                    trace_id: real_tid.to_ulid_string(),
+                    trace_id: Some(real_tid.to_ulid_string()),
                     span_id: None,
+                    thread_id: None,
                     key: "correctness".into(),
                     score: Some(if i < 2 { 0.2 } else { 0.92 }),
                     label: Some(if i < 2 { "bad".into() } else { "good".into() }),
@@ -4955,8 +5188,9 @@ mod tests {
         // Duplicate idempotency_key must be a no-op!
         let dup = engine
             .add_annotations(vec![AnnotationInput {
-                trace_id: real_tid.to_ulid_string(),
+                trace_id: Some(real_tid.to_ulid_string()),
                 span_id: None,
+                thread_id: None,
                 key: "correctness".into(),
                 score: Some(0.1),
                 label: Some("dup".into()),
@@ -5320,5 +5554,387 @@ mod tests {
 
         writer.shutdown().await;
         replica.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave7_aggregate_thread_annotations_duckdb_4_views_and_query_guardrails() {
+        use crate::catalog::decode_annotations_zstd;
+        use crate::mcp::handle_rpc_value;
+        use crate::model::{
+            AggregateGrain, AggregateRequest, AnnotationInput, DeleteRequest, RetentionRequest,
+            ScoreCmp, ScoreFilter, ThreadPatternQuery,
+        };
+        use serde_json::json;
+
+        let mut cfg = Config::default();
+        cfg.auto_compact_wal_runs = 0;
+        cfg.max_concurrent_queries = 1;
+        let engine = Arc::new(Kura::open_in_memory(cfg).await.unwrap());
+
+        // Base timestamp ~30 days ago so we can also test `keep_annotated` retention on thread annotations.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let base_ts = ((now_ms - 30 * 86_400_000) / 3_600_000) * 3_600_000;
+
+        // Thread 1 (frustrated, enterprise tier, 2 traces across 2 hours, 1 error span)
+        let tid_1a = TraceId(ulid::Ulid::new().0);
+        let tid_1b = TraceId(ulid::Ulid::new().0);
+        let tid_2 = TraceId(ulid::Ulid::new().0);
+
+        let mut s1 = make_span(tid_1a.0, 70_001, "th-frustrated", 0, "support-agent", "ok", base_ts + 1_000, "first try");
+        s1.end_time_ms = base_ts + 1_200;
+        s1.model = Some("claude-sonnet-4".into());
+        s1.provider = Some("anthropic".into());
+        s1.input_tokens = 400;
+        s1.output_tokens = 100;
+        s1.cost_usd = 0.04;
+        s1.attributes_json = r#"{"customer":{"tier":"enterprise"}}"#.into();
+
+        let mut s2 = make_span(tid_1b.0, 70_002, "th-frustrated", 1, "support-agent", "error", base_ts + 3_600_000 + 500, "retry failed");
+        s2.end_time_ms = base_ts + 3_600_000 + 1_500;
+        s2.model = Some("claude-sonnet-4".into());
+        s2.provider = Some("anthropic".into());
+        s2.input_tokens = 600;
+        s2.output_tokens = 50;
+        s2.cost_usd = 0.06;
+        s2.attributes_json = r#"{"customer":{"tier":"enterprise"}}"#.into();
+
+        // Thread 2 (happy, starter tier, 1 trace, ok)
+        let mut s3 = make_span(tid_2.0, 70_003, "th-happy", 0, "support-agent", "ok", base_ts + 2_000, "all good");
+        s3.end_time_ms = base_ts + 2_100;
+        s3.model = Some("gpt-5".into());
+        s3.provider = Some("openai".into());
+        s3.input_tokens = 200;
+        s3.output_tokens = 80;
+        s3.cost_usd = 0.02;
+        s3.attributes_json = r#"{"customer":{"tier":"starter"}}"#.into();
+
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w7-b1".into()),
+                spans: vec![s1, s2, s3],
+            })
+            .await
+            .unwrap();
+
+        // 1. Thread-level annotation (no trace_id!) + trace-level numeric score!
+        let rec = engine
+            .add_annotations(vec![
+                AnnotationInput {
+                    trace_id: None,
+                    span_id: None,
+                    thread_id: Some("th-frustrated".into()),
+                    key: "swarm:user_frustrated".into(),
+                    score: Some(0.95),
+                    label: Some("yes".into()),
+                    comment: Some("user repeated question after error".into()),
+                    source: "swarm-v1".into(),
+                    idempotency_key: Some("sw-th-1".into()),
+                },
+                AnnotationInput {
+                    trace_id: Some(tid_1a.to_ulid_string()),
+                    span_id: None,
+                    thread_id: None,
+                    key: "correctness".into(),
+                    score: Some(0.4),
+                    label: Some("low".into()),
+                    comment: None,
+                    source: "judge".into(),
+                    idempotency_key: None,
+                },
+                AnnotationInput {
+                    trace_id: Some(tid_2.to_ulid_string()),
+                    span_id: None,
+                    thread_id: None,
+                    key: "correctness".into(),
+                    score: Some(0.9),
+                    label: Some("high".into()),
+                    comment: None,
+                    source: "judge".into(),
+                    idempotency_key: None,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(rec.annotations_added, 3);
+
+        // Reject invalid annotation with neither trace_id nor thread_id, or span_id without trace_id.
+        assert!(engine
+            .add_annotations(vec![AnnotationInput {
+                trace_id: None,
+                span_id: None,
+                thread_id: None,
+                key: "bad".into(),
+                score: None,
+                label: Some("x".into()),
+                comment: None,
+                source: "test".into(),
+                idempotency_key: None,
+            }])
+            .await
+            .is_err());
+
+        // `list_annotations` by `thread_id` returns only thread-targeted annotations.
+        let th_anns = engine
+            .list_annotations(None, Some("th-frustrated"), None)
+            .await
+            .unwrap();
+        assert_eq!(th_anns.len(), 1);
+        assert_eq!(th_anns[0].label.as_deref(), Some("yes"));
+
+        // `POST /v1/search` matches thread-level annotations across ALL spans of `th-frustrated`!
+        let sr = engine
+            .search(&SearchRequest {
+                q: "label.swarm:user_frustrated:yes".into(),
+                limit: 10,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sr.total_matches, 2);
+
+        // `POST /v1/threads/query` filters by thread annotation `score_filter` and returns annotations!
+        let tq = engine
+            .query_threads(&ThreadPatternQuery {
+                score_filter: Some(ScoreFilter {
+                    key: Some("swarm:user_frustrated".into()),
+                    cmp: Some(ScoreCmp::Gte),
+                    value: Some(0.8),
+                    label: Some("yes".into()),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tq.total_matched_threads, 1);
+        assert_eq!(tq.hits[0].thread_id, "th-frustrated");
+        assert!(!tq.hits[0].annotations.is_empty());
+
+        // 2. Sidecar-only `POST /v1/aggregate` across spans, traces, and threads!
+        // 2a. Spans grain grouped by JSON attr + model + time bucket!
+        let agg_spans = engine
+            .aggregate(&AggregateRequest {
+                q: None,
+                window_start_ms: None,
+                window_end_ms: None,
+                grain: AggregateGrain::Spans,
+                bucket: Some("1h".into()),
+                group_by: vec!["attr.customer.tier".into(), "model".into()],
+                score_keys: vec!["correctness".into()],
+                sort_by: Some("bucket_start_ms".into()),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(agg_spans.total_items, 3);
+        assert_eq!(agg_spans.total_groups, 3);
+        assert_eq!(agg_spans.rows.len(), 3);
+        let ent_h1 = agg_spans
+            .rows
+            .iter()
+            .find(|r| {
+                r.group.get("attr.customer.tier").map(String::as_str) == Some("enterprise")
+                    && r.bucket_start_ms == Some(base_ts)
+            })
+            .expect("missing enterprise hour-0 row");
+        assert_eq!(ent_h1.count, 1);
+        assert_eq!(ent_h1.p50_duration_ms, 200);
+        assert!((ent_h1.avg_scores["correctness"] - 0.4).abs() < 1e-6);
+
+        // 2b. Threads grain grouped by swarm annotation label (`label.swarm:user_frustrated`)!
+        let agg_threads = engine
+            .aggregate(&AggregateRequest {
+                q: None,
+                window_start_ms: None,
+                window_end_ms: None,
+                grain: AggregateGrain::Threads,
+                bucket: None,
+                group_by: vec!["label.swarm:user_frustrated".into()],
+                score_keys: vec!["correctness".into()],
+                sort_by: Some("sum_cost_usd".into()),
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        assert_eq!(agg_threads.total_items, 2);
+        assert_eq!(agg_threads.rows.len(), 2);
+        let frustrated_row = &agg_threads.rows[0];
+        assert_eq!(
+            frustrated_row.group.get("label.swarm:user_frustrated").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(frustrated_row.count, 1);
+        assert_eq!(frustrated_row.error_count, 1);
+        assert!((frustrated_row.error_rate - 1.0).abs() < 1e-6);
+        assert!((frustrated_row.sum_cost_usd - 0.10).abs() < 1e-6);
+
+        // 2c. Traces grain via MCP `kura_aggregate`!
+        let mcp_agg = handle_rpc_value(
+            &engine,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "kura_aggregate",
+                    "arguments": {
+                        "grain": "traces",
+                        "group_by": ["agent"],
+                        "score_keys": ["correctness"]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mcp_agg["result"]["isError"], false);
+        let mcp_agg_body: serde_json::Value =
+            serde_json::from_str(mcp_agg["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(mcp_agg_body["total_items"], 3);
+        assert_eq!(mcp_agg_body["rows"][0]["count"], 3);
+        assert_eq!(mcp_agg_body["rows"][0]["error_count"], 1);
+
+        // 3. DuckDB 4-view SQL (`kura_spans`, `kura_traces`, `kura_threads`, `kura_annotations`)
+        //    + valid Parquet from `export_annotations_parquet()`!
+        let view_sql = engine
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .unwrap();
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_spans AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_traces AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_threads AS"));
+        assert!(view_sql.contains("CREATE OR REPLACE VIEW kura_annotations AS"));
+        assert!(view_sql.contains("http://127.0.0.1:18095/v1/annotations.parquet"));
+
+        let ann_pq = engine.export_annotations_parquet().await.unwrap();
+        assert!(ann_pq.starts_with(b"PAR1") && ann_pq.ends_with(b"PAR1"));
+
+        // 4. Legacy v1 `.kannot` (`KRAN\x00\x01\x00\x00` inside zstd frame) backward-compatibility check!
+        #[derive(serde::Serialize)]
+        struct LegacyV1<'a> {
+            id: &'a str,
+            trace_id: &'a str,
+            span_id: Option<&'a str>,
+            key: &'a str,
+            score: Option<f64>,
+            label: Option<&'a str>,
+            comment: Option<&'a str>,
+            source: &'a str,
+            created_at_ms: i64,
+        }
+        let legacy_raw = bincode::serialize(&vec![LegacyV1 {
+            id: "01LEGACY",
+            trace_id: "01TRACE",
+            span_id: None,
+            key: "old_score",
+            score: Some(0.75),
+            label: Some("ok"),
+            comment: None,
+            source: "legacy",
+            created_at_ms: 1234,
+        }])
+        .unwrap();
+        let mut framed_v1 = Vec::from(*b"KRAN\x00\x01\x00\x00");
+        framed_v1.extend_from_slice(&legacy_raw);
+        let v1_blob = zstd::bulk::compress(&framed_v1, 1).unwrap();
+        let (decoded_v1, _) = decode_annotations_zstd(&v1_blob).unwrap();
+        assert_eq!(decoded_v1.len(), 1);
+        assert_eq!(decoded_v1[0].trace_id.as_deref(), Some("01TRACE"));
+        assert_eq!(decoded_v1[0].thread_id, None);
+        assert_eq!(decoded_v1[0].score, Some(0.75));
+
+        // 5. Query concurrency guardrail: holding the single permit triggers `429 Too Many Requests`
+        //    with `Retry-After: 1` and increments `query_rejected_429`!
+        let held_permit = engine.query_sem.clone().acquire_owned().await.unwrap();
+        let err = engine
+            .aggregate(&AggregateRequest::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KuraError::RateLimited(_)), "got: {err:?}");
+        assert!(engine
+            .render_metrics()
+            .contains("kura_query_rejected_429_total 1"));
+
+        // Verify HTTP layer emits real 429 + Retry-After: 1!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_eng = engine.clone();
+        let srv_handle = tokio::spawn(async move {
+            let sig_eng = http_eng.clone();
+            let mut rx = sig_eng.tail_shutdown_tx.subscribe();
+            let _ = axum::serve(listener, crate::server::router(http_eng))
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut rx).await;
+                })
+                .await;
+        });
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req_body = "{}";
+            let raw_req = format!(
+                "POST /v1/aggregate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_body.len(),
+                req_body
+            );
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp_buf = String::new();
+            s.read_to_string(&mut resp_buf).await.unwrap();
+            assert!(resp_buf.starts_with("HTTP/1.1 429"), "got: {resp_buf}");
+            assert!(
+                resp_buf.to_ascii_lowercase().contains("retry-after: 1"),
+                "missing Retry-After header: {resp_buf}"
+            );
+        }
+        drop(held_permit);
+
+        // Verify HTTP HEAD + GET /v1/annotations.parquet works once permit is released!
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"HEAD /v1/annotations.parquet HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp_buf = String::new();
+            s.read_to_string(&mut resp_buf).await.unwrap();
+            assert!(resp_buf.starts_with("HTTP/1.1 200"), "got: {resp_buf}");
+            assert!(resp_buf.to_ascii_lowercase().contains("accept-ranges: bytes"));
+        }
+
+        // 6. Content retention with `keep_annotated: true` preserves `th-frustrated` via its
+        //    thread-level annotation even though `tid_1b` itself has no trace-level annotation!
+        let ret = engine
+            .apply_retention(&RetentionRequest {
+                retention_days: 14,
+                keep_errors: false,
+                keep_annotated: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ret.spans_kept, 3); // tid_1a + tid_1b (thread-annotated!) + tid_2 (trace-annotated)
+        assert_eq!(engine.query_trace(tid_1b).await.unwrap().len(), 1);
+
+        // 7. GDPR delete by `thread_id: "th-frustrated"` removes BOTH its traces AND its thread annotation!
+        let del = engine
+            .delete_data(&DeleteRequest {
+                thread_id: Some("th-frustrated".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(del.spans_deleted, 2);
+        assert_eq!(del.annotations_deleted, 2); // thread annotation + tid_1a trace annotation!
+        assert!(engine
+            .list_annotations(None, Some("th-frustrated"), None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        engine.begin_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv_handle).await;
+        engine.shutdown().await;
     }
 }

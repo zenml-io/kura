@@ -1,5 +1,6 @@
 //! Domain types, canonical ordering, Arrow schema, and error taxonomy.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
@@ -21,6 +22,10 @@ pub enum KuraError {
     ManifestConflict(String),
     #[error("corrupt data: {0}")]
     CorruptData(String),
+    #[error("query concurrency limit reached: {0}")]
+    RateLimited(String),
+    #[error("query timed out: {0}")]
+    QueryTimeout(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -514,6 +519,9 @@ pub struct ThreadPatternQuery {
     pub ended_after_error: Option<bool>,
     #[serde(default)]
     pub min_traces: Option<usize>,
+    /// Filter threads by attached thread-level OR trace-level evaluator scores / labels (`swarm:*`).
+    #[serde(default)]
+    pub score_filter: Option<ScoreFilter>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }
@@ -529,6 +537,8 @@ pub struct ThreadPatternHit {
     pub first_start_ms: i64,
     pub last_start_ms: i64,
     pub total_cost_usd: f64,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -585,13 +595,16 @@ pub struct TraceDiffResponse {
 // Wave 5B: Late-attached annotations, content retention, GDPR delete, export
 // ===========================================================================
 
-/// Immutable late-attached feedback, evaluator score, or human label on a trace or span.
+/// Immutable late-attached feedback, evaluator score, or human/swarm label on a trace, span, or thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: String,
-    pub trace_id: String,
+    #[serde(default)]
+    pub trace_id: Option<String>,
     #[serde(default)]
     pub span_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub key: String,
     #[serde(default)]
     pub score: Option<f64>,
@@ -605,12 +618,16 @@ pub struct Annotation {
 }
 
 /// Request payload for `POST /v1/annotations` (single or batch).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Must specify at least one of `trace_id` or `thread_id`; `span_id` requires `trace_id`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotationInput {
-    pub trace_id: String,
+    #[serde(default)]
+    pub trace_id: Option<String>,
     #[serde(default)]
     pub span_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub key: String,
     #[serde(default)]
     pub score: Option<f64>,
@@ -834,6 +851,89 @@ pub struct TailGapEvent {
     pub skipped_batches: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
+}
+
+// ===========================================================================
+// Wave 7: Sidecar-only aggregate analytics (`POST /v1/aggregate` / `kura_aggregate`)
+// ===========================================================================
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AggregateGrain {
+    #[default]
+    Spans,
+    Traces,
+    Threads,
+}
+
+fn default_aggregate_limit() -> usize {
+    100
+}
+
+/// Request payload for `POST /v1/aggregate` and MCP `kura_aggregate`.
+/// Runs sidecar-only rollups (`KRCL2` + `FTS v3` + `.kannot`, zero Parquet reads unless `q`
+/// contains a quoted phrase) across `spans`, `traces`, or `threads`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateRequest {
+    /// Optional `/v1/search` filter expression restricting which spans enter the rollup.
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub window_start_ms: Option<i64>,
+    #[serde(default)]
+    pub window_end_ms: Option<i64>,
+    #[serde(default)]
+    pub grain: AggregateGrain,
+    /// Optional time bucket width (`1m`, `5m`, `15m`, `1h`, `6h`, `1d`).
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// Up to 4 grouping dimensions: `agent`, `model`, `provider`, `tool_name`, `status`,
+    /// `span_type`, `name`, `attr.<path>`, or `label.<key>`.
+    #[serde(default)]
+    pub group_by: Vec<String>,
+    /// Optional annotation score keys (e.g. `["correctness"]`) to average per group.
+    #[serde(default)]
+    pub score_keys: Vec<String>,
+    /// Sort order: `count` (default), `error_rate`, `p95_duration_ms`, `sum_cost_usd`,
+    /// `sum_tokens`, or `bucket_start_ms`.
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default = "default_aggregate_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AggregateBucketRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_start_ms: Option<i64>,
+    pub group: BTreeMap<String, String>,
+    pub count: u64,
+    pub error_count: u64,
+    pub error_rate: f64,
+    pub p50_duration_ms: i64,
+    pub p95_duration_ms: i64,
+    pub p99_duration_ms: i64,
+    pub avg_duration_ms: f64,
+    pub sum_input_tokens: i64,
+    pub sum_output_tokens: i64,
+    pub sum_tokens: i64,
+    pub avg_tokens: f64,
+    pub sum_cost_usd: f64,
+    pub avg_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub avg_scores: BTreeMap<String, f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AggregateResponse {
+    pub grain: AggregateGrain,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_ms: Option<i64>,
+    pub total_items: u64,
+    pub total_groups: usize,
+    pub spans_scanned: usize,
+    pub rows: Vec<AggregateBucketRow>,
 }
 
 /// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.

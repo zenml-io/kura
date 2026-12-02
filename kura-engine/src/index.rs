@@ -600,6 +600,43 @@ impl FtsIndex {
         Ok(refs)
     }
 
+    /// Enumerate distinct indexed scalar values for a JSON attribute path (`a<path_lower>=<val>`)
+    /// directly from the sorted FST dictionary with ZERO Parquet reads (used by `POST /v1/aggregate`
+    /// `group_by: ["attr.<path>"]`).
+    pub(crate) fn lookup_attr_value_refs(
+        &self,
+        path_lower: &str,
+        max_distinct: usize,
+    ) -> Result<Vec<(String, PostingRef)>> {
+        if !self.field_prefixed {
+            return Err(KuraError::InvalidInput(
+                "legacy v1/v2 FTS runs require POST /v1/compact before grouping by attr.*".into(),
+            ));
+        }
+        let mut prefix = Vec::with_capacity(1 + path_lower.len() + 1);
+        prefix.push(FIELD_ATTR);
+        prefix.extend_from_slice(path_lower.as_bytes());
+        prefix.push(b'=');
+
+        let mut out = Vec::new();
+        let mut stream = self.terms.range().ge(&prefix).into_stream();
+        while let Some((term_bytes, idx)) = stream.next() {
+            if !term_bytes.starts_with(&prefix) {
+                break;
+            }
+            if out.len() >= max_distinct {
+                return Err(KuraError::InvalidInput(format!(
+                    "attr.{path_lower} exceeds {max_distinct} distinct values in one run; narrow filter before grouping"
+                )));
+            }
+            let val_bytes = &term_bytes[prefix.len()..];
+            if let Ok(val_str) = std::str::from_utf8(val_bytes) {
+                out.push((val_str.to_string(), self.resolve_posting_ref(idx)?));
+            }
+        }
+        Ok(out)
+    }
+
     /// Exact substring (infix) scan over the specified fields (`*needle*` or legacy count-by-agent).
     pub(crate) fn lookup_infix_refs(
         &self,

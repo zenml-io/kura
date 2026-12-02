@@ -62,6 +62,12 @@ struct Cli {
     retired_deletion_grace_secs: u64,
     #[arg(long, default_value_t = 16)]
     max_concurrent_ingests: usize,
+    /// Maximum concurrent read queries admitted before returning 429 Too Many Requests (default 8).
+    #[arg(long, default_value_t = 8)]
+    max_concurrent_queries: usize,
+    /// Per-query execution timeout in seconds before returning 504 Gateway Timeout (default 30s).
+    #[arg(long, default_value_t = 30)]
+    query_timeout_secs: u64,
     #[arg(long, env = "KURA_ADMIN_TOKEN")]
     admin_token: Option<String>,
     #[arg(long, default_value_t = 2)]
@@ -106,6 +112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         orphan_gc_grace_secs: cli.orphan_gc_grace_secs,
         retired_deletion_grace_secs: cli.retired_deletion_grace_secs,
         max_concurrent_ingests: cli.max_concurrent_ingests,
+        max_concurrent_queries: cli.max_concurrent_queries,
+        query_timeout_secs: cli.query_timeout_secs,
         admin_token: cli.admin_token,
     };
 

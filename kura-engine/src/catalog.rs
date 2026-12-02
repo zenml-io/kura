@@ -1778,27 +1778,147 @@ impl Catalog {
 }
 
 const ANNOT_V1_MAGIC: &[u8; 8] = b"KRAN\x00\x01\x00\x00";
+const ANNOT_V2_MAGIC: &[u8; 8] = b"KRAN\x00\x02\x00\x00";
+
+#[derive(Deserialize)]
+struct LegacyAnnotationV1 {
+    id: String,
+    trace_id: String,
+    span_id: Option<String>,
+    key: String,
+    score: Option<f64>,
+    label: Option<String>,
+    comment: Option<String>,
+    source: String,
+    created_at_ms: i64,
+}
 
 pub(crate) fn encode_annotations_zstd(anns: &[Annotation], zstd_level: i32) -> Result<Bytes> {
     let payload = bincode::serialize(anns)
         .map_err(|e| KuraError::Internal(format!("annotations bincode encode: {e}")))?;
-    let mut framed = Vec::with_capacity(ANNOT_V1_MAGIC.len() + payload.len());
-    framed.extend_from_slice(ANNOT_V1_MAGIC);
+    let mut framed = Vec::with_capacity(ANNOT_V2_MAGIC.len() + payload.len());
+    framed.extend_from_slice(ANNOT_V2_MAGIC);
     framed.extend_from_slice(&payload);
     let compressed = zstd::bulk::compress(&framed, zstd_level)
         .map_err(|e| KuraError::Internal(format!("annotations zstd encode: {e}")))?;
     Ok(Bytes::from(compressed))
 }
 
-fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
+pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
     let dec = zstd::stream::decode_all(raw)
         .map_err(|e| KuraError::CorruptData(format!("annotations zstd decode: {e}")))?;
-    let body = dec
-        .strip_prefix(ANNOT_V1_MAGIC)
-        .ok_or_else(|| KuraError::CorruptData("annotations missing KRAN magic".into()))?;
-    let anns: Vec<Annotation> = bincode::deserialize(body)
-        .map_err(|e| KuraError::CorruptData(format!("annotations bincode decode: {e}")))?;
-    Ok((anns, dec.len() * 2))
+    if let Some(body) = dec.strip_prefix(ANNOT_V2_MAGIC) {
+        let anns: Vec<Annotation> = bincode::deserialize(body)
+            .map_err(|e| KuraError::CorruptData(format!("annotations v2 bincode decode: {e}")))?;
+        return Ok((anns, dec.len() * 2));
+    }
+    if let Some(body) = dec.strip_prefix(ANNOT_V1_MAGIC) {
+        let legacy: Vec<LegacyAnnotationV1> = bincode::deserialize(body)
+            .map_err(|e| KuraError::CorruptData(format!("annotations v1 bincode decode: {e}")))?;
+        let anns = legacy
+            .into_iter()
+            .map(|a| Annotation {
+                id: a.id,
+                trace_id: if a.trace_id.is_empty() {
+                    None
+                } else {
+                    Some(a.trace_id)
+                },
+                span_id: a.span_id,
+                thread_id: None,
+                key: a.key,
+                score: a.score,
+                label: a.label,
+                comment: a.comment,
+                source: a.source,
+                created_at_ms: a.created_at_ms,
+            })
+            .collect();
+        return Ok((anns, dec.len() * 2));
+    }
+    Err(KuraError::CorruptData(
+        "annotations missing KRAN v1/v2 magic".into(),
+    ))
+}
+
+/// Encode effective live annotations into a standard Zstd Parquet buffer for DuckDB's
+/// `kura_annotations` view (`GET /v1/annotations.parquet`).
+pub(crate) fn encode_annotations_parquet(anns: &[Annotation], zstd_level: i32) -> Result<Vec<u8>> {
+    use arrow::array::{ArrayRef, Float64Builder, Int64Builder, StringBuilder};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::{Compression, ZstdLevel};
+    use parquet::file::properties::WriterProperties;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("trace_id", DataType::Utf8, true),
+        Field::new("span_id", DataType::Utf8, true),
+        Field::new("thread_id", DataType::Utf8, true),
+        Field::new("key", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, true),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("comment", DataType::Utf8, true),
+        Field::new("source", DataType::Utf8, false),
+        Field::new("created_at_ms", DataType::Int64, false),
+    ]));
+
+    let mut id_b = StringBuilder::with_capacity(anns.len(), anns.len() * 26);
+    let mut trace_b = StringBuilder::with_capacity(anns.len(), anns.len() * 26);
+    let mut span_b = StringBuilder::with_capacity(anns.len(), anns.len() * 26);
+    let mut thread_b = StringBuilder::with_capacity(anns.len(), anns.len() * 16);
+    let mut key_b = StringBuilder::with_capacity(anns.len(), anns.len() * 16);
+    let mut score_b = Float64Builder::with_capacity(anns.len());
+    let mut label_b = StringBuilder::with_capacity(anns.len(), anns.len() * 16);
+    let mut comment_b = StringBuilder::with_capacity(anns.len(), anns.len() * 32);
+    let mut source_b = StringBuilder::with_capacity(anns.len(), anns.len() * 16);
+    let mut ts_b = Int64Builder::with_capacity(anns.len());
+
+    for a in anns {
+        id_b.append_value(&a.id);
+        trace_b.append_option(a.trace_id.as_deref());
+        span_b.append_option(a.span_id.as_deref());
+        thread_b.append_option(a.thread_id.as_deref());
+        key_b.append_value(&a.key);
+        score_b.append_option(a.score);
+        label_b.append_option(a.label.as_deref());
+        comment_b.append_option(a.comment.as_deref());
+        source_b.append_value(&a.source);
+        ts_b.append_value(a.created_at_ms);
+    }
+
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(id_b.finish()),
+        Arc::new(trace_b.finish()),
+        Arc::new(span_b.finish()),
+        Arc::new(thread_b.finish()),
+        Arc::new(key_b.finish()),
+        Arc::new(score_b.finish()),
+        Arc::new(label_b.finish()),
+        Arc::new(comment_b.finish()),
+        Arc::new(source_b.finish()),
+        Arc::new(ts_b.finish()),
+    ];
+    let batch = RecordBatch::try_new(schema.clone(), cols)
+        .map_err(|e| KuraError::Internal(format!("annotations arrow batch: {e}")))?;
+
+    let level = ZstdLevel::try_new(zstd_level.clamp(1, 22)).unwrap_or_default();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(level))
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))
+        .map_err(|e| KuraError::Internal(format!("annotations parquet writer: {e}")))?;
+    if !anns.is_empty() {
+        writer
+            .write(&batch)
+            .map_err(|e| KuraError::Internal(format!("annotations parquet write: {e}")))?;
+    }
+    writer
+        .close()
+        .map_err(|e| KuraError::Internal(format!("annotations parquet close: {e}")))?;
+    Ok(buf)
 }
 
 /// Load all live annotations from immutable `.kannot` objects through `RunIo`'s RAM + NVMe cache.
@@ -1813,16 +1933,17 @@ pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Res
     Ok(out)
 }
 
-/// Deduplicate annotations using latest-wins semantics per `(trace_id, span_id, key, source)`
-/// ordered by `created_at_ms` with manifest commit order breaking same-millisecond ties, so
-/// re-scoring a trace/span replaces its prior score deterministically even within one millisecond.
+/// Deduplicate annotations using latest-wins semantics per
+/// `(trace_id, span_id, thread_id, key, source)` ordered by `created_at_ms` with manifest commit
+/// order breaking same-millisecond ties, so re-scoring replaces prior scores deterministically.
 pub(crate) fn effective_annotations(raw: &[Annotation]) -> Vec<Annotation> {
-    let mut latest: HashMap<(String, Option<String>, String, String), (i64, usize, Annotation)> =
-        HashMap::with_capacity(raw.len());
+    type DedupKey = (Option<String>, Option<String>, Option<String>, String, String);
+    let mut latest: HashMap<DedupKey, (i64, usize, Annotation)> = HashMap::with_capacity(raw.len());
     for (seq, a) in raw.iter().enumerate() {
         let key = (
             a.trace_id.clone(),
             a.span_id.clone(),
+            a.thread_id.clone(),
             a.key.to_ascii_lowercase(),
             a.source.to_ascii_lowercase(),
         );

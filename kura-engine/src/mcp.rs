@@ -12,8 +12,8 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::engine::Kura;
 use crate::model::{
-    AnnotationInput, SearchRequest, SpanDetailWireOut, ThreadId, ThreadPatternQuery,
-    TraceDiffRequest, TraceId, TracePatternQuery,
+    AggregateRequest, AnnotationInput, SearchRequest, SpanDetailWireOut, ThreadId,
+    ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -61,6 +61,37 @@ fn tool_definitions() -> Value {
                     "return": { "type": "string", "enum": ["spans", "traces"], "default": "spans" }
                 },
                 "required": ["q"]
+            }
+        },
+        {
+            "name": "kura_aggregate",
+            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads directly from Kura sidecars without reading Parquet. Use this for rollups, trends, and swarm classifier label breakdowns instead of fetching raw traces.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "q": { "type": "string", "description": "Optional Kura search query to filter matching spans first." },
+                    "window_start_ms": { "type": "integer" },
+                    "window_end_ms": { "type": "integer" },
+                    "grain": { "type": "string", "enum": ["spans", "traces", "threads"], "default": "spans" },
+                    "bucket": { "type": "string", "description": "Optional time bucket width: 1m, 5m, 15m, 1h, 6h, 1d, 7d, 30d." },
+                    "group_by": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Up to 4 dimensions: agent, model, provider, tool_name, status, span_type, name, attr.<path>, or label.<key>."
+                    },
+                    "score_keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Up to 8 annotation score keys to average per bucket."
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["count", "error_rate", "p95_duration_ms", "sum_cost_usd", "sum_tokens", "bucket_start_ms"],
+                        "description": "Sort metric (defaults to bucket_start_ms when bucket is set, otherwise count)."
+                    },
+                    "limit": { "type": "integer", "default": 50 }
+                }
             }
         },
         {
@@ -135,7 +166,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_query_threads",
-            "description": "Find multi-turn agent sessions/threads matching frustration signals: repeated identical user prompts (min_repeated_prompts >= 2) or conversations ending right after an error (ended_after_error: true).",
+            "description": "Find multi-turn agent sessions/threads matching frustration signals (repeated identical user prompts, conversations ending right after an error) or thread/trace annotation score and label filters.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -146,6 +177,16 @@ fn tool_definitions() -> Value {
                     "min_repeated_prompts": { "type": "integer" },
                     "ended_after_error": { "type": "boolean" },
                     "min_traces": { "type": "integer" },
+                    "score_filter": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "key": { "type": "string" },
+                            "cmp": { "type": "string", "enum": ["lt", "lte", "gt", "gte", "eq"] },
+                            "value": { "type": "number" },
+                            "label": { "type": "string" }
+                        }
+                    },
                     "limit": { "type": "integer", "default": 25 }
                 }
             }
@@ -187,13 +228,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_annotate",
-            "description": "Attach a late evaluator score, label, or comment to an existing trace or span (persisted atomically in CURRENT).",
+            "description": "Attach a late evaluator score, label, or comment to an existing trace, span, or conversation thread (at least one of trace_id or thread_id is required; persisted atomically in CURRENT).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "trace_id": { "type": "string" },
                     "span_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
                     "key": { "type": "string" },
                     "score": { "type": "number" },
                     "label": { "type": "string" },
@@ -201,12 +243,12 @@ fn tool_definitions() -> Value {
                     "source": { "type": "string", "default": "mcp-agent" },
                     "idempotency_key": { "type": "string" }
                 },
-                "required": ["trace_id", "key"]
+                "required": ["key"]
             }
         },
         {
             "name": "kura_duckdb_view_sql",
-            "description": "Return a ready-to-run DuckDB CREATE OR REPLACE VIEW statement over the exact live Parquet-polyglot .krun files in CURRENT.",
+            "description": "Return ready-to-run DuckDB CREATE OR REPLACE VIEW statements for kura_spans, kura_traces, kura_threads, and kura_annotations over the exact live Parquet-polyglot .krun files and /v1/annotations.parquet in CURRENT.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -236,6 +278,15 @@ async fn execute_tool(
             let req: SearchRequest = serde_json::from_value(args)
                 .map_err(|e| ToolCallErr::Execution(format!("invalid kura_search args: {e}")))?;
             let resp = engine.search(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
+        }
+        "kura_aggregate" => {
+            let req: AggregateRequest = serde_json::from_value(args)
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_aggregate args: {e}")))?;
+            let resp = engine
+                .aggregate(&req)
+                .await
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_query_traces" => {
@@ -274,7 +325,7 @@ async fn execute_tool(
                 .map(SpanDetailWireOut::from)
                 .collect();
             let annotations = engine
-                .list_annotations(Some(tid_str), None)
+                .list_annotations(Some(tid_str), None, None)
                 .await
                 .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             let spans_val =
@@ -306,14 +357,21 @@ async fn execute_tool(
                 .take(MAX_MCP_SPANS_RETURNED)
                 .map(SpanDetailWireOut::from)
                 .collect();
+            let annotations = engine
+                .list_annotations(None, Some(th_str), None)
+                .await
+                .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             let spans_val =
                 serde_json::to_value(wire_spans).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let anns_val =
+                serde_json::to_value(annotations).map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             Ok(json!({
                 "thread_id": th_str,
                 "total_spans": total_spans,
                 "span_count": spans_val.as_array().map_or(0, Vec::len),
                 "truncated": truncated,
                 "spans": spans_val,
+                "annotations": anns_val,
             }))
         }
         "kura_diff_traces" => {

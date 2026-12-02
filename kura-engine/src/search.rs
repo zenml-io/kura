@@ -496,7 +496,26 @@ impl Parser {
     }
 
     fn parse_word_clause(&self, word: &str) -> Result<Expr> {
-        if let Some((field_raw, val_raw)) = word.split_once(':') {
+        let lower_prefix = word.get(..6).unwrap_or("");
+        let split = if lower_prefix.eq_ignore_ascii_case("score.")
+            || lower_prefix.eq_ignore_ascii_case("label.")
+        {
+            // Allow colon-namespaced annotation keys like `label.swarm:user_frustrated:yes`
+            // or `score.swarm:user_frustrated:>0.8` by splitting on the last unquoted colon.
+            let mut in_quotes = false;
+            let mut last_colon = None;
+            for (idx, b) in word.bytes().enumerate() {
+                if b == b'"' {
+                    in_quotes = !in_quotes;
+                } else if b == b':' && !in_quotes {
+                    last_colon = Some(idx);
+                }
+            }
+            last_colon.map(|idx| (&word[..idx], &word[idx + 1..]))
+        } else {
+            word.split_once(':')
+        };
+        if let Some((field_raw, val_raw)) = split {
             if !val_raw.is_empty() {
                 let field_lower = field_raw.to_ascii_lowercase();
                 let (val, was_quoted) = unquote_if_wrapped(val_raw);
@@ -1115,11 +1134,12 @@ fn eval_meta_cost(cols: &ColsSidecar, op: CmpOp, value: f64) -> RoaringBitmap {
 }
 
 /// Pre-parsed annotation record built once per search query so ULIDs and lowercased keys/labels
-/// are not re-parsed on every run x predicate evaluation.
+/// are not re-parsed on every run x predicate evaluation. Supports trace, span, and thread targets.
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedAnnotation {
-    pub trace_id: TraceId,
+    pub trace_id: Option<TraceId>,
     pub span_hash: Option<u64>,
+    pub thread_id: Option<String>,
     pub key_lower: String,
     pub score: Option<f64>,
     pub label_lower: Option<String>,
@@ -1128,9 +1148,19 @@ pub(crate) struct ParsedAnnotation {
 pub(crate) fn parse_annotations_once(anns: &[Annotation]) -> Vec<ParsedAnnotation> {
     let mut out = Vec::with_capacity(anns.len());
     for a in anns {
-        let Ok(trace_id) = TraceId::parse(&a.trace_id) else {
+        let trace_id = a
+            .trace_id
+            .as_deref()
+            .and_then(|s| TraceId::parse(s).ok());
+        let thread_id = a
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if trace_id.is_none() && thread_id.is_none() {
             continue;
-        };
+        }
         let span_hash = a
             .span_id
             .as_deref()
@@ -1139,6 +1169,7 @@ pub(crate) fn parse_annotations_once(anns: &[Annotation]) -> Vec<ParsedAnnotatio
         out.push(ParsedAnnotation {
             trace_id,
             span_hash,
+            thread_id,
             key_lower: a.key.to_ascii_lowercase(),
             score: a.score,
             label_lower: a.label.as_deref().map(lower_like_duckdb),
@@ -1158,16 +1189,22 @@ fn eval_annotation_predicate(
         return Ok(bm);
     };
     let mut trace_wide: HashSet<TraceId> = HashSet::new();
+    let mut thread_wide: HashSet<&str> = HashSet::new();
     let mut span_specific: std::collections::HashMap<TraceId, HashSet<u64>> =
         std::collections::HashMap::new();
     for a in annotations {
         if !pred(a) {
             continue;
         }
-        if let Some(sh) = a.span_hash {
-            span_specific.entry(a.trace_id).or_default().insert(sh);
+        if let (Some(tid), Some(sh)) = (a.trace_id, a.span_hash) {
+            span_specific.entry(tid).or_default().insert(sh);
         } else {
-            trace_wide.insert(a.trace_id);
+            if let Some(tid) = a.trace_id {
+                trace_wide.insert(tid);
+            }
+            if let Some(ref th) = a.thread_id {
+                thread_wide.insert(th.as_str());
+            }
         }
     }
     for tid in &trace_wide {
@@ -1176,6 +1213,17 @@ fn eval_annotation_predicate(
                 for ord in lo..hi {
                     bm.insert(ord);
                 }
+            }
+        }
+    }
+    for th in &thread_wide {
+        if let Ok(pos) = routes
+            .threads
+            .binary_search_by(|(t, _, _)| t.as_str().cmp(*th))
+        {
+            let (_, lo, hi) = &routes.threads[pos];
+            for ord in *lo..*hi {
+                bm.insert(ord);
             }
         }
     }

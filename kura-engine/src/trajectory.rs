@@ -415,11 +415,14 @@ pub(crate) async fn execute_trace_pattern_query(
 
     let eff_anns = effective_annotations(annotations);
     let mut ann_by_trace: HashMap<String, Vec<Annotation>> = HashMap::new();
+    let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
     for a in eff_anns {
-        ann_by_trace
-            .entry(a.trace_id.clone())
-            .or_default()
-            .push(a);
+        if let Some(ref tid) = a.trace_id {
+            ann_by_trace.entry(tid.clone()).or_default().push(a.clone());
+        }
+        if let Some(ref th) = a.thread_id {
+            ann_by_thread.entry(th.clone()).or_default().push(a);
+        }
     }
 
     let has_window = req.window_start_ms.is_some() || req.window_end_ms.is_some();
@@ -811,9 +814,23 @@ pub(crate) async fn execute_trace_pattern_query(
             reasons.push(format!("total_cost_usd={total_cost_usd:.4}"));
         }
 
-        // 11. Attached annotation / score filter (Wave 5B integration, latest-wins!)
+        // 11. Attached annotation / score filter (trace-level OR thread-level, latest-wins!)
         let tid_str = tid.to_ulid_string();
-        let trace_anns = ann_by_trace.get(&tid_str).cloned().unwrap_or_default();
+        let root_span = spans
+            .iter()
+            .enumerate()
+            .find(|(i, _)| is_root[*i])
+            .map(|(_, &s)| s)
+            .unwrap_or(spans[0]);
+        let root_thread = root_span.thread_id(&loaded_runs);
+        let mut trace_anns = ann_by_trace.get(&tid_str).cloned().unwrap_or_default();
+        if let Some(th_anns) = ann_by_thread.get(root_thread) {
+            for ta in th_anns {
+                if !trace_anns.iter().any(|x| x.id == ta.id) {
+                    trace_anns.push(ta.clone());
+                }
+            }
+        }
         if let Some(ref sf) = req.score_filter {
             if !trace_anns.iter().any(|a| annotation_matches_filter(a, sf)) {
                 continue;
@@ -821,12 +838,6 @@ pub(crate) async fn execute_trace_pattern_query(
             reasons.push("score_match".into());
         }
 
-        let root_span = spans
-            .iter()
-            .enumerate()
-            .find(|(i, _)| is_root[*i])
-            .map(|(_, &s)| s)
-            .unwrap_or(spans[0]);
         let total_tokens: i64 = spans
             .iter()
             .map(|s| i64::from(s.input_tokens(&loaded_runs)) + i64::from(s.output_tokens(&loaded_runs)))
@@ -834,7 +845,7 @@ pub(crate) async fn execute_trace_pattern_query(
 
         hits.push(TracePatternHit {
             trace_id: tid_str,
-            thread_id: root_span.thread_id(&loaded_runs).to_string(),
+            thread_id: root_thread.to_string(),
             root_agent: root_span.agent(&loaded_runs).to_string(),
             root_status: root_span.status(&loaded_runs).to_string(),
             start_time_ms: trace_start,
@@ -867,13 +878,31 @@ pub(crate) async fn execute_trace_pattern_query(
     })
 }
 
-/// Execute session / thread frustration queries (`POST /v1/threads/query`) with zero Parquet reads.
+/// Execute session / thread frustration & swarm-label queries (`POST /v1/threads/query`) with zero Parquet reads.
 pub(crate) async fn execute_thread_pattern_query(
     io: &RunIo,
     manifest: &Manifest,
+    annotations: &[Annotation],
     req: &ThreadPatternQuery,
 ) -> Result<ThreadPatternResponse> {
+    if let Some(ref sf) = req.score_filter {
+        validate_score_filter(sf)?;
+    }
     let limit = req.limit.clamp(1, 500);
+
+    let eff_anns = effective_annotations(annotations);
+    let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
+    let mut ann_by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
+    for a in eff_anns {
+        if let Some(ref th) = a.thread_id {
+            ann_by_thread.entry(th.clone()).or_default().push(a.clone());
+        }
+        if let Some(ref tid_s) = a.trace_id {
+            if let Ok(tid) = TraceId::parse(tid_s) {
+                ann_by_trace.entry(tid).or_default().push(a);
+            }
+        }
+    }
 
     struct ThreadAccum {
         agent: String,
@@ -1071,6 +1100,21 @@ pub(crate) async fn execute_thread_pattern_query(
                 continue;
             }
         }
+        let mut thread_anns = ann_by_thread.get(&thread_id).cloned().unwrap_or_default();
+        for tid in &acc.trace_ids {
+            if let Some(t_anns) = ann_by_trace.get(tid) {
+                for a in t_anns {
+                    if !thread_anns.iter().any(|x| x.id == a.id) {
+                        thread_anns.push(a.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref sf) = req.score_filter {
+            if !thread_anns.iter().any(|a| annotation_matches_filter(a, sf)) {
+                continue;
+            }
+        }
         hits.push(ThreadPatternHit {
             thread_id,
             agent: acc.agent,
@@ -1081,6 +1125,7 @@ pub(crate) async fn execute_thread_pattern_query(
             first_start_ms: acc.earliest_ts,
             last_start_ms: acc.latest_ts,
             total_cost_usd: acc.total_cost_usd,
+            annotations: thread_anns,
         });
     }
 

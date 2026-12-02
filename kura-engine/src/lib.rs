@@ -4,6 +4,7 @@
 //! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
 //! or manifest internals.
 
+mod aggregate;
 mod bloom;
 mod catalog;
 mod disk_cache;
@@ -28,10 +29,11 @@ pub use engine::{
     TailSubscription,
 };
 pub use model::{
-    AgentCount, Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport,
-    DeleteRequest, ExportFormat, ExportRequest, GcReport, GroupCount, KuraError, MetadataFilter,
-    MetadataRow, OpenTraceRule, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp,
-    ScoreFilter, SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
+    AgentCount, AggregateBucketRow, AggregateGrain, AggregateRequest, AggregateResponse,
+    Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport, DeleteRequest,
+    ExportFormat, ExportRequest, GcReport, GroupCount, KuraError, MetadataFilter, MetadataRow,
+    OpenTraceRule, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp, ScoreFilter,
+    SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
     SearchSpansResponse, Span, SpanBatch, SpanId, SpanPredicate, StuckAgentRule, TailGapEvent,
     TailSpanEvent, ThreadId, ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse,
     ThreadSummary, ToolCountRule, TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit,

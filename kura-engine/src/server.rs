@@ -24,9 +24,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::engine::{Kura, TailItem, TailSubscription};
 use crate::mcp::handle_rpc_value_with_auth;
 use crate::model::{
-    AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter, RetentionRequest,
-    SearchRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent, ThreadId,
-    ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery, TraceSpan, TraceSpanWireOut,
+    AggregateRequest, AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter,
+    RetentionRequest, SearchRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent,
+    ThreadId, ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery, TraceSpan,
+    TraceSpanWireOut,
 };
 use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
@@ -44,31 +45,37 @@ struct ServerState {
     is_loopback: bool,
 }
 
-fn map_err(e: KuraError) -> (StatusCode, String) {
+fn map_err(e: KuraError) -> Response {
     match e {
-        KuraError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
-        KuraError::ReadOnly(msg) => (StatusCode::METHOD_NOT_ALLOWED, msg),
-        KuraError::StorageUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-        KuraError::ManifestConflict(msg) => (StatusCode::CONFLICT, msg),
+        KuraError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        KuraError::ReadOnly(msg) => (StatusCode::METHOD_NOT_ALLOWED, msg).into_response(),
+        KuraError::StorageUnavailable(msg) => {
+            (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
+        }
+        KuraError::ManifestConflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        KuraError::RateLimited(msg) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "1")],
+            msg,
+        )
+            .into_response(),
+        KuraError::QueryTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg).into_response(),
         KuraError::CorruptData(msg) | KuraError::Internal(msg) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, msg)
+            (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
         }
     }
 }
 
 /// On ingest endpoints, map `ManifestConflict` to `503 Service Unavailable` so OpenTelemetry
 /// SDKs and retry-capable clients retry transient failovers instead of dropping spans on `409`.
-fn map_ingest_err(e: KuraError) -> (StatusCode, String) {
+fn map_ingest_err(e: KuraError) -> Response {
     match e {
-        KuraError::ManifestConflict(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+        KuraError::ManifestConflict(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
         other => map_err(other),
     }
 }
 
-fn verify_admin_auth(
-    state: &ServerState,
-    headers: &HeaderMap,
-) -> std::result::Result<(), (StatusCode, String)> {
+fn verify_admin_auth(state: &ServerState, headers: &HeaderMap) -> std::result::Result<(), Response> {
     let Some(expected) = state.engine.admin_token() else {
         if state.is_loopback {
             return Ok(());
@@ -76,15 +83,16 @@ fn verify_admin_auth(
         return Err((
             StatusCode::UNAUTHORIZED,
             "admin token required on non-loopback listener (set --admin-token / KURA_ADMIN_TOKEN)"
-                .into(),
-        ));
+                .to_string(),
+        )
+            .into_response());
     };
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     let Some(token) = provided else {
-        return Err((StatusCode::UNAUTHORIZED, "missing admin bearer token".into()));
+        return Err((StatusCode::UNAUTHORIZED, "missing admin bearer token".to_string()).into_response());
     };
     let a = token.as_bytes();
     let b = expected.as_bytes();
@@ -93,7 +101,7 @@ fn verify_admin_auth(
         diff |= (x ^ y) as usize;
     }
     if diff != 0 {
-        return Err((StatusCode::UNAUTHORIZED, "invalid admin bearer token".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid admin bearer token".to_string()).into_response());
     }
     Ok(())
 }
@@ -161,6 +169,11 @@ pub fn router_with_loopback(engine: Arc<Kura>, is_loopback: bool) -> Router {
             "/v1/annotations",
             get(handle_list_annotations).post(handle_add_annotations),
         )
+        .route(
+            "/v1/annotations.parquet",
+            get(handle_annotations_parquet).head(handle_head_annotations_parquet),
+        )
+        .route("/v1/aggregate", post(handle_aggregate))
         .route("/v1/export", post(handle_export))
         .route("/mcp", post(handle_mcp_rpc))
         .route("/v1/runs", get(handle_list_runs))
@@ -199,7 +212,7 @@ async fn handle_metrics(State(state): State<ServerState>) -> Response {
 async fn handle_admin_gc(
     State(state): State<ServerState>,
     headers: HeaderMap,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     verify_admin_auth(&state, &headers)?;
     let report = state.engine.gc_and_retention().await.map_err(map_err)?;
     Ok(Json(report))
@@ -291,13 +304,13 @@ async fn handle_otlp_traces(
     State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let permit = state
         .ingest_sem
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".into()))?;
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".to_string()).into_response())?;
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -317,7 +330,7 @@ async fn handle_otlp_traces(
         }
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")).into_response())?
     .map_err(map_ingest_err)?;
 
     let receipt = state
@@ -347,13 +360,13 @@ async fn handle_ingest(
     State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let permit = state
         .ingest_sem
         .clone()
         .acquire_owned()
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".into()))?;
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".to_string()).into_response())?;
     let ce = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -363,7 +376,7 @@ async fn handle_ingest(
         decode_json_batch(&decoded_body)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")).into_response())?
     .map_err(map_ingest_err)?;
 
     let receipt = state
@@ -377,7 +390,7 @@ async fn handle_ingest(
 async fn handle_compact(
     State(state): State<ServerState>,
     headers: HeaderMap,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     verify_admin_auth(&state, &headers)?;
     let report = state.engine.compact_all().await.map_err(map_err)?;
     Ok(Json(report))
@@ -406,7 +419,7 @@ fn default_list_limit() -> usize {
 async fn handle_list_threads(
     State(state): State<ServerState>,
     Query(params): Query<ListThreadsParams>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let rows = state
         .engine
         .list_threads(
@@ -423,7 +436,7 @@ async fn handle_get_trace(
     State(state): State<ServerState>,
     Path(trace_id_str): Path<String>,
     Query(params): Query<DetailParams>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let tid = TraceId::parse(&trace_id_str).map_err(map_err)?;
     if params.detail {
         let spans = state.engine.query_trace_detail(tid).await.map_err(map_err)?;
@@ -437,7 +450,7 @@ async fn handle_get_thread(
     State(state): State<ServerState>,
     Path(thread_id_str): Path<String>,
     Query(params): Query<DetailParams>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let th = ThreadId(thread_id_str);
     if params.detail {
         let spans = state.engine.query_thread_detail(&th).await.map_err(map_err)?;
@@ -450,7 +463,7 @@ async fn handle_get_thread(
 async fn handle_filter(
     State(state): State<ServerState>,
     Json(filter): Json<MetadataFilter>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let rows = state.engine.query_filter(&filter).await.map_err(map_err)?;
     Ok(Json(rows))
 }
@@ -465,7 +478,7 @@ struct SearchParams {
 async fn handle_fts_count(
     State(state): State<ServerState>,
     Query(params): Query<SearchParams>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let counts = state
         .engine
         .query_fts_count_by_agent(&params.q)
@@ -477,15 +490,23 @@ async fn handle_fts_count(
 async fn handle_complex_search(
     State(state): State<ServerState>,
     Json(req): Json<SearchRequest>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state.engine.search(&req).await.map_err(map_err)?;
+    Ok(Json(resp))
+}
+
+async fn handle_aggregate(
+    State(state): State<ServerState>,
+    Json(req): Json<AggregateRequest>,
+) -> std::result::Result<impl IntoResponse, Response> {
+    let resp = state.engine.aggregate(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
 
 async fn handle_fts_search_spans(
     State(state): State<ServerState>,
     Query(params): Query<SearchParams>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state
         .engine
         .search_spans(&params.q, params.limit)
@@ -512,7 +533,7 @@ async fn handle_duckdb_view_sql(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(params): Query<DuckDbViewParams>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let source = params.source.as_deref().unwrap_or("http");
     let view = params.view.as_deref().unwrap_or("kura_spans");
     let base_url = params.base_url.unwrap_or_else(|| {
@@ -602,12 +623,12 @@ fn run_common_headers(run_id: &str, content_len: u64) -> HeaderMap {
 async fn handle_head_run_range(
     State(state): State<ServerState>,
     Path(run_file): Path<String>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let Some(run_id) = strip_run_extension(&run_file) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid run path".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid run path".to_string()).into_response());
     };
     let Some(total) = state.engine.run_object_size(run_id) else {
-        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")).into_response());
     };
     let headers = run_common_headers(run_id, total);
     Ok((StatusCode::OK, headers, Body::empty()).into_response())
@@ -617,12 +638,12 @@ async fn handle_get_run_range(
     State(state): State<ServerState>,
     Path(run_file): Path<String>,
     req_headers: HeaderMap,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let Some(run_id) = strip_run_extension(&run_file) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid run path".into()));
+        return Err((StatusCode::BAD_REQUEST, "invalid run path".to_string()).into_response());
     };
     let Some(total) = state.engine.run_object_size(run_id) else {
-        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")).into_response());
     };
 
     let expected_etag = format!("\"{run_id}\"");
@@ -647,7 +668,7 @@ async fn handle_get_run_range(
                 .await
                 .map_err(map_err)?
             else {
-                return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+                return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")).into_response());
             };
             let mut h = run_common_headers(run_id, bytes.len() as u64);
             if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_sz}")) {
@@ -663,20 +684,20 @@ async fn handle_get_run_range(
         .await
         .map_err(map_err)?
     else {
-        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")).into_response());
     };
     let h = run_common_headers(run_id, bytes.len() as u64);
     Ok((StatusCode::OK, h, bytes).into_response())
 }
 
 // ===========================================================================
-// Wave 5A / 5B / 5C HTTP handlers
+// Wave 5A / 5B / 5C / Wave 7 HTTP handlers
 // ===========================================================================
 
 async fn handle_query_traces(
     State(state): State<ServerState>,
     Json(req): Json<TracePatternQuery>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state.engine.query_traces(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
@@ -684,7 +705,7 @@ async fn handle_query_traces(
 async fn handle_query_threads(
     State(state): State<ServerState>,
     Json(req): Json<ThreadPatternQuery>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state.engine.query_threads(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
@@ -692,7 +713,7 @@ async fn handle_query_threads(
 async fn handle_diff_traces(
     State(state): State<ServerState>,
     Json(req): Json<TraceDiffRequest>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state.engine.diff_traces(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
@@ -707,7 +728,7 @@ enum AnnotationPayload {
 async fn handle_add_annotations(
     State(state): State<ServerState>,
     Json(payload): Json<AnnotationPayload>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let inputs = match payload {
         AnnotationPayload::One(one) => vec![one],
         AnnotationPayload::Many(many) => many,
@@ -725,29 +746,85 @@ struct ListAnnotationsParams {
     #[serde(default)]
     trace_id: Option<String>,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     key: Option<String>,
 }
 
 async fn handle_list_annotations(
     State(state): State<ServerState>,
     Query(params): Query<ListAnnotationsParams>,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     let anns = state
         .engine
-        .list_annotations(params.trace_id.as_deref(), params.key.as_deref())
+        .list_annotations(
+            params.trace_id.as_deref(),
+            params.thread_id.as_deref(),
+            params.key.as_deref(),
+        )
         .await
         .map_err(map_err)?;
     Ok(Json(anns))
+}
+
+async fn handle_head_annotations_parquet(
+    State(state): State<ServerState>,
+) -> std::result::Result<Response, Response> {
+    let bytes = state
+        .engine
+        .export_annotations_parquet()
+        .await
+        .map_err(map_err)?;
+    let etag = format!("ann-{:08x}", crc32fast::hash(&bytes));
+    let headers = run_common_headers(&etag, bytes.len() as u64);
+    Ok((StatusCode::OK, headers, Body::empty()).into_response())
+}
+
+async fn handle_annotations_parquet(
+    State(state): State<ServerState>,
+    req_headers: HeaderMap,
+) -> std::result::Result<Response, Response> {
+    let bytes = state
+        .engine
+        .export_annotations_parquet()
+        .await
+        .map_err(map_err)?;
+    let total = bytes.len() as u64;
+    let etag_id = format!("ann-{:08x}", crc32fast::hash(&bytes));
+    let expected_etag = format!("\"{etag_id}\"");
+    let if_range_matches = match req_headers.get(header::IF_RANGE) {
+        None => true,
+        Some(v) => v.to_str().ok().map(str::trim) == Some(expected_etag.as_str()),
+    };
+    if if_range_matches {
+        if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let Ok((start, end)) = parse_byte_range(range_hdr, total) else {
+                let mut h = HeaderMap::new();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    h.insert(header::CONTENT_RANGE, v);
+                }
+                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
+            };
+            let slice = Bytes::copy_from_slice(&bytes[start as usize..=end as usize]);
+            let mut h = run_common_headers(&etag_id, slice.len() as u64);
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+            return Ok((StatusCode::PARTIAL_CONTENT, h, slice).into_response());
+        }
+    }
+    let h = run_common_headers(&etag_id, total);
+    Ok((StatusCode::OK, h, bytes).into_response())
 }
 
 async fn handle_admin_retention(
     State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     verify_admin_auth(&state, &headers)?;
     let req: RetentionRequest = serde_json::from_slice(&body)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid retention request: {e}")))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid retention request: {e}")).into_response())?;
     let report = state.engine.apply_retention(&req).await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -756,10 +833,10 @@ async fn handle_admin_delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<impl IntoResponse, Response> {
     verify_admin_auth(&state, &headers)?;
     let req: DeleteRequest = serde_json::from_slice(&body)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid delete request: {e}")))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid delete request: {e}")).into_response())?;
     let report = state.engine.delete_data(&req).await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -767,7 +844,7 @@ async fn handle_admin_delete(
 async fn handle_export(
     State(state): State<ServerState>,
     Json(req): Json<ExportRequest>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     let (bytes, content_type) = state.engine.export_dataset(&req).await.map_err(map_err)?;
     Ok((
         StatusCode::OK,
@@ -820,7 +897,7 @@ async fn handle_tail_sse(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(params): Query<TailParams>,
-) -> std::result::Result<Response, (StatusCode, String)> {
+) -> std::result::Result<Response, Response> {
     // Require admin auth on non-loopback listeners or whenever `--admin-token` is configured
     // BEFORE allocating one of the 64 tail slots.
     verify_admin_auth(&state, &headers)?;
@@ -829,6 +906,7 @@ async fn handle_tail_sse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("too many concurrent /v1/tail subscribers (limit {MAX_CONCURRENT_TAIL_SUBSCRIBERS})"),
         )
+            .into_response()
     })?;
     let sub = state.engine.subscribe_tail(&params.q).map_err(map_err)?;
     let init = TailStreamState {

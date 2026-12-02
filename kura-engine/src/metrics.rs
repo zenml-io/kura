@@ -22,6 +22,9 @@ pub(crate) struct Metrics {
     pub q_fts_us_sum: AtomicU64,
     pub q_threads_list_count: AtomicU64,
     pub q_search_spans_count: AtomicU64,
+    pub q_aggregate_count: AtomicU64,
+    pub query_rejected_429: AtomicU64,
+    pub query_timeouts: AtomicU64,
 
     pub cache_ram_hits: AtomicU64,
     pub cache_decoded_hits: AtomicU64,
@@ -76,6 +79,13 @@ impl Metrics {
         s.push_str(&format!("kura_queries_total{{query=\"fts\"}} {}\n", g(&self.q_fts_count)));
         s.push_str(&format!("kura_queries_total{{query=\"threads_list\"}} {}\n", g(&self.q_threads_list_count)));
         s.push_str(&format!("kura_queries_total{{query=\"search_spans\"}} {}\n", g(&self.q_search_spans_count)));
+        s.push_str(&format!("kura_queries_total{{query=\"aggregate\"}} {}\n", g(&self.q_aggregate_count)));
+        s.push_str("# HELP kura_query_rejected_429_total Read queries rejected by query_sem concurrency limit.\n");
+        s.push_str("# TYPE kura_query_rejected_429_total counter\n");
+        s.push_str(&format!("kura_query_rejected_429_total {}\n", g(&self.query_rejected_429)));
+        s.push_str("# HELP kura_query_timeouts_total Read queries aborted by query timeout.\n");
+        s.push_str("# TYPE kura_query_timeouts_total counter\n");
+        s.push_str(&format!("kura_query_timeouts_total {}\n", g(&self.query_timeouts)));
 
         s.push_str("# HELP kura_query_duration_seconds_sum Cumulative query latency in seconds.\n");
         s.push_str("# TYPE kura_query_duration_seconds_sum counter\n");
