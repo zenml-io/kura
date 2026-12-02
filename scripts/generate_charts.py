@@ -330,36 +330,46 @@ def render_scale_1m_svg() -> str:
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.45 MB total), 8/8 EXACT DuckDB 2.0.1 parity.
+# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.62 MB total) incl. adversarial
+# token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts AND newest-20 hit IDs/order.
+# Measured on a 2-vCPU / 8 GB cloud container (absolute numbers are slower than a laptop).
+# Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.47, 1.14),
-    ("NOT quoted phrase + agent + JSON tier", 0.53, 1.76),
-    ("Metadata + range + JSON (duration>30s)", 0.57, 1.31),
-    ("Prefix wildcard (tool:rate_limit*)", 0.67, 1.60),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 6.38, 2.21),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 6.64, 6.81),
-    ("Infix wildcard (*watchdog* across all fields)", 6.66, 20.99),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 6.83, 2.35),
+    ("Exact error ID (tool:rate_limit_exceeded)", 0.26, 6.35, 58.20, 62.28),
+    ("Prefix wildcard (tool:rate_limit*)", 0.36, 6.33, 58.43, 56.56),
+    ("Metadata + range + JSON (duration>30s)", 0.94, 3.78, 64.44, 57.78),
+    ("NOT quoted phrase + agent + JSON tier", 1.37, 10.90, 53.48, 41.90),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 14.27, 13.55, 97.41, 65.41),
+    ("Infix wildcard (*watchdog* across all fields)", 14.44, 214.90, 79.35, 319.06),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 15.55, 79.52, 100.32, 142.29),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 18.84, 12.36, 79.73, 59.85),
 ]
 
 
 def render_complex_search_svg() -> str:
-    w, h = 780, 444
+    w = 780
     left_x = 26
-    bar_x = 296
-    chart_w = 390
-    top_y = 98
-    group_h = 36
-    bar_h = 10.5
-    bar_gap = 2.5
+    bar_x = 300
+    chart_w = 380
+    top_y = 112
+    bar_h = 8.5
+    bar_gap = 1.8
+    group_h = 4 * (bar_h + bar_gap) + 12
+    h = int(top_y + len(COMPLEX_SEARCH_MS) * group_h + 70)
 
-    min_log = math.log10(0.3)
-    max_log = math.log10(30.0)
+    min_log = math.log10(0.2)
+    max_log = math.log10(500.0)
 
     def x_pos(val: float) -> float:
-        t = (math.log10(max(val, 0.3)) - min_log) / (max_log - min_log)
+        t = (math.log10(max(val, 0.2)) - min_log) / (max_log - min_log)
         return bar_x + max(0.0, min(1.0, t)) * chart_w
 
+    series = [
+        ("Kura count only", "#0F766E", "val-kura"),
+        ("DuckDB count(*)", "#475569", "val"),
+        ("Kura count + newest 20 hits", "#5EEAD4", "val-kura"),
+        ("DuckDB count + newest 20 rows", "#CBD5E1", "val"),
+    ]
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1">',
         "  <style>",
@@ -367,8 +377,8 @@ def render_complex_search_svg() -> str:
         "    .title { font-size: 16px; font-weight: 700; fill: #0F172A; }",
         "    .sub { font-size: 11.5px; fill: #475569; }",
         "    .group-label { font-size: 11px; font-weight: 600; fill: #1E293B; }",
-        "    .val { font-size: 10px; fill: #334155; font-variant-numeric: tabular-nums; }",
-        "    .val-kura { font-size: 10px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
+        "    .val { font-size: 9px; fill: #334155; font-variant-numeric: tabular-nums; }",
+        "    .val-kura { font-size: 9px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
         "    .tick { font-size: 9.8px; fill: #64748B; }",
         "    .legend { font-size: 11px; fill: #334155; }",
         "    .pill-bg { fill: #F0FDFA; stroke: #99F6E4; }",
@@ -376,16 +386,17 @@ def render_complex_search_svg() -> str:
         "  </style>",
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
         '  <text x="26" y="31" class="title">Complex Search (Bench v2): Kura POST /v1/search vs. DuckDB 2.0.1</text>',
-        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20,000 spans (45k realistic vocab) · local --data-dir · 5-run median · 8/8 EXACT parity</text>',
-        '  <rect x="26" y="61" width="10" height="10" rx="2.5" fill="#0F766E"/>',
-        '  <text x="41" y="70" class="legend">Kura POST /v1/search (exact count)</text>',
-        '  <rect x="248" y="61" width="10" height="10" rx="2.5" fill="#475569"/>',
-        '  <text x="263" y="70" class="legend">DuckDB 2.0.1 (direct read_parquet on same .krun)</text>',
+        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20,000 spans · local --data-dir · 5-run median · 8/8 EXACT parity (counts + top-20 IDs)</text>',
     ]
+    for i, (name, color, _cls) in enumerate(series):
+        lx = 26 + (i % 2) * 300
+        ly = 62 + (i // 2) * 16
+        lines.append(f'  <rect x="{lx}" y="{ly}" width="10" height="10" rx="2.5" fill="{color}"/>')
+        lines.append(f'  <text x="{lx + 15}" y="{ly + 9}" class="legend">{name}</text>')
 
     grid_top = top_y - 10
-    grid_bottom = top_y + len(COMPLEX_SEARCH_MS) * group_h - 6
-    for t in [0.5, 1.0, 2.0, 5.0, 10.0, 20.0]:
+    grid_bottom = top_y + len(COMPLEX_SEARCH_MS) * group_h - 8
+    for t in [1.0, 10.0, 100.0]:
         gx = x_pos(t)
         lines.append(
             f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
@@ -395,24 +406,23 @@ def render_complex_search_svg() -> str:
             f'  <text x="{gx:.1f}" y="{grid_bottom + 14}" text-anchor="middle" class="tick">{tlabel}</text>'
         )
 
-    for gi, (glabel, kura_ms, duck_ms) in enumerate(COMPLEX_SEARCH_MS):
+    for gi, (glabel, *vals) in enumerate(COMPLEX_SEARCH_MS):
         gy = top_y + gi * group_h
-        lines.append(f'  <text x="{left_x}" y="{gy + 14.5:.1f}" class="group-label">{glabel}</text>')
-        for si, (val, color, cls) in enumerate(
-            [(kura_ms, "#0F766E", "val-kura"), (duck_ms, "#475569", "val")]
-        ):
+        lines.append(f'  <text x="{left_x}" y="{gy + 18:.1f}" class="group-label">{glabel}</text>')
+        for si, (val, (_name, color, cls)) in enumerate(zip(vals, series)):
             by = gy + si * (bar_h + bar_gap)
-            bw = max(5.0, x_pos(val) - bar_x)
+            bw = max(4.0, x_pos(val) - bar_x)
             lines.append(
-                f'  <rect x="{bar_x}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{color}"/>'
+                f'  <rect x="{bar_x}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2" fill="{color}"/>'
             )
             lines.append(
-                f'  <text x="{bar_x + bw + 5:.1f}" y="{by + 8.8:.1f}" class="{cls}">{fmt_ms(val)}</text>'
+                f'  <text x="{bar_x + bw + 4:.1f}" y="{by + 7.5:.1f}" class="{cls}">{fmt_ms(val)}</text>'
             )
 
-    lines.append('  <rect x="26" y="400" width="728" height="30" rx="8" class="pill-bg"/>')
+    py = h - 44
+    lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        '  <text x="390" y="419" text-anchor="middle" class="pill-txt">Same footer-last .krun file serves both Kura sub-ms indexed search &amp; stock DuckDB SQL analytics (0 extra bytes, 0 ETL)</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Token/metadata counts: 4–24× faster · phrase counts: at par · newest-20 hits: decode-bound, at par except infix (4×)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
