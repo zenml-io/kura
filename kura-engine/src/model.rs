@@ -476,7 +476,9 @@ pub struct TracePatternHit {
     pub start_time_ms: i64,
     pub end_time_ms: i64,
     pub span_count: usize,
-    pub has_root: bool,
+    /// `Some(true)` if the trace has a true root (`parent_span_id == None`) or a covering local root
+    /// (for services propagating an external `traceparent`), `Some(false)` if still open, `None` for legacy v1 runs.
+    pub has_root: Option<bool>,
     pub max_depth: usize,
     pub max_handoff_depth: Option<usize>,
     pub max_repeat_tool_loop: usize,

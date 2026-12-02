@@ -36,7 +36,7 @@ use crate::run::{
     admit_built_run_to_cache, build_run, encode_spans_parquet, load_cols, load_routes,
     read_all_run_spans_uncached, RunKind, RunRef,
 };
-use crate::search::{parse_query, Expr};
+use crate::search::parse_query;
 use crate::store::{PutOutcome, RunIo, S3Config};
 use crate::trajectory::{
     execute_thread_pattern_query, execute_trace_diff, execute_trace_pattern_query,
@@ -248,28 +248,43 @@ pub(crate) enum TailNotification {
 /// Items produced by a live SSE tail subscription (`GET /v1/tail`).
 #[derive(Clone, Debug)]
 pub enum TailItem {
-    Spans(Vec<TailSpanEvent>),
+    Spans {
+        spans: Vec<TailSpanEvent>,
+        truncated: bool,
+    },
     Gap(TailGapEvent),
 }
 
-/// Live tail subscription that evaluates incoming committed WAL runs against one parsed
-/// `/v1/search` expression and shuts down cleanly when the engine receives `SIGTERM`.
+/// Live tail subscription that evaluates incoming committed WAL runs against one `/v1/search`
+/// expression (re-evaluating relative `now` bounds on each batch), restricts evaluation to live
+/// non-revoked runs, cancels promptly on shutdown, and never blocks in-flight HTTP ingests.
 pub struct TailSubscription {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
-    expr: Arc<Expr>,
+    heavy_sem: Arc<Semaphore>,
+    query: String,
     rx: broadcast::Receiver<TailNotification>,
-    shutdown_rx: watch::Receiver<bool>,
+    tail_shutdown_rx: watch::Receiver<bool>,
 }
 
 impl TailSubscription {
+    /// True once `begin_shutdown()` / `SIGTERM` has signaled live tail streams to close.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.tail_shutdown_rx.borrow()
+    }
+
+    /// True if `run_id` has been revoked by GDPR/PII erasure since evaluation started.
+    pub fn is_run_revoked(&self, run_id: &str) -> bool {
+        self.catalog.is_run_revoked(run_id)
+    }
+
     /// Wait for the next matching span batch or gap notification.
-    /// Returns `None` cleanly on engine shutdown or channel close.
+    /// Returns `None` cleanly on engine shutdown or channel close, cancelling in-flight evaluations.
     pub async fn next_item(&mut self) -> Option<TailItem> {
         loop {
             let notif = tokio::select! {
                 biased;
-                _ = wait_shutdown(&mut self.shutdown_rx) => return None,
+                _ = wait_shutdown(&mut self.tail_shutdown_rx) => return None,
                 recv = self.rx.recv() => recv,
             };
             match notif {
@@ -290,21 +305,48 @@ impl TailSubscription {
                     }));
                 }
                 Ok(TailNotification::NewRun { run, generation }) => {
-                    // Hold an explicit RangePinGuard so concurrent compaction or GC cannot delete
-                    // the run mid-evaluation, and revoked GDPR runs emit a clean gap instead of 404.
-                    let Some((_pin, _, _)) = self.catalog.pin_run_for_range(&run.id) else {
+                    // Restrict tail evaluation strictly to LIVE non-revoked runs so GDPR erasure
+                    // of a compacted successor can never leak rows from a retired WAL ancestor.
+                    let Some(snap) = self.catalog.pin_live_run(&run.id) else {
                         return Some(TailItem::Gap(TailGapEvent {
                             reason: format!(
-                                "run '{}' was retired or revoked before tail evaluation; backfill via POST /v1/spans/filter",
+                                "run '{}' is no longer live (compacted or revoked); backfill via POST /v1/spans/filter",
                                 run.id
                             ),
                             skipped_batches: Some(1),
                             generation: Some(generation),
                         }));
                     };
-                    let snap = self.catalog.pin();
-                    match eval_tail_run(&self.io, &snap, &run, generation, &self.expr).await {
-                        Ok(spans) if !spans.is_empty() => return Some(TailItem::Spans(spans)),
+                    // Re-parse relative `now` bounds (`start:>now-5m`, `start:<now`) against current clock!
+                    let expr = match parse_query(&self.query, self.catalog.now_ms()) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return Some(TailItem::Gap(TailGapEvent {
+                                reason: format!("tail filter re-parse failed: {e}"),
+                                skipped_batches: Some(1),
+                                generation: Some(generation),
+                            }));
+                        }
+                    };
+                    let eval_res = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut self.tail_shutdown_rx) => return None,
+                        res = eval_tail_run(&self.io, &snap, &run, generation, &expr, &self.heavy_sem) => res,
+                    };
+                    match eval_res {
+                        Ok((spans, truncated)) if !spans.is_empty() || truncated => {
+                            if self.catalog.is_run_revoked(&run.id) {
+                                return Some(TailItem::Gap(TailGapEvent {
+                                    reason: format!(
+                                        "run '{}' was revoked during tail evaluation; omitted",
+                                        run.id
+                                    ),
+                                    skipped_batches: Some(1),
+                                    generation: Some(generation),
+                                }));
+                            }
+                            return Some(TailItem::Spans { spans, truncated });
+                        }
                         Ok(_) => continue,
                         Err(e) => {
                             tracing::warn!(run_id = %run.id, error = %e, "tail run evaluation failed; emitting gap");
@@ -325,14 +367,24 @@ async fn refresh_replica_and_notify(
     catalog: &Catalog,
     tail_tx: &broadcast::Sender<TailNotification>,
 ) -> Result<bool> {
-    let prev = catalog.pin();
-    let changed = catalog.refresh_from_s3().await?;
-    if !changed || tail_tx.receiver_count() == 0 {
-        return Ok(changed);
+    let Some((prev, next)) = catalog.refresh_from_s3_diff().await? else {
+        return Ok(false);
+    };
+    if tail_tx.receiver_count() == 0 {
+        return Ok(true);
     }
-    let next = catalog.pin();
     let prev_ids: HashSet<&str> = prev.live_runs.iter().map(|r| r.id.as_str()).collect();
     let next_ids: HashSet<&str> = next.live_runs.iter().map(|r| r.id.as_str()).collect();
+    let prev_receipt_runs: HashSet<&str> = prev
+        .recent_receipts
+        .iter()
+        .map(|r| r.receipt.run_id.as_str())
+        .collect();
+    let receipt_gen_by_run: std::collections::HashMap<&str, u64> = next
+        .recent_receipts
+        .iter()
+        .map(|r| (r.receipt.run_id.as_str(), r.receipt.generation))
+        .collect();
 
     let mut new_wals: Vec<RunRef> = next
         .live_runs
@@ -341,34 +393,48 @@ async fn refresh_replica_and_notify(
         .cloned()
         .collect();
     new_wals.sort_by(|a, b| {
-        a.min_start_ms
-            .cmp(&b.min_start_ms)
+        let ga = receipt_gen_by_run
+            .get(a.id.as_str())
+            .copied()
+            .unwrap_or(next.generation);
+        let gb = receipt_gen_by_run
+            .get(b.id.as_str())
+            .copied()
+            .unwrap_or(next.generation);
+        ga.cmp(&gb)
+            .then_with(|| a.min_start_ms.cmp(&b.min_start_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let removed_prev_rows: u64 = prev
-        .live_runs
-        .iter()
-        .filter(|r| !next_ids.contains(r.id.as_str()))
-        .map(|r| r.row_count as u64)
-        .sum();
-    let added_compacted_rows: u64 = next
-        .live_runs
-        .iter()
-        .filter(|r| r.kind == RunKind::Compacted && !prev_ids.contains(r.id.as_str()))
-        .map(|r| r.row_count as u64)
-        .sum();
-    if added_compacted_rows > removed_prev_rows {
+    // Exact gap detection via `recent_receipts` diff:
+    // 1. Any newly committed ingest receipt whose `run_id` is already absent from `next.live_runs`
+    //    was committed AND compacted/deleted between polls -> emit Gap.
+    // 2. If `prev.recent_receipts` was non-empty and shares zero overlap with `next.recent_receipts`,
+    //    > 1,000 ingests landed between polls (receipt ring overflowed) -> emit Gap.
+    let missed_ingested_run = next.recent_receipts.iter().any(|r| {
+        !prev_receipt_runs.contains(r.receipt.run_id.as_str())
+            && !next_ids.contains(r.receipt.run_id.as_str())
+    });
+    let receipt_ring_overflowed = !prev_receipt_runs.is_empty()
+        && !next
+            .recent_receipts
+            .iter()
+            .any(|r| prev_receipt_runs.contains(r.receipt.run_id.as_str()));
+    if missed_ingested_run || receipt_ring_overflowed {
         let _ = tail_tx.send(TailNotification::Gap {
-            reason: "new spans were committed and compacted between replica polls; backfill via POST /v1/spans/filter"
+            reason: "new spans were committed and compacted/expired between replica polls; backfill via POST /v1/spans/filter"
                 .into(),
             generation: next.generation,
         });
     }
     for run in new_wals {
+        let commit_gen = receipt_gen_by_run
+            .get(run.id.as_str())
+            .copied()
+            .unwrap_or(next.generation);
         let _ = tail_tx.send(TailNotification::NewRun {
             run,
-            generation: next.generation,
+            generation: commit_gen,
         });
     }
     Ok(true)
@@ -386,6 +452,7 @@ pub struct Kura {
     compact_notify: Arc<Notify>,
     heavy_query_sem: Arc<Semaphore>,
     tail_tx: broadcast::Sender<TailNotification>,
+    tail_shutdown_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
     cfg: Config,
@@ -394,6 +461,7 @@ pub struct Kura {
 impl Drop for Kura {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.tail_shutdown_tx.send(true);
         let _ = self.shutdown_tx.send(true);
         self.compact_notify.notify_waiters();
     }
@@ -491,6 +559,7 @@ impl Kura {
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
         let (tail_tx, _) = broadcast::channel(TAIL_BROADCAST_CAPACITY);
+        let (tail_shutdown_tx, _tail_shutdown_rx) = watch::channel(false);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut bg_tasks = Vec::new();
@@ -621,6 +690,7 @@ impl Kura {
             compact_notify,
             heavy_query_sem: Arc::new(Semaphore::new(4)),
             tail_tx,
+            tail_shutdown_tx,
             shutdown_tx,
             shutdown,
             cfg,
@@ -650,32 +720,35 @@ impl Kura {
     }
 
     /// Wave 6 (Category 8): Subscribe to live newly-committed spans matching a `/v1/search` filter `q`.
-    /// Validates `q` upfront so malformed queries fail immediately before opening an SSE stream.
+    /// Validates `q` upfront so malformed queries fail immediately before opening an SSE stream,
+    /// and re-evaluates relative `now` bounds on each arriving batch.
     pub fn subscribe_tail(&self, q: &str) -> Result<TailSubscription> {
         let now_ms = self.catalog.now_ms();
-        let expr = Arc::new(parse_query(q, now_ms)?);
+        let _ = parse_query(q, now_ms)?;
         Ok(TailSubscription {
             io: self.io.clone(),
             catalog: self.catalog.clone(),
-            expr,
+            heavy_sem: self.heavy_query_sem.clone(),
+            query: q.to_string(),
             rx: self.tail_tx.subscribe(),
-            shutdown_rx: self.shutdown_tx.subscribe(),
+            tail_shutdown_rx: self.tail_shutdown_tx.subscribe(),
         })
     }
 
-    /// Signal shutdown immediately (closes open SSE `/v1/tail` streams and wakes background loops
-    /// before `axum::serve` finishes draining connections).
+    /// Close open SSE `/v1/tail` streams immediately when `SIGTERM` arrives while STILL allowing
+    /// already-accepted in-flight HTTP ingests to commit cleanly during Axum's graceful drain.
     pub fn begin_shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
-        self.compact_notify.notify_waiters();
+        let _ = self.tail_shutdown_tx.send(true);
     }
 
     /// Graceful shutdown hook: stops admitting new writes, wakes and awaits all background
     /// maintenance workers, drains all in-flight ingest, compaction, and GC tasks, and reclaims
     /// eligible retired S3 objects.
     pub async fn shutdown(&self) {
-        self.begin_shutdown();
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.tail_shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send(true);
+        self.compact_notify.notify_waiters();
 
         // Await all background maintenance workers (compaction, retention/GC, replica poller).
         let handles: Vec<JoinHandle<()>> = {
@@ -1429,11 +1502,12 @@ impl Kura {
                     runs_rewritten += 1;
                     let io_for_key = self.io.clone();
                     let zstd_level = self.cfg.compact_zstd_level;
-                    let kind = run.kind;
+                    // Always write GDPR-rewritten runs as `RunKind::Compacted` so read-only
+                    // replicas never mistake a rewrite for a new WAL ingest and replay old spans.
                     let built = tokio::task::spawn_blocking(move || {
                         build_run(
                             kept,
-                            kind,
+                            RunKind::Compacted,
                             |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                             zstd_level,
                         )
@@ -4979,7 +5053,7 @@ mod tests {
         let http_writer = writer.clone();
         let srv_handle = tokio::spawn(async move {
             let sig_eng = http_writer.clone();
-            let mut rx = sig_eng.shutdown_tx.subscribe();
+            let mut rx = sig_eng.tail_shutdown_tx.subscribe();
             let _ = axum::serve(listener, crate::server::router(http_writer))
                 .with_graceful_shutdown(async move {
                     wait_shutdown(&mut rx).await;
@@ -5063,7 +5137,8 @@ mod tests {
             .await
             .expect("writer tail timeout")
         {
-            Some(TailItem::Spans(evts)) => {
+            Some(TailItem::Spans { spans: evts, truncated }) => {
+                assert!(!truncated);
                 assert_eq!(evts.len(), 1);
                 assert_eq!(evts[0].trace_id, tid_open.to_ulid_string());
                 assert_eq!(evts[0].tool_name.as_deref(), Some("lookup"));
@@ -5072,13 +5147,33 @@ mod tests {
             other => panic!("expected writer TailItem::Spans, got {other:?}"),
         }
 
-        // Duplicate idempotent retry MUST NOT emit duplicate tail events!
-        let _ = writer
+        // Real non-empty duplicate idempotent retry MUST NOT emit duplicate tail events!
+        let mut open_child_dup = make_span(tid_open.0, 61_002, "th-open", 0, "research-agent", "error", 200_000, "stuck lookup");
+        open_child_dup.parent_span_id = Some(SpanId(61_001));
+        open_child_dup.span_type = "tool".into();
+        open_child_dup.tool_name = Some("lookup".into());
+        open_child_dup.end_time_ms = 200_500;
+        open_child_dup.cost_usd = 6.25;
+        let mut closed_root_dup = make_span(tid_closed.0, 62_001, "th-closed", 0, "research-agent", "ok", 200_000, "done");
+        closed_root_dup.span_type = "agent".into();
+        closed_root_dup.cost_usd = 0.50;
+        let mut recent_open_dup = make_span(tid_recent_open.0, 63_002, "th-rec", 0, "research-agent", "ok", 990_000, "still running");
+        recent_open_dup.parent_span_id = Some(SpanId(63_001));
+        recent_open_dup.end_time_ms = 995_000;
+        recent_open_dup.cost_usd = 0.20;
+        writer
             .ingest(SpanBatch {
                 batch_id: Some("w6-b1".into()),
-                spans: vec![],
+                spans: vec![open_child_dup, closed_root_dup, recent_open_dup],
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), w_sub.next_item())
+                .await
+                .is_err(),
+            "idempotent retry must NOT emit duplicate tail events"
+        );
 
         // Replica refresh discovers the new WAL run and notifies its tail subscriber!
         assert!(replica.refresh_replica().await.unwrap());
@@ -5086,14 +5181,43 @@ mod tests {
             .await
             .expect("replica tail timeout")
         {
-            Some(TailItem::Spans(evts)) => {
+            Some(TailItem::Spans { spans: evts, truncated }) => {
+                assert!(!truncated);
                 assert_eq!(evts.len(), 1);
                 assert_eq!(evts[0].trace_id, tid_open.to_ulid_string());
             }
             other => panic!("expected replica TailItem::Spans, got {other:?}"),
         }
 
-        // 3. `open: {}` lists BOTH rootless traces (`tid_open` and `tid_recent_open`), excluding `tid_closed`.
+        // Remote-parent covering local root: external gateway parent is missing, but the service's
+        // top span covers all children -> MUST be treated as closed (`has_root == Some(true)`), NOT open!
+        let tid_remote_parent = TraceId(ulid::Ulid::new().0);
+        let mut rp_top = make_span(tid_remote_parent.0, 64_001, "th-rp", 0, "agent-svc", "ok", 100_000, "svc entry");
+        rp_top.parent_span_id = Some(SpanId(999_999)); // external HTTP gateway never exported to Kura
+        rp_top.end_time_ms = 105_000;
+        let mut rp_child = make_span(tid_remote_parent.0, 64_002, "th-rp", 0, "agent-svc", "ok", 101_000, "llm");
+        rp_child.parent_span_id = Some(SpanId(64_001));
+        rp_child.end_time_ms = 104_000;
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("w6-rp".into()),
+                spans: vec![rp_top, rp_child],
+            })
+            .await
+            .unwrap();
+
+        // Replica compaction-between-polls gap test: compact BEFORE replica polls -> replica MUST emit Gap!
+        writer.compact_all().await.unwrap();
+        assert!(replica.refresh_replica().await.unwrap());
+        match tokio::time::timeout(Duration::from_secs(5), r_sub.next_item())
+            .await
+            .expect("replica gap timeout")
+        {
+            Some(TailItem::Gap(_)) => {}
+            other => panic!("expected replica TailItem::Gap after ingest+compact between polls, got {other:?}"),
+        }
+
+        // 3. `open: {}` lists ONLY the two truly open rootless traces (NOT `tid_closed` and NOT `tid_remote_parent`).
         let all_open = writer
             .query_traces(&TracePatternQuery {
                 open: Some(OpenTraceRule { idle_for_ms: None }),
@@ -5102,7 +5226,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_open.total_matched_traces, 2);
-        assert!(all_open.hits.iter().all(|h| !h.has_root));
+        assert!(all_open.hits.iter().all(|h| h.has_root == Some(false)));
+
+        // Future `end_time_ms` (clock skew) MUST still match `open: { idle_for_ms: 0 }`!
+        let open_zero = writer
+            .query_traces(&TracePatternQuery {
+                open: Some(OpenTraceRule { idle_for_ms: Some(0) }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(open_zero.total_matched_traces, 2);
 
         // 4. `open: { idle_for_ms: 600_000 }` matches ONLY the stuck trace idle >= 10 minutes!
         let stuck_open = writer
@@ -5159,9 +5293,19 @@ mod tests {
         assert!(sse_text.contains("event: span"), "got SSE: {sse_text}");
         assert!(sse_text.contains(&tid_open.to_ulid_string()), "got SSE: {sse_text}");
 
-        // 7. `begin_shutdown()` MUST close active tail subscribers AND axum server cleanly (never hang SIGTERM)!
+        // 7. `begin_shutdown()` MUST close active tail subscribers AND axum server cleanly (never hang SIGTERM),
+        //    while STILL allowing already-accepted in-flight ingests to commit cleanly!
         writer.begin_shutdown();
         assert!(w_sub.next_item().await.is_none());
+        let mut inflight_s = make_span(tid_closed.0, 62_099, "th-closed", 1, "research-agent", "ok", 205_000, "in-flight");
+        inflight_s.parent_span_id = Some(SpanId(62_001));
+        assert!(writer
+            .ingest(SpanBatch {
+                batch_id: Some("w6-inflight-drain".into()),
+                spans: vec![inflight_s],
+            })
+            .await
+            .is_ok());
         let mut tail_rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), sse_stream.read_to_end(&mut tail_rest))
             .await

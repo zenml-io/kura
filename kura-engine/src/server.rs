@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,8 +25,8 @@ use crate::engine::{Kura, TailItem, TailSubscription};
 use crate::mcp::handle_rpc_value_with_auth;
 use crate::model::{
     AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter, RetentionRequest,
-    SearchRequest, Span, SpanDetailWireOut, ThreadId, ThreadPatternQuery, TraceDiffRequest,
-    TraceId, TracePatternQuery, TraceSpan, TraceSpanWireOut,
+    SearchRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent, ThreadId,
+    ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery, TraceSpan, TraceSpanWireOut,
 };
 use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
@@ -236,14 +237,30 @@ pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> 
     );
     let eng_for_sig = engine.clone();
     let eng_for_shutdown = engine.clone();
-    axum::serve(listener, router_with_loopback(engine, is_loopback))
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_fut = axum::serve(listener, router_with_loopback(engine, is_loopback))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eng_for_sig.begin_shutdown();
+            let _ = drain_tx.send(());
         })
-        .await?;
+        .into_future();
+    tokio::pin!(srv_fut);
+
+    // Enforce a 10-second graceful drain deadline after SIGTERM so a stalled/half-open SSE peer
+    // can never block `Kura::shutdown()` from draining background workers and exiting cleanly.
+    let serve_res = tokio::select! {
+        res = &mut srv_fut => res,
+        _ = async {
+            let _ = drain_rx.await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } => {
+            tracing::warn!("HTTP graceful drain deadline (10s) reached; closing remaining idle/stalled sockets");
+            Ok(())
+        }
+    };
     eng_for_shutdown.shutdown().await;
-    Ok(())
+    serve_res
 }
 
 async fn handle_healthz() -> Json<serde_json::Value> {
@@ -794,14 +811,19 @@ struct TailParams {
 
 struct TailStreamState {
     sub: TailSubscription,
-    pending: VecDeque<Event>,
+    pending: VecDeque<TailSpanEvent>,
+    pending_gap: Option<TailGapEvent>,
     _permit: OwnedSemaphorePermit,
 }
 
 async fn handle_tail_sse(
     State(state): State<ServerState>,
+    headers: HeaderMap,
     Query(params): Query<TailParams>,
 ) -> std::result::Result<Response, (StatusCode, String)> {
+    // Require admin auth on non-loopback listeners or whenever `--admin-token` is configured
+    // BEFORE allocating one of the 64 tail slots.
+    verify_admin_auth(&state, &headers)?;
     let permit = state.tail_sem.clone().try_acquire_owned().map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -812,24 +834,56 @@ async fn handle_tail_sse(
     let init = TailStreamState {
         sub,
         pending: VecDeque::new(),
+        pending_gap: None,
         _permit: permit,
     };
     let event_stream = stream::unfold(init, |mut st| async move {
         loop {
-            if let Some(evt) = st.pending.pop_front() {
-                return Some((Ok::<Event, Infallible>(evt), st));
+            // Check shutdown BEFORE popping queued events so SIGTERM closes streams immediately.
+            if st.sub.is_shutting_down() {
+                return None;
+            }
+            if let Some(sp) = st.pending.pop_front() {
+                // Never emit queued events whose source run was revoked by GDPR delete mid-stream!
+                if st.sub.is_run_revoked(&sp.run_id) {
+                    let revoked_id = sp.run_id.clone();
+                    st.pending.retain(|e| e.run_id != revoked_id);
+                    let gap = TailGapEvent {
+                        reason: format!("run '{revoked_id}' was revoked during tail stream; omitted"),
+                        skipped_batches: Some(1),
+                        generation: Some(sp.generation),
+                    };
+                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                }
+                let evt_id = format!("{}:{}", sp.generation, sp.run_id);
+                if let Ok(data) = serde_json::to_string(&sp) {
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().id(evt_id).event("span").data(data)),
+                        st,
+                    ));
+                }
+                continue;
+            }
+            if let Some(gap) = st.pending_gap.take() {
+                let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
             }
             match st.sub.next_item().await {
                 None => return None,
                 Some(TailItem::Gap(gap)) => {
                     let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                    return Some((Ok(Event::default().event("gap").data(data)), st));
+                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
                 }
-                Some(TailItem::Spans(spans)) => {
-                    for sp in spans {
-                        if let Ok(data) = serde_json::to_string(&sp) {
-                            st.pending.push_back(Event::default().event("span").data(data));
-                        }
+                Some(TailItem::Spans { spans, truncated }) => {
+                    st.pending.extend(spans);
+                    if truncated {
+                        st.pending_gap = Some(TailGapEvent {
+                            reason: "batch exceeded per-batch tail cap (500 spans); backfill via POST /v1/spans/filter"
+                                .into(),
+                            skipped_batches: Some(1),
+                            generation: None,
+                        });
                     }
                 }
             }

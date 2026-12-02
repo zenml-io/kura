@@ -19,7 +19,7 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 - **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
 - **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--data-dir` local single-process mode (zero Docker/S3), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
 - **Complex text search + zero-ETL DuckDB analytics:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), JSON paths (`attr.customer.tier:enterprise`), and evaluator scores (`score.correctness:<0.5`, `label.cluster:tool-timeout`) — verified at **0.38–8.5 ms** with 100% DuckDB parity on a 45k-word vocabulary. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query live runs directly (via `GET /v1/duckdb/view.sql` and Kura's cached HTTP `Range` endpoint) with zero extra bytes and zero ETL.
-- **Agent-native trajectory queries, annotations, GDPR delete & built-in MCP:** `POST /v1/traces/query`, `/v1/threads/query`, and `/v1/traces/diff` detect hidden child tool failures under `ok` roots, tool loops, stuck growing-token streaks, repeated user prompts, and exact step-level divergence with zero Parquet reads (`KRCL2`). `POST /v1/annotations` attaches late evaluator scores/labels in immutable compacted `.kannot` objects; `POST /v1/admin/retention` (`--retention-keep-errors` / `--retention-keep-annotated`) and `POST /v1/admin/delete` handle content-aware retention and targeted GDPR erasure; `POST /v1/export` exports JSONL or Parquet eval datasets; and Kura speaks **MCP JSON-RPC 2.0** over both `POST /mcp` and `--mcp-stdio` out of the box.
+- **Agent-native trajectory queries, live SSE tail, annotations, GDPR delete & built-in MCP:** `POST /v1/traces/query`, `/v1/threads/query`, and `/v1/traces/diff` detect hidden child tool failures under `ok` roots, tool loops, stuck growing-token streaks, in-flight/idle `open` traces, high-cost traces (`min_total_cost_usd`), repeated user prompts, and exact step-level divergence with zero Parquet reads (`KRCL2`). `GET /v1/tail?q=...` streams live newly-committed spans over Server-Sent Events (SSE) using the full `/v1/search` filter language (with `gap` events on lag/compaction and clean `SIGTERM` closing). `POST /v1/annotations` attaches late evaluator scores/labels in immutable automatically compacted `.kannot` objects; `POST /v1/admin/retention` (`--retention-keep-errors` / `--retention-keep-annotated`) and `POST /v1/admin/delete` handle content-aware retention and targeted GDPR erasure; `POST /v1/export` exports JSONL or Parquet eval datasets; and Kura speaks **MCP JSON-RPC 2.0** over both `POST /mcp` and `--mcp-stdio` out of the box.
 
 ---
 
@@ -129,14 +129,23 @@ curl -s http://127.0.0.1:8080/v1/search \
 duckdb -c "$(curl -s http://127.0.0.1:8080/v1/duckdb/view.sql)" \
        -c "SELECT tool_name, count(*), quantile_cont(end_time_ms - start_time_ms, 0.95) AS p95_ms FROM kura_spans WHERE tool_name IS NOT NULL GROUP BY 1"
 
-# Agent-native tree/loop query (find traces where root succeeded, a child tool errored, or a tool looped 3x):
+# Agent-native tree/loop/open query (find traces where root succeeded + child tool errored, or in-flight agents idle > 10m):
 curl -s http://127.0.0.1:8080/v1/traces/query \
   -H 'content-type: application/json' \
   -d '{"root": {"status": "ok"}, "any_child": {"span_type": "tool", "status": "error"}}'
 
+curl -s http://127.0.0.1:8080/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{"open": {"idle_for_ms": 600000}}'
+
+# Live SSE tail filtered by any /v1/search expression (0 S3 GETs on the writer; emits `span` + `gap` events):
+curl -N "http://127.0.0.1:8080/v1/tail?q=status:error%20AND%20tool_name:search"
+
 # Connect Claude Code / Cursor / Codex directly via stdio MCP (use --read-only alongside a live server):
 ./target/release/kura --mcp-stdio --read-only --data-dir ./traces
 ```
+
+> **What intentionally stays outside Kura:** Kura does not embed an ML runtime/vector index, mutable in-place span updates, or alert-delivery rules inside the storage binary. For semantic failure clustering, run a periodic DuckDB job over `GET /v1/duckdb/view.sql`, embed & cluster externally, and write cluster labels back via `POST /v1/annotations` (`key: "cluster"`, `label: "tool-timeout"`) — then query them natively in milliseconds with `POST /v1/search {"q": "label.cluster:tool-timeout AND start:>now-24h"}`. For alerts, poll `POST /v1/traces/query` or subscribe to `GET /v1/tail` from a small external worker, and scrape `/metrics` with Prometheus/Alertmanager.
 
 Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI semantic conventions & span events, and both ULID and 32-char hex trace IDs. Query over HTTP (`/v1/search`, `/v1/threads`, `/v1/traces/{id}`, `/v1/duckdb/view.sql`) or open `http://127.0.0.1:8080/` for the built-in zero-dependency debug explorer.
 

@@ -1146,26 +1146,42 @@ pub(crate) async fn execute_complex_search_with_max_limit(
     })
 }
 
+/// Maximum matching spans emitted from a single WAL batch per SSE tail subscriber before
+/// truncating and emitting an explicit `gap` event (prevents multi-GB memory amplification on
+/// giant bulk batches across 64 concurrent subscribers).
+pub(crate) const MAX_TAIL_EVENTS_PER_BATCH: usize = 500;
+
 /// Evaluate a live-tail SSE filter (`GET /v1/tail?q=...`) against ONE newly committed run.
 /// Reuses `eval_expr_in_run` + `verify_row_resolved` for exact `POST /v1/search` parity while
 /// emitting narrow metadata from `ColsSidecar` + `RoutesSidecar` (0 Parquet reads unless `q`
 /// contains a quoted phrase producing `maybe` rows).
+/// Returns `(events, truncated_by_batch_cap)`.
 pub(crate) async fn eval_tail_run(
     io: &RunIo,
     manifest: &Manifest,
     run: &RunRef,
     generation: u64,
     expr: &Expr,
-) -> Result<Vec<TailSpanEvent>> {
+    heavy_sem: &tokio::sync::Semaphore,
+) -> Result<(Vec<TailSpanEvent>, bool)> {
     if !run_may_match_time_bounds(expr, run.min_start_ms, run.max_start_ms) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let fts = load_fts(io, run).await?;
-    let Some(cols) = load_cols(io, run).await? else {
-        return Ok(Vec::new());
-    };
+    if expr_requires_v3_fts(expr) && !fts.is_field_prefixed() {
+        return Err(KuraError::InvalidInput(
+            "legacy v1/v2 FTS run cannot be evaluated by field/attr tail filter".into(),
+        ));
+    }
+    let cols = load_cols(io, run).await?.ok_or_else(|| {
+        KuraError::InvalidInput("legacy run missing ColsSidecar cannot be evaluated by tail".into())
+    })?;
     let routes = load_routes(io, run).await?;
     let annotations = if expr_needs_annotations(expr) {
+        let _permit = heavy_sem
+            .acquire()
+            .await
+            .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
         let raw = load_all_annotations(io, manifest).await?;
         parse_annotations_once(&effective_annotations(&raw))
     } else {
@@ -1183,15 +1199,23 @@ pub(crate) async fn eval_tail_run(
     )
     .await?;
     if eval.surely.is_empty() && eval.maybe.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let mut matched = eval.surely;
     if !eval.maybe.is_empty() {
+        // Bound concurrent phrase Parquet verification across tail subscribers!
+        let _permit = heavy_sem
+            .acquire()
+            .await
+            .map_err(|_| KuraError::StorageUnavailable("engine shutting down".into()))?;
         let (need_p, need_c, need_t) = expr_verify_columns(expr);
         let resolved = Arc::new(eval.resolved);
         let mut maybe_iter = eval.maybe.iter().peekable();
         for rg in &routes.row_groups {
+            if matched.len() as usize > MAX_TAIL_EVENTS_PER_BATCH {
+                break;
+            }
             while let Some(&ord) = maybe_iter.peek() {
                 if ord < rg.row_start {
                     maybe_iter.next();
@@ -1243,7 +1267,7 @@ pub(crate) async fn eval_tail_run(
     }
 
     if matched.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let n_rows = cols.start_time_ms.len();
@@ -1257,8 +1281,9 @@ pub(crate) async fn eval_tail_run(
         }
     }
 
-    let mut out = Vec::with_capacity(matched.len() as usize);
-    for ord in matched.iter() {
+    let truncated = (matched.len() as usize) > MAX_TAIL_EVENTS_PER_BATCH;
+    let mut out = Vec::with_capacity((matched.len() as usize).min(MAX_TAIL_EVENTS_PER_BATCH));
+    for ord in matched.iter().take(MAX_TAIL_EVENTS_PER_BATCH) {
         let idx = ord as usize;
         if idx >= n_rows {
             continue;
@@ -1328,5 +1353,5 @@ pub(crate) async fn eval_tail_run(
             .cmp(&b.start_time_ms)
             .then_with(|| a.trace_id.cmp(&b.trace_id))
     });
-    Ok(out)
+    Ok((out, truncated))
 }

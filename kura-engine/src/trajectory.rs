@@ -597,7 +597,35 @@ pub(crate) async fn execute_trace_pattern_query(
         }
 
         let (depths, parent_idx, is_root) = compute_tree_depths(&loaded_runs, &spans);
-        let has_root = is_root.iter().any(|&r| r);
+        let all_have_tree_cols = spans.iter().all(|s| s.cols(&loaded_runs).has_tree_cols);
+        let has_true_root = is_root.iter().any(|&r| r);
+        // Remote-parent heuristic: when an upstream gateway starts a trace (`traceparent`) and
+        // never exports to Kura, a finished multi-span agent trace has exactly ONE span whose
+        // parent is missing (`parent_idx == None`) and whose `[start, end]` covers every other
+        // span in the trace (with 1s clock tolerance). Treat that covering local root as closed!
+        let has_covering_local_root = if !has_true_root && all_have_tree_cols && spans.len() >= 2 {
+            let orphans: Vec<usize> = parent_idx
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.is_none().then_some(i))
+                .collect();
+            if orphans.len() == 1 {
+                let top = orphans[0];
+                let top_start = spans[top].start_time_ms(&loaded_runs);
+                let top_end = top_start.saturating_add(spans[top].duration_ms(&loaded_runs));
+                top_start <= trace_start.saturating_add(1_000)
+                    && top_end.saturating_add(1_000) >= trace_end
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let has_root = if all_have_tree_cols {
+            Some(has_true_root || has_covering_local_root)
+        } else {
+            None
+        };
         let max_depth = depths.iter().copied().max().unwrap_or(0);
         let mut max_handoff_depth: Option<usize> = None;
         for (i, &s) in spans.iter().enumerate() {
@@ -614,11 +642,11 @@ pub(crate) async fn execute_trace_pattern_query(
 
         // 0. Open / in-flight trace predicate (child spans arrived, root span has not ended yet)
         if let Some(ref open_rule) = req.open {
-            if has_root {
+            if has_root != Some(false) {
                 continue;
             }
             if let Some(idle_ms) = open_rule.idle_for_ms {
-                let idle_actual = now_ms.saturating_sub(trace_end);
+                let idle_actual = now_ms.saturating_sub(trace_end).max(0);
                 if idle_actual < idle_ms {
                     continue;
                 }

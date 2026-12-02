@@ -145,6 +145,9 @@ struct RetirementState {
     retired: Vec<RetiredBatch>,
     /// Explicit per-object pin counts for async HTTP Range reads targeting already-retired runs.
     retired_object_pins: HashMap<String, usize>,
+    /// Keys currently being physically deleted; `pin_run_for_range` refuses these so a new reader
+    /// cannot race with an in-flight S3 DELETE.
+    deleting_keys: HashSet<String>,
 }
 
 /// RAII pin holding a `Manifest` snapshot and (for already-retired objects) an explicit per-key
@@ -359,6 +362,7 @@ impl Catalog {
                 active_snapshots: Vec::new(),
                 retired: initial_retired,
                 retired_object_pins: HashMap::new(),
+                deleting_keys: HashSet::new(),
             })),
             fenced_out: AtomicBool::new(false),
         }
@@ -524,9 +528,30 @@ impl Catalog {
             .map(|(_, key, len)| (key, len))
     }
 
+    /// Pin ONLY a currently live (non-retired, non-revoked) run in `CURRENT`.
+    /// Used by `GET /v1/tail` so tail evaluation never falls back to retired runs that may
+    /// predate a GDPR erasure of their compacted successor.
+    pub(crate) fn pin_live_run(&self, run_id: &str) -> Option<Arc<Manifest>> {
+        let snap = self.pin();
+        if snap.revoked_run_ids.iter().any(|id| id == run_id) {
+            return None;
+        }
+        if snap.live_runs.iter().any(|r| r.id == run_id) {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    /// True if `run_id` has been revoked by GDPR/PII erasure or is no longer live.
+    pub(crate) fn is_run_revoked(&self, run_id: &str) -> bool {
+        let snap = self.pin();
+        snap.revoked_run_ids.iter().any(|id| id == run_id)
+    }
+
     /// Pin the current `Manifest` snapshot alongside `(object_key, parquet_http_len)` so callers
     /// can hold the pin across async HTTP Range reads (preventing reclamation mid-read).
-    /// Immediately refuses any run ID revoked by GDPR/PII erasure.
+    /// Immediately refuses any run ID revoked by GDPR/PII erasure or reserved for physical delete.
     pub(crate) fn pin_run_for_range(&self, run_id: &str) -> Option<(RangePinGuard, String, u64)> {
         let snap = self.pin();
         if snap.revoked_run_ids.iter().any(|id| id == run_id) {
@@ -543,7 +568,9 @@ impl Catalog {
         let mut found: Option<(String, u64)> = None;
         for batch in &state.retired {
             if let Some(m) = batch.runs.iter().find(|r| r.id == run_id && r.parquet_http_len > 0) {
-                found = Some((m.object_key.clone(), m.parquet_http_len));
+                if !state.deleting_keys.contains(&m.object_key) {
+                    found = Some((m.object_key.clone(), m.parquet_http_len));
+                }
                 break;
             }
         }
@@ -581,10 +608,18 @@ impl Catalog {
         out
     }
 
-    /// Refresh the read-only replica snapshot from S3 `CURRENT` only when the ETag has changed.
+    /// Atomic replica refresh returning `Some((prev_manifest, next_manifest))` captured under
+    /// `publish_gate` so concurrent callers never diff overlapping snapshots or emit duplicate events.
     /// Uses a lightweight `HEAD` check first so quiet periods transfer 0 manifest body bytes.
     /// Strictly restricted to `--read-only` instances so writers can never adopt another writer's fence.
+    #[cfg(test)]
     pub(crate) async fn refresh_from_s3(&self) -> Result<bool> {
+        Ok(self.refresh_from_s3_diff().await?.is_some())
+    }
+
+    pub(crate) async fn refresh_from_s3_diff(
+        &self,
+    ) -> Result<Option<(Arc<Manifest>, Arc<Manifest>)>> {
         if !self.read_only {
             return Err(KuraError::InvalidInput(
                 "refresh_replica is only permitted on read-only instances".into(),
@@ -592,19 +627,21 @@ impl Catalog {
         }
         let mut gate = self.publish_gate.lock().await;
         let Some(live_etag) = self.io.head_etag(&self.current_key).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if !gate.etag.is_empty() && gate.etag == live_etag {
-            return Ok(false);
+            return Ok(None);
         }
         let Some((raw, fetched_etag)) = self.io.get_with_etag(&self.current_key).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let manifest = decode_manifest(&raw)?;
+        let prev = self.view.load_full();
         gate.etag = fetched_etag;
         gate.manifest = manifest.clone();
         self.install_view(manifest, Vec::new());
-        Ok(true)
+        let next = self.view.load_full();
+        Ok(Some((prev, next)))
     }
 
     /// Strong-GET `CURRENT` under `publish_gate`, verify our `fence_nonce` still owns the prefix
@@ -1638,31 +1675,40 @@ impl Catalog {
                 for k in &batch.keys {
                     if target_set.contains(k.as_str())
                         && state.retired_object_pins.get(k).copied().unwrap_or(0) == 0
+                        && !state.deleting_keys.contains(k)
                     {
                         ok.push(k.clone());
                     }
                 }
             }
+            for k in &ok {
+                state.deleting_keys.insert(k.clone());
+            }
             ok
         };
         let mut confirmed = HashSet::new();
-        for key in deletable {
-            match self.io.delete_object(&key).await {
+        for key in &deletable {
+            match self.io.delete_object(key).await {
                 Ok(_) => {
-                    confirmed.insert(key);
+                    confirmed.insert(key.clone());
                 }
                 Err(e) => {
                     tracing::warn!(key = %key, error = %e, "immediate revoked object delete failed; retaining for GC");
                 }
             }
         }
-        if !confirmed.is_empty() {
+        if !deletable.is_empty() {
             let mut state = self.retirement.lock().unwrap();
-            for batch in &mut state.retired {
-                batch.keys.retain(|k| !confirmed.contains(k));
-                batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+            for k in &deletable {
+                state.deleting_keys.remove(k);
             }
-            state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
+            if !confirmed.is_empty() {
+                for batch in &mut state.retired {
+                    batch.keys.retain(|k| !confirmed.contains(k));
+                    batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+                }
+                state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
+            }
         }
         let purged = confirmed.len();
         let pending = keys.len().saturating_sub(purged);
@@ -1671,7 +1717,8 @@ impl Catalog {
 
     /// Delete any retired S3 objects whose superseded `Manifest` snapshots (across ALL prior
     /// generations) have zero remaining active readers, zero explicit range pins, AND whose replica
-    /// deletion grace window has elapsed. Keys whose DELETE fails are retained for the next GC tick.
+    /// deletion grace window has elapsed. Keys are reserved in `deleting_keys` under the mutex
+    /// before deletion so new range pins cannot race; failed deletes are retained for next tick.
     pub(crate) async fn reclaim_drained_retired(&self) {
         if self.read_only || self.is_fenced_out() {
             return;
@@ -1689,33 +1736,43 @@ impl Catalog {
                 let grace_elapsed = now_ms.saturating_sub(batch.retired_at_ms) >= grace_ms;
                 if readers_drained && grace_elapsed {
                     for k in &batch.keys {
-                        if state.retired_object_pins.get(k).copied().unwrap_or(0) == 0 {
+                        if state.retired_object_pins.get(k).copied().unwrap_or(0) == 0
+                            && !state.deleting_keys.contains(k)
+                        {
                             ready.push(k.clone());
                         }
                     }
                 }
             }
+            for k in &ready {
+                state.deleting_keys.insert(k.clone());
+            }
             ready
         };
         let mut confirmed = HashSet::new();
-        for key in candidates {
-            self.io.invalidate_key(&key);
-            match self.io.delete_object(&key).await {
+        for key in &candidates {
+            self.io.invalidate_key(key);
+            match self.io.delete_object(key).await {
                 Ok(_) => {
-                    confirmed.insert(key);
+                    confirmed.insert(key.clone());
                 }
                 Err(e) => {
                     tracing::warn!(key = %key, error = %e, "retired object delete failed; will retry on next GC tick");
                 }
             }
         }
-        if !confirmed.is_empty() {
+        if !candidates.is_empty() {
             let mut state = self.retirement.lock().unwrap();
-            for batch in &mut state.retired {
-                batch.keys.retain(|k| !confirmed.contains(k));
-                batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+            for k in &candidates {
+                state.deleting_keys.remove(k);
             }
-            state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
+            if !confirmed.is_empty() {
+                for batch in &mut state.retired {
+                    batch.keys.retain(|k| !confirmed.contains(k));
+                    batch.runs.retain(|r| !confirmed.contains(&r.object_key));
+                }
+                state.retired.retain(|b| !b.keys.is_empty() || !b.runs.is_empty());
+            }
         }
     }
 }
