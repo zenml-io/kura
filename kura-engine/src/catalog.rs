@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use ulid::Ulid;
 
-use crate::model::{CommitReceipt, KuraError, Result};
+use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
 
@@ -61,6 +61,16 @@ pub(crate) struct RetiredRunEntry {
     pub retired_at_ms: i64,
 }
 
+/// Immutable late-attached annotation batch object (`annotations/{ulid}.kannot`) referenced in `CURRENT`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AnnotationRunRef {
+    pub id: String,
+    pub object_key: String,
+    pub object_bytes: u64,
+    pub count: u32,
+    pub created_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub version: u16,
@@ -70,6 +80,8 @@ pub(crate) struct Manifest {
     pub recent_receipts: VecDeque<BatchReceipt>,
     #[serde(default)]
     pub retired_runs: Vec<RetiredRunEntry>,
+    #[serde(default)]
+    pub annotation_runs: Vec<AnnotationRunRef>,
 }
 
 impl Manifest {
@@ -81,6 +93,7 @@ impl Manifest {
             live_runs: Vec::new(),
             recent_receipts: VecDeque::new(),
             retired_runs: Vec::new(),
+            annotation_runs: Vec::new(),
         }
     }
 }
@@ -346,12 +359,14 @@ impl Catalog {
         let now_ms = self.clock.now_ms();
         let next_gen = next.generation;
         let next_live_ids: HashSet<String> = next.live_runs.iter().map(|r| r.id.clone()).collect();
+        let next_ann_ids: HashSet<String> =
+            next.annotation_runs.iter().map(|a| a.id.clone()).collect();
         let persisted_retired = next.retired_runs.clone();
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
 
-        // Automatically derive any runs dropped between `prev` and `next` (covers adopted manifests
-        // after delayed compaction/retention CAS AND replica refreshes!).
+        // Automatically derive any runs or annotation batches dropped between `prev` and `next`
+        // (covers adopted manifests after delayed compaction/retention/delete CAS AND replica refreshes!).
         let mut retired_keys: Vec<String> = explicit_retired_keys;
         let mut seen_keys: HashSet<String> = retired_keys.iter().cloned().collect();
         let mut retired_runs: Vec<RetiredRunMeta> = Vec::new();
@@ -366,6 +381,11 @@ impl Catalog {
                     object_key: r.object_key.clone(),
                     parquet_http_len: r.parquet_http_len(),
                 });
+            }
+        }
+        for a in &prev.annotation_runs {
+            if !next_ann_ids.contains(&a.id) && seen_keys.insert(a.object_key.clone()) {
+                retired_keys.push(a.object_key.clone());
             }
         }
 
@@ -469,6 +489,9 @@ impl Catalog {
         }
         for entry in &manifest.retired_runs {
             out.insert(entry.object_key.clone());
+        }
+        for ann in &manifest.annotation_runs {
+            out.insert(ann.object_key.clone());
         }
         out
     }
@@ -1178,6 +1201,268 @@ impl Catalog {
         ))
     }
 
+    /// Atomically append one immutable annotation batch (`annotations/{ulid}.kannot`) to `CURRENT`.
+    pub(crate) async fn publish_annotations(&self, ann_ref: AnnotationRunRef) -> Result<u64> {
+        if self.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot publish annotations".into(),
+            ));
+        }
+        let mut gate = self.publish_gate.lock().await;
+        for _attempt in 0..2 {
+            if self.is_fenced_out() {
+                return Err(KuraError::ManifestConflict(
+                    "writer fenced out by another owner".into(),
+                ));
+            }
+            let expected_etag = gate.etag.clone();
+            let our_nonce = gate.manifest.fence_nonce.clone();
+            let ann_id = ann_ref.id.clone();
+            let mut next = gate.manifest.clone();
+            next.generation += 1;
+            self.prune_manifest_retired(&mut next);
+            next.annotation_runs.push(ann_ref.clone());
+            let body = encode_manifest(&next)?;
+            let present = |m: &Manifest| m.annotation_runs.iter().any(|a| a.id == ann_id);
+
+            match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
+                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                    let generation = next.generation;
+                    gate.etag = new_etag;
+                    gate.manifest = next.clone();
+                    self.install_view(next, Vec::new());
+                    return Ok(generation);
+                }
+                Ok(PutOutcome::PreconditionFailed) => {
+                    match self.reconcile_current(&our_nonce, &expected_etag, present).await? {
+                        ReconcileState::Committed { etag, manifest } => {
+                            let generation = manifest.generation;
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            return Ok(generation);
+                        }
+                        ReconcileState::CommittedThenFenced { live_generation } => {
+                            return Ok(live_generation);
+                        }
+                        ReconcileState::SameOwnerAdvanced { etag, manifest } => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            continue;
+                        }
+                        ReconcileState::FencedOut | ReconcileState::UnchangedAtExpectedEtag => {
+                            return Err(KuraError::ManifestConflict(
+                                "CURRENT modified concurrently during annotation CAS".into(),
+                            ));
+                        }
+                    }
+                }
+                Err(orig_err) => {
+                    match self.reconcile_current(&our_nonce, &expected_etag, present).await {
+                        Ok(ReconcileState::Committed { etag, manifest }) => {
+                            let generation = manifest.generation;
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            return Ok(generation);
+                        }
+                        Ok(ReconcileState::CommittedThenFenced { live_generation }) => {
+                            return Ok(live_generation);
+                        }
+                        Ok(ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            continue;
+                        }
+                        Ok(ReconcileState::FencedOut) => {
+                            return Err(KuraError::ManifestConflict(
+                                "writer fenced out during annotation CAS".into(),
+                            ));
+                        }
+                        Ok(ReconcileState::UnchangedAtExpectedEtag) | Err(_) => {
+                            return Err(orig_err);
+                        }
+                    }
+                }
+            }
+        }
+        Err(KuraError::ManifestConflict(
+            "failed to publish annotations into CURRENT after retry".into(),
+        ))
+    }
+
+    /// Atomically replace subsets of `live_runs` and `annotation_runs` in ONE `CURRENT` CAS
+    /// (used by GDPR deletion, content-aware retention rewrites, and annotation compaction).
+    pub(crate) async fn replace_runs_and_annotations(
+        &self,
+        replaced_run_ids: &[String],
+        new_runs: Vec<RunRef>,
+        replaced_ann_ids: &[String],
+        new_anns: Vec<AnnotationRunRef>,
+    ) -> Result<u64> {
+        if self.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot rewrite runs or annotations".into(),
+            ));
+        }
+        let mut gate = self.publish_gate.lock().await;
+        for _attempt in 0..2 {
+            if self.is_fenced_out() {
+                return Err(KuraError::ManifestConflict(
+                    "writer fenced out by another owner".into(),
+                ));
+            }
+            let replace_runs: HashSet<&str> = replaced_run_ids.iter().map(String::as_str).collect();
+            let replace_anns: HashSet<&str> = replaced_ann_ids.iter().map(String::as_str).collect();
+            for id in &replace_runs {
+                if !gate.manifest.live_runs.iter().any(|r| r.id == *id) {
+                    return Err(KuraError::ManifestConflict(format!(
+                        "rewrite target run '{id}' no longer live"
+                    )));
+                }
+            }
+            for id in &replace_anns {
+                if !gate.manifest.annotation_runs.iter().any(|a| a.id == *id) {
+                    return Err(KuraError::ManifestConflict(format!(
+                        "rewrite target annotation batch '{id}' no longer live"
+                    )));
+                }
+            }
+
+            let prev_gen = gate.manifest.generation;
+            let next_gen = prev_gen + 1;
+            let now_ms = self.clock.now_ms();
+            let mut retired_keys = Vec::new();
+            let mut new_retired_entries = Vec::new();
+            let mut next_live = Vec::new();
+            next_live.extend(new_runs.iter().cloned());
+            for run in &gate.manifest.live_runs {
+                if replace_runs.contains(run.id.as_str()) {
+                    retired_keys.push(run.object_key.clone());
+                    new_retired_entries.push(RetiredRunEntry {
+                        id: run.id.clone(),
+                        object_key: run.object_key.clone(),
+                        parquet_http_len: run.parquet_http_len(),
+                        retired_at_gen: next_gen,
+                        retired_at_ms: now_ms,
+                    });
+                } else {
+                    next_live.push(run.clone());
+                }
+            }
+            let mut next_anns = Vec::new();
+            for ann in &gate.manifest.annotation_runs {
+                if replace_anns.contains(ann.id.as_str()) {
+                    retired_keys.push(ann.object_key.clone());
+                } else {
+                    next_anns.push(ann.clone());
+                }
+            }
+            next_anns.extend(new_anns.iter().cloned());
+
+            let expected_etag = gate.etag.clone();
+            let our_nonce = gate.manifest.fence_nonce.clone();
+            let mut next = gate.manifest.clone();
+            next.generation = next_gen;
+            next.live_runs = next_live;
+            next.annotation_runs = next_anns;
+            self.prune_manifest_retired(&mut next);
+            next.retired_runs.extend(new_retired_entries);
+            let body = encode_manifest(&next)?;
+
+            let new_run_ids: Vec<String> = new_runs.iter().map(|r| r.id.clone()).collect();
+            let new_ann_ids: Vec<String> = new_anns.iter().map(|a| a.id.clone()).collect();
+            let change_present = |m: &Manifest| -> bool {
+                m.generation > prev_gen
+                    && replaced_run_ids
+                        .iter()
+                        .all(|id| !m.live_runs.iter().any(|r| r.id == *id))
+                    && replaced_ann_ids
+                        .iter()
+                        .all(|id| !m.annotation_runs.iter().any(|a| a.id == *id))
+                    && new_run_ids
+                        .iter()
+                        .all(|id| m.live_runs.iter().any(|r| r.id == *id))
+                    && new_ann_ids
+                        .iter()
+                        .all(|id| m.annotation_runs.iter().any(|a| a.id == *id))
+            };
+
+            match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
+                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                    gate.etag = new_etag;
+                    gate.manifest = next.clone();
+                    self.install_view(next, retired_keys);
+                    return Ok(next_gen);
+                }
+                Ok(PutOutcome::PreconditionFailed) => {
+                    match self
+                        .reconcile_current(&our_nonce, &expected_etag, change_present)
+                        .await?
+                    {
+                        ReconcileState::Committed { etag, manifest } => {
+                            let generation = manifest.generation;
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, retired_keys);
+                            return Ok(generation);
+                        }
+                        ReconcileState::CommittedThenFenced { live_generation } => {
+                            return Ok(live_generation);
+                        }
+                        ReconcileState::SameOwnerAdvanced { etag, manifest } => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            continue;
+                        }
+                        ReconcileState::FencedOut | ReconcileState::UnchangedAtExpectedEtag => {
+                            return Err(KuraError::ManifestConflict(
+                                "CURRENT modified concurrently during rewrite CAS".into(),
+                            ));
+                        }
+                    }
+                }
+                Err(orig_err) => {
+                    match self
+                        .reconcile_current(&our_nonce, &expected_etag, change_present)
+                        .await
+                    {
+                        Ok(ReconcileState::Committed { etag, manifest }) => {
+                            let generation = manifest.generation;
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, retired_keys);
+                            return Ok(generation);
+                        }
+                        Ok(ReconcileState::CommittedThenFenced { live_generation }) => {
+                            return Ok(live_generation);
+                        }
+                        Ok(ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                            continue;
+                        }
+                        Ok(ReconcileState::FencedOut) => {
+                            return Err(KuraError::ManifestConflict(
+                                "writer fenced out during rewrite CAS".into(),
+                            ));
+                        }
+                        Ok(ReconcileState::UnchangedAtExpectedEtag) | Err(_) => {
+                            return Err(orig_err);
+                        }
+                    }
+                }
+            }
+        }
+        Err(KuraError::ManifestConflict(
+            "failed to rewrite CURRENT after retry".into(),
+        ))
+    }
+
     /// Delete any retired S3 objects whose superseded `Manifest` snapshots (across ALL prior
     /// generations) have zero remaining active readers AND whose replica deletion grace window
     /// has elapsed. Checks pins and batches under one lock atomically. Fenced writers never delete.
@@ -1210,6 +1495,42 @@ impl Catalog {
             self.io.delete_best_effort(&key).await;
         }
     }
+}
+
+const ANNOT_V1_MAGIC: &[u8; 8] = b"KRAN\x00\x01\x00\x00";
+
+pub(crate) fn encode_annotations_zstd(anns: &[Annotation], zstd_level: i32) -> Result<Bytes> {
+    let payload = bincode::serialize(anns)
+        .map_err(|e| KuraError::Internal(format!("annotations bincode encode: {e}")))?;
+    let mut framed = Vec::with_capacity(ANNOT_V1_MAGIC.len() + payload.len());
+    framed.extend_from_slice(ANNOT_V1_MAGIC);
+    framed.extend_from_slice(&payload);
+    let compressed = zstd::bulk::compress(&framed, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("annotations zstd encode: {e}")))?;
+    Ok(Bytes::from(compressed))
+}
+
+fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
+    let dec = zstd::stream::decode_all(raw)
+        .map_err(|e| KuraError::CorruptData(format!("annotations zstd decode: {e}")))?;
+    let body = dec
+        .strip_prefix(ANNOT_V1_MAGIC)
+        .ok_or_else(|| KuraError::CorruptData("annotations missing KRAN magic".into()))?;
+    let anns: Vec<Annotation> = bincode::deserialize(body)
+        .map_err(|e| KuraError::CorruptData(format!("annotations bincode decode: {e}")))?;
+    Ok((anns, dec.len() * 2))
+}
+
+/// Load all live annotations from immutable `.kannot` objects through `RunIo`'s RAM + NVMe cache.
+pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Result<Vec<Annotation>> {
+    let mut out = Vec::new();
+    for ann_ref in &manifest.annotation_runs {
+        let batch: Arc<Vec<Annotation>> = io
+            .get_decoded_cached(&ann_ref.object_key, 0, ann_ref.object_bytes, decode_annotations_zstd)
+            .await?;
+        out.extend(batch.iter().cloned());
+    }
+    Ok(out)
 }
 
 fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {

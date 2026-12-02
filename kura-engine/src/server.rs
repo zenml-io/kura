@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::engine::Kura;
+use crate::mcp::handle_rpc_value;
 use crate::model::{
-    KuraError, MetadataFilter, SearchRequest, Span, SpanId, ThreadId, TraceId, TraceSpan,
+    AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter, RetentionRequest,
+    SearchRequest, Span, SpanId, ThreadId, ThreadPatternQuery, TraceDiffRequest, TraceId,
+    TracePatternQuery, TraceSpan,
 };
 use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
@@ -214,7 +217,18 @@ pub fn router(engine: Arc<Kura>) -> Router {
         .route("/v1/ingest", post(handle_ingest))
         .route("/v1/compact", post(handle_compact))
         .route("/v1/admin/gc", post(handle_admin_gc))
+        .route("/v1/admin/retention", post(handle_admin_retention))
+        .route("/v1/admin/delete", post(handle_admin_delete))
         .route("/v1/threads", get(handle_list_threads))
+        .route("/v1/threads/query", post(handle_query_threads))
+        .route("/v1/traces/query", post(handle_query_traces))
+        .route("/v1/traces/diff", post(handle_diff_traces))
+        .route(
+            "/v1/annotations",
+            get(handle_list_annotations).post(handle_add_annotations),
+        )
+        .route("/v1/export", post(handle_export))
+        .route("/mcp", post(handle_mcp_rpc))
         .route("/v1/runs", get(handle_list_runs))
         .route(
             "/v1/runs/{run_file}",
@@ -692,4 +706,118 @@ async fn handle_get_run_range(
     };
     let h = run_common_headers(run_id, bytes.len() as u64);
     Ok((StatusCode::OK, h, bytes).into_response())
+}
+
+// ===========================================================================
+// Wave 5A / 5B / 5C HTTP handlers
+// ===========================================================================
+
+async fn handle_query_traces(
+    State(state): State<ServerState>,
+    Json(req): Json<TracePatternQuery>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let resp = state.engine.query_traces(&req).await.map_err(map_err)?;
+    Ok(Json(resp))
+}
+
+async fn handle_query_threads(
+    State(state): State<ServerState>,
+    Json(req): Json<ThreadPatternQuery>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let resp = state.engine.query_threads(&req).await.map_err(map_err)?;
+    Ok(Json(resp))
+}
+
+async fn handle_diff_traces(
+    State(state): State<ServerState>,
+    Json(req): Json<TraceDiffRequest>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let resp = state.engine.diff_traces(&req).await.map_err(map_err)?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnnotationPayload {
+    One(AnnotationInput),
+    Many(Vec<AnnotationInput>),
+}
+
+async fn handle_add_annotations(
+    State(state): State<ServerState>,
+    Json(payload): Json<AnnotationPayload>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let inputs = match payload {
+        AnnotationPayload::One(one) => vec![one],
+        AnnotationPayload::Many(many) => many,
+    };
+    let receipt = state
+        .engine
+        .add_annotations(inputs)
+        .await
+        .map_err(map_ingest_err)?;
+    Ok(Json(receipt))
+}
+
+#[derive(Deserialize, Default)]
+struct ListAnnotationsParams {
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn handle_list_annotations(
+    State(state): State<ServerState>,
+    Query(params): Query<ListAnnotationsParams>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let anns = state
+        .engine
+        .list_annotations(params.trace_id.as_deref(), params.key.as_deref())
+        .await
+        .map_err(map_err)?;
+    Ok(Json(anns))
+}
+
+async fn handle_admin_retention(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<RetentionRequest>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    verify_admin_auth(&state.engine, &headers)?;
+    let report = state.engine.apply_retention(&req).await.map_err(map_err)?;
+    Ok(Json(report))
+}
+
+async fn handle_admin_delete(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteRequest>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    verify_admin_auth(&state.engine, &headers)?;
+    let report = state.engine.delete_data(&req).await.map_err(map_err)?;
+    Ok(Json(report))
+}
+
+async fn handle_export(
+    State(state): State<ServerState>,
+    Json(req): Json<ExportRequest>,
+) -> std::result::Result<Response, (StatusCode, String)> {
+    let (bytes, content_type) = state.engine.export_dataset(&req).await.map_err(map_err)?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn handle_mcp_rpc(
+    State(state): State<ServerState>,
+    Json(req): Json<serde_json::Value>,
+) -> Response {
+    match handle_rpc_value(&state.engine, req).await {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }

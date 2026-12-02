@@ -330,6 +330,350 @@ pub struct GcReport {
     pub delete_failures: usize,
 }
 
+// ===========================================================================
+// Wave 5A: Agent-native tree, sequence/trajectory, session, and diff models
+// ===========================================================================
+
+/// Predicate matching one span using row-aligned `ColsSidecar` metadata (zero Parquet reads).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SpanPredicate {
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub span_type: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub min_duration_ms: Option<i64>,
+    #[serde(default)]
+    pub min_input_tokens: Option<i32>,
+    #[serde(default)]
+    pub min_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolCountRule {
+    pub tool_name: String,
+    #[serde(default)]
+    pub min_count: Option<usize>,
+    #[serde(default)]
+    pub max_count: Option<usize>,
+}
+
+/// Checks chronological ordering between two span predicates inside one trace.
+/// - `must_precede: true`: at least one `first` span occurs BEFORE a `second` span.
+/// - `must_precede: false`: a `second` span occurs WITHOUT any earlier `first` span (violation finder!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrderingRule {
+    pub first: SpanPredicate,
+    pub second: SpanPredicate,
+    #[serde(default = "default_true")]
+    pub must_precede: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Detects stuck agents whose input tokens keep growing across consecutive LLM steps.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StuckAgentRule {
+    pub min_growing_steps: usize,
+    #[serde(default)]
+    pub require_no_final_ok: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScoreCmp {
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Eq,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScoreFilter {
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub cmp: Option<ScoreCmp>,
+    #[serde(default)]
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Request for `POST /v1/traces/query` (tree-aware + sequence + loop + stuck-agent + score queries).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TracePatternQuery {
+    #[serde(default)]
+    pub window_start_ms: Option<i64>,
+    #[serde(default)]
+    pub window_end_ms: Option<i64>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub root: Option<SpanPredicate>,
+    #[serde(default)]
+    pub any_child: Option<SpanPredicate>,
+    #[serde(default)]
+    pub any_node: Option<SpanPredicate>,
+    #[serde(default)]
+    pub no_node: Option<SpanPredicate>,
+    #[serde(default)]
+    pub tool_count: Option<ToolCountRule>,
+    #[serde(default)]
+    pub min_depth: Option<usize>,
+    #[serde(default)]
+    pub min_handoff_depth: Option<usize>,
+    #[serde(default)]
+    pub sequence: Vec<SpanPredicate>,
+    #[serde(default)]
+    pub ordering: Option<OrderingRule>,
+    #[serde(default)]
+    pub min_repeat_tool_loop: Option<usize>,
+    #[serde(default)]
+    pub stuck_agent: Option<StuckAgentRule>,
+    #[serde(default)]
+    pub score_filter: Option<ScoreFilter>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TracePatternHit {
+    pub trace_id: String,
+    pub thread_id: String,
+    pub root_agent: String,
+    pub root_status: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub span_count: usize,
+    pub max_depth: usize,
+    pub max_handoff_depth: Option<usize>,
+    pub max_repeat_tool_loop: usize,
+    pub max_growing_token_streak: usize,
+    pub total_tokens: i64,
+    pub total_cost_usd: f64,
+    pub matched_reasons: Vec<String>,
+    pub annotations: Vec<Annotation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TracePatternResponse {
+    pub total_matched_traces: usize,
+    pub traces_scanned: usize,
+    pub hits: Vec<TracePatternHit>,
+}
+
+/// Request for `POST /v1/threads/query` (session frustration & multi-turn thread analysis).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ThreadPatternQuery {
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub window_start_ms: Option<i64>,
+    #[serde(default)]
+    pub window_end_ms: Option<i64>,
+    /// Match threads where the same non-empty prompt hash appeared >= N times across turns.
+    #[serde(default)]
+    pub min_repeated_prompts: Option<usize>,
+    /// Match threads whose chronologically last span ended in `error` or `timeout`.
+    #[serde(default)]
+    pub ended_after_error: Option<bool>,
+    #[serde(default)]
+    pub min_traces: Option<usize>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadPatternHit {
+    pub thread_id: String,
+    pub agent: String,
+    pub trace_count: usize,
+    pub span_count: usize,
+    pub max_repeated_prompt_count: usize,
+    pub last_status: String,
+    pub first_start_ms: i64,
+    pub last_start_ms: i64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadPatternResponse {
+    pub total_matched_threads: usize,
+    pub hits: Vec<ThreadPatternHit>,
+}
+
+/// Request for `POST /v1/traces/diff` (compare two run trajectories step-by-step).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceDiffRequest {
+    pub trace_a: String,
+    pub trace_b: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceStepSummary {
+    pub step_index: usize,
+    pub span_id: String,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub tool_name: Option<String>,
+    pub status: String,
+    pub model: Option<String>,
+    pub duration_ms: i64,
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub cost_usd: f64,
+    pub tool_io_hash: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceDiffResponse {
+    pub trace_a: String,
+    pub trace_b: String,
+    pub first_divergence_step: Option<usize>,
+    pub divergence_reason: Option<String>,
+    pub tool_sequence_a: Vec<String>,
+    pub tool_sequence_b: Vec<String>,
+    pub tools_added: Vec<String>,
+    pub tools_removed: Vec<String>,
+    pub delta_spans: i64,
+    pub delta_duration_ms: i64,
+    pub delta_input_tokens: i64,
+    pub delta_output_tokens: i64,
+    pub delta_cost_usd: f64,
+    pub steps_a: Vec<TraceStepSummary>,
+    pub steps_b: Vec<TraceStepSummary>,
+}
+
+// ===========================================================================
+// Wave 5B: Late-attached annotations, content retention, GDPR delete, export
+// ===========================================================================
+
+/// Immutable late-attached feedback, evaluator score, or human label on a trace or span.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: String,
+    pub trace_id: String,
+    #[serde(default)]
+    pub span_id: Option<String>,
+    pub key: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    pub created_at_ms: i64,
+}
+
+/// Request payload for `POST /v1/annotations` (single or batch).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnnotationInput {
+    pub trace_id: String,
+    #[serde(default)]
+    pub span_id: Option<String>,
+    pub key: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default = "default_annotation_source")]
+    pub source: String,
+}
+
+fn default_annotation_source() -> String {
+    "evaluator".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnnotationReceipt {
+    pub annotation_run_id: String,
+    pub generation: u64,
+    pub annotations_added: usize,
+}
+
+/// Request payload for `POST /v1/admin/delete` (GDPR / PII targeted deletion).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeleteRequest {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub attr_path: Option<String>,
+    #[serde(default)]
+    pub attr_value: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeleteReport {
+    pub generation: u64,
+    pub spans_deleted: usize,
+    pub runs_rewritten: usize,
+    pub runs_dropped: usize,
+    pub annotations_deleted: usize,
+}
+
+/// Request payload for `POST /v1/admin/retention` (content-aware retention run).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RetentionRequest {
+    pub retention_days: u32,
+    #[serde(default)]
+    pub keep_errors: bool,
+    #[serde(default)]
+    pub keep_annotated: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RetentionReport {
+    pub generation: u64,
+    pub runs_dropped: usize,
+    pub runs_rewritten: usize,
+    pub spans_expired: usize,
+    pub spans_kept: usize,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    #[default]
+    Jsonl,
+    Parquet,
+}
+
+/// Request payload for `POST /v1/export` (turn search hits or trace IDs into an eval dataset).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExportRequest {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub trace_ids: Vec<String>,
+    #[serde(default)]
+    pub format: ExportFormat,
+    #[serde(default = "default_export_limit")]
+    pub limit: usize,
+}
+
+fn default_export_limit() -> usize {
+    500
+}
+
 /// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.
 pub fn span_arrow_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![

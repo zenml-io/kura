@@ -10,6 +10,7 @@ mod disk_cache;
 mod engine;
 mod index;
 mod local_store;
+pub mod mcp;
 mod metrics;
 mod model;
 mod query;
@@ -17,15 +18,21 @@ mod run;
 mod search;
 pub mod server;
 mod store;
+mod trajectory;
 mod wire;
 #[cfg(test)]
 mod dst;
 
 pub use engine::{CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse};
 pub use model::{
-    AgentCount, CommitReceipt, GcReport, GroupCount, KuraError, MetadataFilter, MetadataRow,
-    Result, SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
-    SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    AgentCount, Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport,
+    DeleteRequest, ExportFormat, ExportRequest, GcReport, GroupCount, KuraError, MetadataFilter,
+    MetadataRow, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp, ScoreFilter,
+    SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
+    SearchSpansResponse, Span, SpanBatch, SpanId, SpanPredicate, StuckAgentRule, ThreadId,
+    ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse, ThreadSummary, ToolCountRule,
+    TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit, TracePatternQuery,
+    TracePatternResponse, TraceSpan, TraceStepSummary,
 };
 pub use store::S3Config;
 pub use wire::{

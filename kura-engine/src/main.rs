@@ -47,6 +47,15 @@ struct Cli {
     replica_poll_ms: u64,
     #[arg(long)]
     retention_days: Option<u32>,
+    /// Keep error/timeout traces forever when expiring old runs via retention.
+    #[arg(long, default_value_t = false)]
+    retention_keep_errors: bool,
+    /// Keep annotated/scored traces forever when expiring old runs via retention.
+    #[arg(long, default_value_t = false)]
+    retention_keep_annotated: bool,
+    /// Run as a stdio Model Context Protocol (MCP) JSON-RPC server instead of HTTP.
+    #[arg(long, default_value_t = false)]
+    mcp_stdio: bool,
     #[arg(long, default_value_t = 3_600)]
     orphan_gc_grace_secs: u64,
     #[arg(long, default_value_t = 30)]
@@ -90,6 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         read_only: cli.read_only,
         replica_poll_ms: cli.replica_poll_ms,
         retention_days: cli.retention_days,
+        retention_keep_errors: cli.retention_keep_errors,
+        retention_keep_annotated: cli.retention_keep_annotated,
         orphan_gc_grace_secs: cli.orphan_gc_grace_secs,
         retired_deletion_grace_secs: cli.retired_deletion_grace_secs,
         max_concurrent_ingests: cli.max_concurrent_ingests,
@@ -97,6 +108,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let engine = Arc::new(Kura::open(cfg).await?);
-    kura_engine::server::serve(engine, &cli.listen).await?;
+    if cli.mcp_stdio {
+        kura_engine::mcp::serve_stdio(engine).await?;
+    } else {
+        kura_engine::server::serve(engine, &cli.listen).await?;
+    }
     Ok(())
 }

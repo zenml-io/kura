@@ -20,8 +20,8 @@ use crate::index::{
     fetch_postings_union, lower_like_duckdb, FtsIndex, ALL_TEXT_FIELDS, FIELD_ATTR,
     FIELD_COMPLETION, FIELD_PROMPT, FIELD_TOOL,
 };
-use crate::model::{KuraError, Result};
-use crate::run::{ColsSidecar, RunRef};
+use crate::model::{Annotation, KuraError, Result, SpanId, TraceId};
+use crate::run::{hash_span_id64, ColsSidecar, RoutesSidecar, RunRef};
 use crate::store::RunIo;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -132,6 +132,16 @@ pub(crate) enum Expr {
         op: CmpOp,
         value: f64,
     },
+    /// Late-attached evaluator score filter (`score.correctness:<0.5`).
+    ScoreCmp {
+        key_lower: String,
+        op: CmpOp,
+        value: f64,
+    },
+    /// Late-attached annotation label filter (`label:flagged`).
+    AnnotationLabel(String),
+    /// Matches any span/trace with at least one attached annotation (`has:annotation`).
+    HasAnnotation,
     Not(Box<Expr>),
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -625,6 +635,29 @@ impl Parser {
                             val_lower: lower_like_duckdb(val),
                         });
                     }
+                    other if other.starts_with("score.") && other.len() > 6 => {
+                        let (op, num) = parse_cmp_prefix(val);
+                        let v: f64 = num.parse().map_err(|_| {
+                            KuraError::InvalidInput(format!("invalid score '{val}'"))
+                        })?;
+                        if !v.is_finite() {
+                            return Err(KuraError::InvalidInput(format!("invalid score '{val}'")));
+                        }
+                        return Ok(Expr::ScoreCmp {
+                            key_lower: other[6..].to_string(),
+                            op,
+                            value: v,
+                        });
+                    }
+                    "label" => {
+                        return Ok(Expr::AnnotationLabel(lower_like_duckdb(val)));
+                    }
+                    "has" if val.eq_ignore_ascii_case("annotation")
+                        || val.eq_ignore_ascii_case("annotations")
+                        || val.eq_ignore_ascii_case("score") =>
+                    {
+                        return Ok(Expr::HasAnnotation);
+                    }
                     _ => {}
                 }
             }
@@ -721,9 +754,23 @@ pub(crate) fn run_may_match_time_bounds(expr: &Expr, min_start_ms: i64, max_star
 
 pub(crate) fn expr_needs_cols(expr: &Expr) -> bool {
     match expr {
-        Expr::MetaStr { .. } | Expr::MetaNum { .. } | Expr::MetaCost { .. } => true,
+        Expr::MetaStr { .. }
+        | Expr::MetaNum { .. }
+        | Expr::MetaCost { .. }
+        | Expr::ScoreCmp { .. }
+        | Expr::AnnotationLabel(_)
+        | Expr::HasAnnotation => true,
         Expr::Not(inner) => expr_needs_cols(inner),
         Expr::And(items) | Expr::Or(items) => items.iter().any(expr_needs_cols),
+        _ => false,
+    }
+}
+
+pub(crate) fn expr_needs_annotations(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScoreCmp { .. } | Expr::AnnotationLabel(_) | Expr::HasAnnotation => true,
+        Expr::Not(inner) => expr_needs_annotations(inner),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(expr_needs_annotations),
         _ => false,
     }
 }
@@ -1052,13 +1099,73 @@ fn eval_meta_cost(cols: &ColsSidecar, op: CmpOp, value: f64) -> RoaringBitmap {
     bm
 }
 
-/// Evaluate `expr` over one run using FTS v3 bitmaps and `ColsSidecar`, returning exact
-/// `(surely, maybe)` row bitmaps with zero Parquet reads.
+fn eval_annotation_predicate(
+    routes: Option<&RoutesSidecar>,
+    cols: Option<&ColsSidecar>,
+    annotations: &[Annotation],
+    pred: impl Fn(&Annotation) -> bool,
+) -> RoaringBitmap {
+    let mut bm = RoaringBitmap::new();
+    let Some(routes) = routes else {
+        return bm;
+    };
+    let mut trace_wide: HashSet<TraceId> = HashSet::new();
+    let mut span_specific: std::collections::HashMap<TraceId, HashSet<u64>> =
+        std::collections::HashMap::new();
+    for a in annotations {
+        if !pred(a) {
+            continue;
+        }
+        let Ok(tid) = TraceId::parse(&a.trace_id) else {
+            continue;
+        };
+        if let Some(ref sid_str) = a.span_id {
+            if let Ok(sid) = SpanId::parse(sid_str) {
+                span_specific
+                    .entry(tid)
+                    .or_default()
+                    .insert(hash_span_id64(sid));
+                continue;
+            }
+        }
+        trace_wide.insert(tid);
+    }
+    for tid in &trace_wide {
+        if let Ok(pos) = routes.traces.binary_search_by_key(tid, |(t, _)| *t) {
+            for &(lo, hi) in &routes.traces[pos].1 {
+                for ord in lo..hi {
+                    bm.insert(ord);
+                }
+            }
+        }
+    }
+    if let Some(cols) = cols {
+        for (tid, hashes) in &span_specific {
+            if let Ok(pos) = routes.traces.binary_search_by_key(tid, |(t, _)| *t) {
+                for &(lo, hi) in &routes.traces[pos].1 {
+                    for ord in lo..hi {
+                        if let Some(&sh) = cols.span_hash.get(ord as usize) {
+                            if hashes.contains(&sh) {
+                                bm.insert(ord);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bm
+}
+
+/// Evaluate `expr` over one run using FTS v3 bitmaps, `ColsSidecar`, and optional annotations,
+/// returning exact `(surely, maybe)` row bitmaps with zero Parquet reads.
 pub(crate) async fn eval_expr_in_run(
     io: &RunIo,
     run: &RunRef,
     fts: &FtsIndex,
     cols: Option<&ColsSidecar>,
+    routes: Option<&RoutesSidecar>,
+    annotations: &[Annotation],
     expr: &Expr,
 ) -> Result<EvalBits> {
     Box::pin(async move {
@@ -1227,8 +1334,56 @@ pub(crate) async fn eval_expr_in_run(
                     maybe: RoaringBitmap::new(),
                 })
             }
+            Expr::ScoreCmp {
+                key_lower,
+                op,
+                value,
+            } => {
+                let target = *value;
+                let cmp = *op;
+                let bm = eval_annotation_predicate(routes, cols, annotations, |a| {
+                    if !a.key.eq_ignore_ascii_case(key_lower) {
+                        return false;
+                    }
+                    let Some(s) = a.score else {
+                        return false;
+                    };
+                    match cmp {
+                        CmpOp::Eq => (s - target).abs() < 1e-9,
+                        CmpOp::Gt => s > target,
+                        CmpOp::Gte => s >= target,
+                        CmpOp::Lt => s < target,
+                        CmpOp::Lte => s <= target,
+                    }
+                });
+                Ok(EvalBits {
+                    resolved: ResolvedExpr::Exact(bm.clone()),
+                    surely: bm,
+                    maybe: RoaringBitmap::new(),
+                })
+            }
+            Expr::AnnotationLabel(lbl) => {
+                let bm = eval_annotation_predicate(routes, cols, annotations, |a| {
+                    a.label
+                        .as_deref()
+                        .map_or(false, |v| lower_like_duckdb(v) == *lbl)
+                });
+                Ok(EvalBits {
+                    resolved: ResolvedExpr::Exact(bm.clone()),
+                    surely: bm,
+                    maybe: RoaringBitmap::new(),
+                })
+            }
+            Expr::HasAnnotation => {
+                let bm = eval_annotation_predicate(routes, cols, annotations, |_| true);
+                Ok(EvalBits {
+                    resolved: ResolvedExpr::Exact(bm.clone()),
+                    surely: bm,
+                    maybe: RoaringBitmap::new(),
+                })
+            }
             Expr::Not(inner) => {
-                let sub = eval_expr_in_run(io, run, fts, cols, inner).await?;
+                let sub = eval_expr_in_run(io, run, fts, cols, routes, annotations, inner).await?;
                 let mut surely = universe_bitmap(row_count);
                 surely -= &sub.surely;
                 surely -= &sub.maybe;
@@ -1248,7 +1403,9 @@ pub(crate) async fn eval_expr_in_run(
                 let mut maybe = RoaringBitmap::new();
                 let mut resolved_items = Vec::with_capacity(items.len());
                 for idx in order {
-                    let sub = eval_expr_in_run(io, run, fts, cols, &items[idx]).await?;
+                    let sub =
+                        eval_expr_in_run(io, run, fts, cols, routes, annotations, &items[idx])
+                            .await?;
                     let cur_all = &surely | &maybe;
                     let sub_all = &sub.surely | &sub.maybe;
                     let next_surely = &surely & &sub.surely;
@@ -1272,7 +1429,8 @@ pub(crate) async fn eval_expr_in_run(
                 let mut maybe = RoaringBitmap::new();
                 let mut resolved_items = Vec::with_capacity(items.len());
                 for item in items {
-                    let sub = eval_expr_in_run(io, run, fts, cols, item).await?;
+                    let sub =
+                        eval_expr_in_run(io, run, fts, cols, routes, annotations, item).await?;
                     surely |= &sub.surely;
                     maybe |= &sub.maybe;
                     resolved_items.push(sub.resolved);

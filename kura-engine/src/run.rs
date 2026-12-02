@@ -38,8 +38,9 @@ const MAX_ROW_GROUP_ROWS: usize = 2_048;
 const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
-/// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` + format version 1).
+/// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns).
 const COLS_V1_MAGIC: &[u8; 8] = b"KRCL\x00\x01\x00\x00";
+const COLS_V2_MAGIC: &[u8; 8] = b"KRCL\x00\x02\x00\x00";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Extent {
@@ -109,6 +110,24 @@ impl RunRef {
         } else {
             self.parquet.len
         }
+    }
+
+    pub(crate) fn may_contain_trace(&self, trace_id: TraceId) -> bool {
+        self.min_trace_id <= trace_id
+            && trace_id <= self.max_trace_id
+            && self
+                .trace_bloom
+                .as_ref()
+                .is_none_or(|b| b.might_contain_bytes(&trace_id.0.to_be_bytes()))
+    }
+
+    pub(crate) fn may_contain_thread(&self, thread_id: &str) -> bool {
+        self.min_thread_id.as_str() <= thread_id
+            && thread_id <= self.max_thread_id.as_str()
+            && self
+                .thread_bloom
+                .as_ref()
+                .is_none_or(|b| b.might_contain_bytes(thread_id.as_bytes()))
     }
 }
 
@@ -287,8 +306,34 @@ pub(crate) struct FilterSidecar {
 }
 
 /// Row-aligned narrow metadata & content-hash sidecar (`KRCL` v1).
-/// Powers fast combined text + metadata queries (`agent:`, `model:`, `duration:>30s`, `cost:>0.05`)
-/// with zero Parquet reads and captures content hashes at ingest for trajectory/loop analysis.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LegacyColsSidecarV1 {
+    pub agent_dict: Vec<String>,
+    pub status_dict: Vec<String>,
+    pub model_dict: Vec<String>,
+    pub provider_dict: Vec<String>,
+    pub tool_dict: Vec<String>,
+    pub span_type_dict: Vec<String>,
+    pub name_dict: Vec<String>,
+    pub agent_ids: Vec<u16>,
+    pub status_ids: Vec<u16>,
+    pub model_ids: Vec<u16>,
+    pub provider_ids: Vec<u16>,
+    pub tool_ids: Vec<u16>,
+    pub span_type_ids: Vec<u16>,
+    pub name_ids: Vec<u32>,
+    pub start_time_ms: Vec<i64>,
+    pub duration_ms: Vec<i64>,
+    pub input_tokens: Vec<i32>,
+    pub output_tokens: Vec<i32>,
+    pub cost_usd: Vec<f64>,
+    pub tool_io_hash: Vec<u64>,
+    pub prompt_hash: Vec<u64>,
+}
+
+/// Powers fast combined text + metadata queries (`agent:`, `model:`, `duration:>30s`, `cost:>0.05`),
+/// tree-aware queries (`root`/`child`/`depth`/`handoff`), loop/stuck-agent trajectory patterns,
+/// and thread frustration queries with zero Parquet reads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ColsSidecar {
     pub agent_dict: Vec<String>,
@@ -314,9 +359,24 @@ pub(crate) struct ColsSidecar {
     pub tool_io_hash: Vec<u64>,
     /// 64-bit blake3 prefix hash of `prompt` (`0` if None) for repeat-question detection.
     pub prompt_hash: Vec<u64>,
+    /// Non-zero 64-bit blake3 hash of `span_id` for zero-Parquet tree reconstruction.
+    pub span_hash: Vec<u64>,
+    /// Non-zero 64-bit blake3 hash of `parent_span_id`, or `0` for root spans (`parent_span_id IS NULL`).
+    pub parent_hash: Vec<u64>,
+    /// Conversation turn index for ordered multi-turn session/frustration analysis.
+    pub turn_index: Vec<i32>,
+    #[serde(skip)]
+    pub has_tree_cols: bool,
 }
 
-fn hash_opt_text64(opt: Option<&str>) -> u64 {
+pub(crate) fn hash_span_id64(id: SpanId) -> u64 {
+    let digest = blake3::hash(&id.0.to_be_bytes());
+    let h = u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap());
+    // Reserve 0 exclusively for `parent_span_id == None` (root span).
+    if h == 0 { 1 } else { h }
+}
+
+pub(crate) fn hash_opt_text64(opt: Option<&str>) -> u64 {
     let Some(s) = opt else {
         return 0;
     };
@@ -372,6 +432,9 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
     let mut cost_usd = Vec::with_capacity(n);
     let mut tool_io_hash = Vec::with_capacity(n);
     let mut prompt_hash = Vec::with_capacity(n);
+    let mut span_hash = Vec::with_capacity(n);
+    let mut parent_hash = Vec::with_capacity(n);
+    let mut turn_index = Vec::with_capacity(n);
 
     for s in spans {
         agent_ids.push(intern_u16(&mut agent_map, &mut agent_dict, &s.agent)?);
@@ -410,6 +473,9 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
         cost_usd.push(s.cost_usd);
         tool_io_hash.push(hash_opt_text64(s.tool_io_text.as_deref()));
         prompt_hash.push(hash_opt_text64(s.prompt.as_deref()));
+        span_hash.push(hash_span_id64(s.span_id));
+        parent_hash.push(s.parent_span_id.map_or(0, hash_span_id64));
+        turn_index.push(s.turn_index);
     }
 
     let cols = ColsSidecar {
@@ -434,11 +500,15 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
         cost_usd,
         tool_io_hash,
         prompt_hash,
+        span_hash,
+        parent_hash,
+        turn_index,
+        has_tree_cols: true,
     };
     let payload = bincode::serialize(&cols)
         .map_err(|e| KuraError::Internal(format!("cols bincode: {e}")))?;
-    let mut framed = Vec::with_capacity(COLS_V1_MAGIC.len() + payload.len());
-    framed.extend_from_slice(COLS_V1_MAGIC);
+    let mut framed = Vec::with_capacity(COLS_V2_MAGIC.len() + payload.len());
+    framed.extend_from_slice(COLS_V2_MAGIC);
     framed.extend_from_slice(&payload);
     zstd::bulk::compress(&framed, zstd_level)
         .map_err(|e| KuraError::Internal(format!("cols zstd: {e}")))
@@ -447,11 +517,45 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
 pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
     let dec = zstd::stream::decode_all(raw_zstd)
         .map_err(|e| KuraError::CorruptData(format!("cols zstd decode: {e}")))?;
-    let body = dec
-        .strip_prefix(COLS_V1_MAGIC)
-        .ok_or_else(|| KuraError::CorruptData("cols sidecar missing KRCL magic".into()))?;
-    let cols: ColsSidecar = bincode::deserialize(body)
-        .map_err(|e| KuraError::CorruptData(format!("cols bincode decode: {e}")))?;
+    let cols = if let Some(body) = dec.strip_prefix(COLS_V2_MAGIC) {
+        let mut c: ColsSidecar = bincode::deserialize(body)
+            .map_err(|e| KuraError::CorruptData(format!("cols v2 bincode decode: {e}")))?;
+        c.has_tree_cols = true;
+        c
+    } else if let Some(body) = dec.strip_prefix(COLS_V1_MAGIC) {
+        let v1: LegacyColsSidecarV1 = bincode::deserialize(body)
+            .map_err(|e| KuraError::CorruptData(format!("cols v1 bincode decode: {e}")))?;
+        let n = v1.start_time_ms.len();
+        ColsSidecar {
+            agent_dict: v1.agent_dict,
+            status_dict: v1.status_dict,
+            model_dict: v1.model_dict,
+            provider_dict: v1.provider_dict,
+            tool_dict: v1.tool_dict,
+            span_type_dict: v1.span_type_dict,
+            name_dict: v1.name_dict,
+            agent_ids: v1.agent_ids,
+            status_ids: v1.status_ids,
+            model_ids: v1.model_ids,
+            provider_ids: v1.provider_ids,
+            tool_ids: v1.tool_ids,
+            span_type_ids: v1.span_type_ids,
+            name_ids: v1.name_ids,
+            start_time_ms: v1.start_time_ms,
+            duration_ms: v1.duration_ms,
+            input_tokens: v1.input_tokens,
+            output_tokens: v1.output_tokens,
+            cost_usd: v1.cost_usd,
+            tool_io_hash: v1.tool_io_hash,
+            prompt_hash: v1.prompt_hash,
+            span_hash: vec![0; n],
+            parent_hash: vec![0; n],
+            turn_index: vec![0; n],
+            has_tree_cols: false,
+        }
+    } else {
+        return Err(KuraError::CorruptData("cols sidecar missing KRCL magic".into()));
+    };
     let n = cols.start_time_ms.len();
     if cols.agent_ids.len() != n
         || cols.status_ids.len() != n
@@ -464,6 +568,9 @@ pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize
         || cols.input_tokens.len() != n
         || cols.output_tokens.len() != n
         || cols.cost_usd.len() != n
+        || cols.span_hash.len() != n
+        || cols.parent_hash.len() != n
+        || cols.turn_index.len() != n
     {
         return Err(KuraError::CorruptData(
             "cols sidecar column length mismatch".into(),
@@ -632,6 +739,54 @@ fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
     Ok(spans)
 }
 
+/// Encode canonical spans into a standard Parquet byte buffer (shared by `build_run` and `POST /v1/export`).
+pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+    let schema = span_arrow_schema();
+    let mut props_builder = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(zstd_level).unwrap_or_default(),
+        ))
+        .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
+        .set_data_page_size_limit(8 * 1024 * 1024)
+        .set_write_batch_size(1024);
+    for wide_col in ["prompt", "completion", "tool_io_text", "attributes_json"] {
+        let path = ColumnPath::new(vec![wide_col.to_string()]);
+        props_builder = props_builder
+            .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
+            .set_column_dictionary_enabled(path, false);
+    }
+    let props = props_builder.build();
+
+    let mut parquet_buf: Vec<u8> = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut parquet_buf, schema, Some(props))
+        .map_err(|e| KuraError::Internal(format!("parquet writer init: {e}")))?;
+    let mut start_idx = 0;
+    while start_idx < spans.len() {
+        let mut end_idx = start_idx;
+        let mut raw_acc = 0usize;
+        while end_idx < spans.len() && (end_idx - start_idx) < MAX_ROW_GROUP_ROWS {
+            let b = spans[end_idx].approx_raw_bytes();
+            if end_idx > start_idx && raw_acc + b > MAX_ROW_GROUP_RAW_BYTES {
+                break;
+            }
+            raw_acc += b;
+            end_idx += 1;
+        }
+        let batch = spans_to_record_batch(&spans[start_idx..end_idx])?;
+        writer
+            .write(&batch)
+            .map_err(|e| KuraError::Internal(format!("parquet write batch: {e}")))?;
+        writer
+            .flush()
+            .map_err(|e| KuraError::Internal(format!("parquet flush row group: {e}")))?;
+        start_idx = end_idx;
+    }
+    writer
+        .close()
+        .map_err(|e| KuraError::Internal(format!("parquet close: {e}")))?;
+    Ok(parquet_buf)
+}
+
 /// Build one packed immutable run (`parquet | routes | filter | fts`) sorted thread-major.
 pub(crate) fn build_run(
     mut spans: Vec<Span>,
@@ -664,56 +819,8 @@ pub(crate) fn build_run(
     let min_thread_id = spans.first().unwrap().thread_id.0.clone();
     let max_thread_id = spans.last().unwrap().thread_id.0.clone();
 
-    // 1. Write Parquet with bounded row groups and tuned wide-column Zstd settings:
-    //    - Disable min/max stats on wide text columns (we route via sidecars; untruncated stats
-    //      bloat footers by 50+ MB on 200 MB traces!).
-    //    - Disable dictionary fallback and use 8 MiB data pages on wide text so Zstd compresses
-    //      cross-row prompt repetition cleanly instead of flushing 1 MiB per-string pages.
-    let schema = span_arrow_schema();
-    let mut props_builder = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(zstd_level).unwrap_or_default(),
-        ))
-        .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
-        .set_data_page_size_limit(8 * 1024 * 1024)
-        .set_write_batch_size(1024);
-    for wide_col in ["prompt", "completion", "tool_io_text", "attributes_json"] {
-        let path = ColumnPath::new(vec![wide_col.to_string()]);
-        props_builder = props_builder
-            .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
-            .set_column_dictionary_enabled(path, false);
-    }
-    let props = props_builder.build();
-
-    let mut parquet_buf: Vec<u8> = Vec::new();
-    {
-        let mut writer = ArrowWriter::try_new(&mut parquet_buf, schema, Some(props))
-            .map_err(|e| KuraError::Internal(format!("parquet writer init: {e}")))?;
-        let mut start_idx = 0;
-        while start_idx < spans.len() {
-            let mut end_idx = start_idx;
-            let mut raw_acc = 0usize;
-            while end_idx < spans.len() && (end_idx - start_idx) < MAX_ROW_GROUP_ROWS {
-                let b = spans[end_idx].approx_raw_bytes();
-                if end_idx > start_idx && raw_acc + b > MAX_ROW_GROUP_RAW_BYTES {
-                    break;
-                }
-                raw_acc += b;
-                end_idx += 1;
-            }
-            let batch = spans_to_record_batch(&spans[start_idx..end_idx])?;
-            writer
-                .write(&batch)
-                .map_err(|e| KuraError::Internal(format!("parquet write batch: {e}")))?;
-            writer
-                .flush()
-                .map_err(|e| KuraError::Internal(format!("parquet flush row group: {e}")))?;
-            start_idx = end_idx;
-        }
-        writer
-            .close()
-            .map_err(|e| KuraError::Internal(format!("parquet close: {e}")))?;
-    }
+    // 1. Write Parquet with bounded row groups and tuned wide-column Zstd settings.
+    let parquet_buf = encode_spans_parquet(&spans, zstd_level)?;
 
     // 2. Extract exact Parquet footer + per-row-group contiguous byte ranges
     let parquet_bytes = Bytes::from(parquet_buf);

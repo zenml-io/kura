@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
 
-use crate::catalog::Manifest;
+use crate::catalog::{load_all_annotations, Manifest};
 use crate::index::{
     can_use_fast_fts, candidate_rows_for_fragments_async, extract_alnum_fragments,
     lower_like_duckdb, match_substring_rows_and_counts,
@@ -27,9 +27,9 @@ use crate::run::{
     scan_row_group_fts_fallback_uncached, RowGroupRange, RoutesSidecar, RunRef,
 };
 use crate::search::{
-    eval_expr_in_run, expr_needs_cols, expr_requires_v3_fts, expr_verify_columns, parse_query,
-    primary_snippet_needle, row_group_key, run_may_match_time_bounds, validate_group_by,
-    verify_row_resolved,
+    eval_expr_in_run, expr_needs_annotations, expr_needs_cols, expr_requires_v3_fts,
+    expr_verify_columns, parse_query, primary_snippet_needle, row_group_key,
+    run_may_match_time_bounds, validate_group_by, verify_row_resolved,
 };
 use crate::store::RunIo;
 
@@ -819,6 +819,12 @@ pub(crate) async fn execute_complex_search(
 
     let need_cols =
         expr_needs_cols(&expr) || (req.count != SearchCountMode::None && group_by != "agent");
+    let need_annotations = expr_needs_annotations(&expr);
+    let annotations = if need_annotations {
+        load_all_annotations(io, manifest).await?
+    } else {
+        Vec::new()
+    };
     let need_v3_fts = expr_requires_v3_fts(&expr);
     let (need_p, need_c, need_t) = expr_verify_columns(&expr);
     let snippet_needle = primary_snippet_needle(&expr);
@@ -863,18 +869,34 @@ pub(crate) async fn execute_complex_search(
                 "legacy runs require POST /v1/compact before running this search query".into(),
             ));
         }
-        let eval = eval_expr_in_run(io, run, &fts, cols.as_deref(), &expr).await?;
+        let mut cached_routes: Option<Arc<RoutesSidecar>> = if need_annotations {
+            Some(load_routes(io, run).await?)
+        } else {
+            None
+        };
+        let eval = eval_expr_in_run(
+            io,
+            run,
+            &fts,
+            cols.as_deref(),
+            cached_routes.as_deref(),
+            &annotations,
+            &expr,
+        )
+        .await?;
         if eval.surely.is_empty() && eval.maybe.is_empty() {
             continue;
         }
 
         let mut matched: RoaringBitmap = eval.surely;
         let mut unverified_in_run = 0u64;
-        let mut cached_routes: Option<Arc<RoutesSidecar>> = None;
         let mut cached_trace_map: Option<OrdinalTraceMap> = None;
 
         if !eval.maybe.is_empty() {
-            let routes = load_routes(io, run).await?;
+            let routes = match cached_routes.clone() {
+                Some(r) => r,
+                None => load_routes(io, run).await?,
+            };
             match req.count {
                 SearchCountMode::Exact => {
                     // Verify per row group so peak verification memory stays O(1 row group)
