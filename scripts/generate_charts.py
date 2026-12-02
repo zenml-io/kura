@@ -50,7 +50,7 @@ COLD_READ_MB = [
 ]
 
 # Verified 3-run medians on .data/full_1m (1,000,008 spans, 26.72 GB raw, 20 ms S3 RTT).
-# Source: .data/results/scale_1m.json.
+# Source: .data/results/scale_1m_v2.json.
 SCALE_1M_SERIES = [
     ("kura_ram", "Kura Warm RAM (0 S3)", "#0F766E"),
     ("kura_nvme", "Kura NVMe Restart (0 S3)", "#14B8A6"),
@@ -62,19 +62,19 @@ SCALE_1M_SERIES = [
 SCALE_1M_MS = [
     (
         "Trace Load (24 spans)",
-        {"kura_ram": 10.82, "kura_nvme": 15.57, "kura_cold": 72.40, "pq_warm": 59.91, "pq_cold": 251.62},
+        {"kura_ram": 7.26, "kura_nvme": 11.96, "kura_cold": 71.01, "pq_warm": 65.37, "pq_cold": 288.01},
     ),
     (
         "Metadata Filter (top-50)",
-        {"kura_ram": 0.57, "kura_nvme": 31.18, "kura_cold": 106.18, "pq_warm": 84.07, "pq_cold": 1457.28},
+        {"kura_ram": 0.56, "kura_nvme": 6.38, "kura_cold": 98.12, "pq_warm": 72.64, "pq_cold": 1557.96},
     ),
     (
         "FTS Count by Agent (1M spans)",
-        {"kura_ram": 13.96, "kura_nvme": 307.94, "kura_cold": 496.63, "pq_warm": 3386.76, "pq_cold": 4893.22},
+        {"kura_ram": 1.94, "kura_nvme": 48.37, "kura_cold": 278.34, "pq_warm": 5339.23, "pq_cold": 6346.90},
     ),
     (
         "Thread Reconstruct (118 spans)",
-        {"kura_ram": 30.72, "kura_nvme": 38.39, "kura_cold": 107.27, "pq_warm": 70.99, "pq_cold": 264.50},
+        {"kura_ram": 18.23, "kura_nvme": 24.05, "kura_cold": 75.68, "pq_warm": 77.63, "pq_cold": 292.42},
     ),
 ]
 
@@ -284,7 +284,7 @@ def render_scale_1m_svg() -> str:
         "  </style>",
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
         '  <text x="26" y="31" class="title">At 1,000,000 Spans (26.7 GB raw): Kura vs. Sorted DuckDB Parquet</text>',
-        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 464 MB total on S3</text>',
+        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 462 MB total on S3</text>',
     ]
 
     # Compact legend across 1 clean row
@@ -323,7 +323,7 @@ def render_scale_1m_svg() -> str:
 
     lines.append('  <rect x="26" y="418" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        '  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M ingest + compaction peak RSS: 1.59 GB (on 26.7 GB raw) · Query RSS: 68–106 MB (DuckDB: 1.5–2.0 GB) · NVMe restart: 0 S3 calls</text>'
+        '  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 462 MB on S3 (58× smaller than raw) · Query RSS: 93–131 MB (DuckDB: 1.5–1.7 GB) · Concurrent load: 943 QPS (0 errors)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

@@ -14,10 +14,10 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 **What Kura does instead:** Kura combines the best half of each. It stores your traces in standard compressed Parquet on S3 (tiny bills — **22 MB** at 50k spans, **464 MB** for 1M spans / 26.7 GB raw), packs three tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
 - **28× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
-- **10–243× faster full-text search than DuckDB** at 1M spans (14 ms warm RAM / 497 ms cold vs. 3.4–4.9 s).
-- **Zero S3 calls after a container restart** when local NVMe caching is enabled (16–38 ms post-restart).
-- **Bounded memory at scale:** ingests and auto-compacts **1,000,008 spans (26.7 GB raw)** in **1.59 GB peak RAM**, with **68–106 MB** query memory.
-- **Crash-safe and OTLP-native:** survives dropped S3 writes and `SIGKILL` crashes with zero ghost data, and accepts both binary OTLP/protobuf and OTLP/JSON out of the box.
+- **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
+- **Zero S3 calls after a container restart** when local NVMe caching is enabled (**6–48 ms** post-restart across all 4 queries at 1M spans).
+- **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
+- **Production-ready ops:** stateless `--read-only` replicas (ETag polling, zero Postgres), `--retention-days` TTL + orphan GC, Prometheus `/metrics`, graceful `SIGTERM` shutdown, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
 
 ---
 
@@ -33,7 +33,7 @@ All numbers below use a frozen synthetic AI agent workload (multi-turn threads, 
 
 ### 2. Scaling to 1,000,000 spans (26.7 GB raw)
 
-At 20× the data (1,000,008 spans), DuckDB's linear prompt search slows to **3.4–4.9 seconds** and needs **1.5–2.0 GB RAM** per query. Kura auto-compacts in bounded 55k-span batches (**1.59 GB peak RAM**), prunes runs with per-run Bloom filters, and serves warm NVMe restarts with **0 S3 requests**.
+At 20× the data (1,000,008 spans, 462 MB on S3), DuckDB's linear prompt search slows to **5.3–6.3 seconds** and needs **1.5–1.7 GB RAM** per query. Kura lazily decodes matching FTS postings in parallel (**1.94 ms** warm RAM, **48 ms** NVMe restart, **278 ms** cold S3), prunes runs with per-run Bloom filters (**71–76 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
 
 ![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
 
@@ -41,11 +41,12 @@ At 20× the data (1,000,008 spans), DuckDB's linear prompt search slows to **3.4
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
 | :--- | :---: | :---: | :---: | :---: |
-| **Storage on S3** (50k / 1M spans) | **22.4 MB / 464 MB** | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
-| **Cold trace load** (50k / 1M) | **61 ms / 72 ms** | 166 ms / 252 ms | 159 ms / — | 2,199 ms / — |
-| **Warm keyword search** (50k / 1M) | **0.9 ms / 14 ms** | 222 ms / 3,387 ms | 868 ms / — | 4.2 ms / — |
-| **Post-restart NVMe trace load (1M)** | **15.6 ms (0 S3 calls)** | 59.9 ms (27 HEADs) | — | — |
-| **OTLP/protobuf + `tool_io_text`** | **Yes (51 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
+| **Storage on S3** (50k / 1M spans) | **22.4 MB / 462 MB** | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
+| **Cold trace load** (50k / 1M) | **61 ms / 71 ms** | 166 ms / 288 ms | 159 ms / — | 2,199 ms / — |
+| **Warm keyword search** (50k / 1M) | **0.9 ms / 1.94 ms** | 222 ms / 5,339 ms | 868 ms / — | 4.2 ms / — |
+| **Post-restart NVMe (1M, 0 S3 calls)** | **6–48 ms** | 65–5,339 ms (27 HEADs) | — | — |
+| **Concurrent mixed load (16 clients + live OTLP)** | **943 QPS (`p99 63 ms`, 0 err)** | — | — | — |
+| **OTLP/protobuf (`gzip`) + `tool_io_text`** | **Yes (51 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
 | **Extra database needed** | **None (S3 only)** | None | None | Postgres |
 | **Fault & `SIGKILL` recovery** | **Pass (3/3, 0 ms gap)** | N/A | N/A | 1s empty-read bug |
 
@@ -118,4 +119,7 @@ uv run kura-bench run-kura --dataset-dir .data/medium --results .data/results/ku
 
 # 1,000,000-span scale benchmark (Kura Cold S3 + NVMe Restart + Warm RAM vs DuckDB Parquet)
 uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/scale_1m.json --preset full --iterations 3 --s3-latency-ms 20.0
+
+# Concurrent multi-client QPS + live OTLP + read-only replica + /metrics + SIGTERM benchmark
+uv run kura-bench run-load --dataset-dir .data/medium --results .data/results/concurrent_load.json --duration-s 10.0 --s3-latency-ms 20.0
 ```
