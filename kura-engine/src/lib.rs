@@ -1,0 +1,23 @@
+//! Kura — S3-backed storage and query engine for AI agent traces.
+//!
+//! Public API surface is intentionally narrow and deep: callers interact with [`Kura`],
+//! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
+//! or manifest internals.
+
+mod catalog;
+mod engine;
+mod index;
+mod model;
+mod query;
+mod run;
+pub mod server;
+mod store;
+mod wire;
+
+pub use engine::{CompactReport, Config, EngineStats, Kura};
+pub use model::{
+    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanBatch,
+    SpanId, ThreadId, TraceId,
+};
+pub use store::S3Config;
+pub use wire::{decode_json_batch, decode_otlp_json, decode_otlp_protobuf};

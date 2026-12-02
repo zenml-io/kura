@@ -1,0 +1,257 @@
+//! Exact-substring full-text search sidecar: `fst::Map` + `roaring::RoaringBitmap` + `agent` vector.
+//!
+//! Matches DuckDB `contains(lower(coalesce(prompt,'')), needle) OR ... GROUP BY agent` with
+//! zero Parquet payload reads on alphanumeric needles (<= 64 bytes), and cleanly signals
+//! exact fallback for non-alphanumeric or >64-byte needles so parity never drifts.
+
+use std::collections::BTreeMap;
+
+use fst::{Map, MapBuilder, Streamer};
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{AgentCount, KuraError, Result, Span};
+
+const MAX_WINDOW_BYTES: usize = 128;
+const WINDOW_STEP_BYTES: usize = 65; // 63-byte overlap guarantees every <=64-byte substring fits in a window
+const MAX_FAST_NEEDLE_BYTES: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+struct FtsWire {
+    fst_bytes: Vec<u8>,
+    postings: Vec<Vec<u8>>,
+    agent_dict: Vec<String>,
+    row_agents: Vec<u16>,
+}
+
+pub(crate) struct FtsIndex {
+    terms: Map<Vec<u8>>,
+    postings: Vec<RoaringBitmap>,
+    agent_dict: Vec<String>,
+    row_agents: Vec<u16>,
+}
+
+fn index_text_tokens(text: &str, row_ord: u32, map: &mut BTreeMap<String, RoaringBitmap>) {
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i > start {
+            let tok = &lower[start..i];
+            if tok.len() <= MAX_WINDOW_BYTES {
+                map.entry(tok.to_string()).or_default().insert(row_ord);
+            } else {
+                // Overlapping 128-byte windows guarantee any <=64-byte substring matches intact.
+                let mut pos = 0;
+                while pos < tok.len() {
+                    let end = (pos + MAX_WINDOW_BYTES).min(tok.len());
+                    map.entry(tok[pos..end].to_string())
+                        .or_default()
+                        .insert(row_ord);
+                    if end == tok.len() {
+                        break;
+                    }
+                    pos += WINDOW_STEP_BYTES;
+                }
+            }
+        }
+    }
+}
+
+/// Build and Zstd-compress the FTS sidecar from spans in their exact physical row order.
+pub(crate) fn build_fts_bytes(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+    let mut term_postings: BTreeMap<String, RoaringBitmap> = BTreeMap::new();
+    let mut agent_to_id: BTreeMap<String, u16> = BTreeMap::new();
+    let mut agent_dict: Vec<String> = Vec::new();
+    let mut row_agents: Vec<u16> = Vec::with_capacity(spans.len());
+
+    for (idx, span) in spans.iter().enumerate() {
+        let row_ord = idx as u32;
+        let agent_id = match agent_to_id.get(&span.agent) {
+            Some(&id) => id,
+            None => {
+                let id = agent_dict.len() as u16;
+                agent_dict.push(span.agent.clone());
+                agent_to_id.insert(span.agent.clone(), id);
+                id
+            }
+        };
+        row_agents.push(agent_id);
+
+        if let Some(p) = span.prompt.as_deref() {
+            index_text_tokens(p, row_ord, &mut term_postings);
+        }
+        if let Some(c) = span.completion.as_deref() {
+            index_text_tokens(c, row_ord, &mut term_postings);
+        }
+        if let Some(t) = span.tool_io_text.as_deref() {
+            index_text_tokens(t, row_ord, &mut term_postings);
+        }
+    }
+
+    let mut fst_builder = MapBuilder::memory();
+    let mut postings: Vec<Vec<u8>> = Vec::with_capacity(term_postings.len());
+    for (idx, (term, bm)) in term_postings.into_iter().enumerate() {
+        fst_builder
+            .insert(term.as_bytes(), idx as u64)
+            .map_err(|e| KuraError::Internal(format!("fst insert: {e}")))?;
+        let mut buf = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut buf)
+            .map_err(|e| KuraError::Internal(format!("roaring serialize: {e}")))?;
+        postings.push(buf);
+    }
+    let fst_bytes = fst_builder
+        .into_inner()
+        .map_err(|e| KuraError::Internal(format!("fst finish: {e}")))?;
+
+    let wire = FtsWire {
+        fst_bytes,
+        postings,
+        agent_dict,
+        row_agents,
+    };
+    let raw = bincode::serialize(&wire)
+        .map_err(|e| KuraError::Internal(format!("fts bincode encode: {e}")))?;
+    zstd::bulk::compress(&raw, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("fts zstd compress: {e}")))
+}
+
+pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
+    let raw = zstd::stream::decode_all(compressed)
+        .map_err(|e| KuraError::CorruptData(format!("fts zstd decode: {e}")))?;
+    let wire: FtsWire = bincode::deserialize(&raw)
+        .map_err(|e| KuraError::CorruptData(format!("fts bincode decode: {e}")))?;
+    let terms = Map::new(wire.fst_bytes)
+        .map_err(|e| KuraError::CorruptData(format!("fst open: {e}")))?;
+    let mut postings = Vec::with_capacity(wire.postings.len());
+    for p in wire.postings {
+        let bm = RoaringBitmap::deserialize_from(p.as_slice())
+            .map_err(|e| KuraError::CorruptData(format!("roaring decode: {e}")))?;
+        postings.push(bm);
+    }
+    Ok(FtsIndex {
+        terms,
+        postings,
+        agent_dict: wire.agent_dict,
+        row_agents: wire.row_agents,
+    })
+}
+
+pub(crate) fn can_use_fast_fts(needle: &str) -> bool {
+    !needle.is_empty()
+        && needle.len() <= MAX_FAST_NEEDLE_BYTES
+        && needle.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+impl FtsIndex {
+    /// Exact substring match count grouped by agent for any ASCII alphanumeric needle <= 64 bytes.
+    /// Returns `None` if the needle requires fallback projected scanning.
+    pub(crate) fn count_by_agent(&self, needle: &str) -> Option<Vec<AgentCount>> {
+        if !can_use_fast_fts(needle) {
+            return None;
+        }
+        let needle_lower = needle.to_ascii_lowercase();
+        let needle_bytes = needle_lower.as_bytes();
+
+        let mut matched = RoaringBitmap::new();
+        let mut stream = self.terms.stream();
+        while let Some((term_bytes, posting_idx)) = stream.next() {
+            if contains_bytes(term_bytes, needle_bytes) {
+                if let Some(bm) = self.postings.get(posting_idx as usize) {
+                    matched |= bm;
+                }
+            }
+        }
+
+        let mut counts = vec![0u64; self.agent_dict.len()];
+        for row_ord in matched.iter() {
+            if let Some(&agent_id) = self.row_agents.get(row_ord as usize) {
+                counts[agent_id as usize] += 1;
+            }
+        }
+
+        let mut out = Vec::new();
+        for (idx, count) in counts.into_iter().enumerate() {
+            if count > 0 {
+                out.push(AgentCount {
+                    agent: self.agent_dict[idx].clone(),
+                    match_count: count,
+                });
+            }
+        }
+        Some(out)
+    }
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{SpanId, ThreadId, TraceId};
+
+    fn dummy_span(agent: &str, prompt: Option<&str>, tool: Option<&str>) -> Span {
+        Span {
+            trace_id: TraceId(1),
+            span_id: SpanId(1),
+            parent_span_id: None,
+            thread_id: ThreadId("t1".into()),
+            turn_index: 0,
+            agent: agent.into(),
+            name: "llm.chat".into(),
+            span_type: "llm".into(),
+            status: "ok".into(),
+            model: None,
+            provider: None,
+            tool_name: None,
+            start_time_ms: 100,
+            end_time_ms: 200,
+            arrival_time_ms: 200,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            prompt: prompt.map(str::to_string),
+            completion: None,
+            tool_io_text: tool.map(str::to_string),
+            attributes_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn exact_substring_and_multi_field_dedup() {
+        let spans = vec![
+            // Matches in BOTH prompt and tool_io_text -> must count ONCE!
+            dummy_span("a1", Some("prefix ErrWatchdogX suffix"), Some("also errwatchdogx")),
+            // Substring inside a longer token -> must match!
+            dummy_span("a2", Some("fooerrwatchdogxbar"), None),
+            // Inside a >200-byte unbroken alphanumeric token -> must match via sliding window!
+            dummy_span("a2", Some(&format!("{}errwatchdogx{}", "a".repeat(150), "b".repeat(150))), None),
+            // No match
+            dummy_span("a1", Some("nothing here"), None),
+        ];
+        let raw = build_fts_bytes(&spans, 3).unwrap();
+        let idx = decode_fts_bytes(&raw).unwrap();
+        let mut res = idx.count_by_agent("errwatchdogx").unwrap();
+        res.sort_by(|a, b| a.agent.cmp(&b.agent));
+        assert_eq!(
+            res,
+            vec![
+                AgentCount { agent: "a1".into(), match_count: 1 },
+                AgentCount { agent: "a2".into(), match_count: 2 },
+            ]
+        );
+    }
+}

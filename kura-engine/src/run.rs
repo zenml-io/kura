@@ -1,0 +1,747 @@
+//! Unified packed immutable run (`runs/{run_id}.krun`):
+//!   [ parquet_bytes | routes_bytes | filter_bytes | fts_bytes ]
+//!
+//! Both fresh WAL ingests and compacted runs use this exact layout and reader path.
+//! Each Parquet row group is fetched on demand via a single S3 range GET using the
+//! pre-recorded byte range and Parquet footer stored inside `routes`.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, Float64Array, Int32Array, Int64Array, LargeStringArray, StringArray,
+};
+use arrow::record_batch::RecordBatch;
+use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{ChunkReader, Length};
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use crate::index::{build_fts_bytes, decode_fts_bytes, FtsIndex};
+use crate::model::{
+    span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
+    TraceId,
+};
+use crate::store::RunIo;
+
+const MAX_ROW_GROUP_ROWS: usize = 2_048;
+const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Extent {
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum RunKind {
+    Wal,
+    Compacted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RunRef {
+    pub id: String,
+    pub object_key: String,
+    pub kind: RunKind,
+    pub row_count: u32,
+    pub min_start_ms: i64,
+    pub max_start_ms: i64,
+    pub min_trace_id: TraceId,
+    pub max_trace_id: TraceId,
+    pub min_thread_id: String,
+    pub max_thread_id: String,
+    pub parquet: Extent,
+    pub routes: Extent,
+    pub filter: Extent,
+    pub fts: Extent,
+    pub object_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RowGroupRange {
+    pub rg_index: usize,
+    pub row_start: u32,
+    pub row_end: u32,
+    pub byte_offset: u64,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RoutesSidecar {
+    /// Sorted by TraceId for O(log N) lookup; each entry lists [start, end) row ordinal intervals.
+    pub traces: Vec<(TraceId, Vec<(u32, u32)>)>,
+    /// Sorted by ThreadId for O(log N) lookup; contiguous in thread-major sort order.
+    pub threads: Vec<(String, u32, u32)>,
+    pub row_groups: Vec<RowGroupRange>,
+    pub parquet_len: u64,
+    pub parquet_footer_offset: u64,
+    pub parquet_footer_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CompactFilterRow {
+    pub start_time_ms: i64,
+    pub span_id: u128,
+    pub trace_id: u128,
+    pub name_idx: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FilterGroup {
+    pub agent: String,
+    pub status: String,
+    pub min_start_ms: i64,
+    pub max_start_ms: i64,
+    /// Pre-sorted by (start_time_ms DESC, span_id ASC).
+    pub rows: Vec<CompactFilterRow>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FilterSidecar {
+    pub name_dict: Vec<String>,
+    pub groups: Vec<FilterGroup>,
+}
+
+pub(crate) struct BuiltRun {
+    pub run_ref: RunRef,
+    pub object_bytes: Bytes,
+}
+
+fn spans_to_record_batch(spans: &[Span]) -> Result<RecordBatch> {
+    let schema = span_arrow_schema();
+    let trace_ids: Vec<String> = spans.iter().map(|s| s.trace_id.to_ulid_string()).collect();
+    let span_ids: Vec<String> = spans.iter().map(|s| s.span_id.to_ulid_string()).collect();
+    let parent_ids: Vec<Option<String>> = spans
+        .iter()
+        .map(|s| s.parent_span_id.map(SpanId::to_ulid_string))
+        .collect();
+    let thread_ids: Vec<&str> = spans.iter().map(|s| s.thread_id.0.as_str()).collect();
+    let turn_indices: Vec<i32> = spans.iter().map(|s| s.turn_index).collect();
+    let agents: Vec<&str> = spans.iter().map(|s| s.agent.as_str()).collect();
+    let names: Vec<&str> = spans.iter().map(|s| s.name.as_str()).collect();
+    let span_types: Vec<&str> = spans.iter().map(|s| s.span_type.as_str()).collect();
+    let statuses: Vec<&str> = spans.iter().map(|s| s.status.as_str()).collect();
+    let models: Vec<Option<&str>> = spans.iter().map(|s| s.model.as_deref()).collect();
+    let providers: Vec<Option<&str>> = spans.iter().map(|s| s.provider.as_deref()).collect();
+    let tool_names: Vec<Option<&str>> = spans.iter().map(|s| s.tool_name.as_deref()).collect();
+    let start_ms: Vec<i64> = spans.iter().map(|s| s.start_time_ms).collect();
+    let end_ms: Vec<i64> = spans.iter().map(|s| s.end_time_ms).collect();
+    let arrival_ms: Vec<i64> = spans.iter().map(|s| s.arrival_time_ms).collect();
+    let in_toks: Vec<i32> = spans.iter().map(|s| s.input_tokens).collect();
+    let out_toks: Vec<i32> = spans.iter().map(|s| s.output_tokens).collect();
+    let costs: Vec<f64> = spans.iter().map(|s| s.cost_usd).collect();
+    let prompts: Vec<Option<&str>> = spans.iter().map(|s| s.prompt.as_deref()).collect();
+    let completions: Vec<Option<&str>> = spans.iter().map(|s| s.completion.as_deref()).collect();
+    let tool_ios: Vec<Option<&str>> = spans.iter().map(|s| s.tool_io_text.as_deref()).collect();
+    let attrs: Vec<&str> = spans.iter().map(|s| s.attributes_json.as_str()).collect();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(trace_ids)),
+            Arc::new(StringArray::from(span_ids)),
+            Arc::new(StringArray::from(parent_ids)),
+            Arc::new(StringArray::from(thread_ids)),
+            Arc::new(Int32Array::from(turn_indices)),
+            Arc::new(StringArray::from(agents)),
+            Arc::new(StringArray::from(names)),
+            Arc::new(StringArray::from(span_types)),
+            Arc::new(StringArray::from(statuses)),
+            Arc::new(StringArray::from(models)),
+            Arc::new(StringArray::from(providers)),
+            Arc::new(StringArray::from(tool_names)),
+            Arc::new(Int64Array::from(start_ms)),
+            Arc::new(Int64Array::from(end_ms)),
+            Arc::new(Int64Array::from(arrival_ms)),
+            Arc::new(Int32Array::from(in_toks)),
+            Arc::new(Int32Array::from(out_toks)),
+            Arc::new(Float64Array::from(costs)),
+            Arc::new(LargeStringArray::from(prompts)),
+            Arc::new(LargeStringArray::from(completions)),
+            Arc::new(LargeStringArray::from(tool_ios)),
+            Arc::new(LargeStringArray::from(attrs)),
+        ],
+    )
+    .map_err(|e| KuraError::Internal(format!("arrow RecordBatch build: {e}")))
+}
+
+fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
+    let n = batch.num_rows();
+    let col_str = |idx: usize| -> &StringArray {
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray column")
+    };
+    let col_lstr = |idx: usize| -> &LargeStringArray {
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("LargeStringArray column")
+    };
+    let col_i32 = |idx: usize| -> &Int32Array {
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("Int32Array column")
+    };
+    let col_i64 = |idx: usize| -> &Int64Array {
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array column")
+    };
+    let col_f64 = |idx: usize| -> &Float64Array {
+        batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("Float64Array column")
+    };
+
+    let c_trace = col_str(0);
+    let c_span = col_str(1);
+    let c_parent = col_str(2);
+    let c_thread = col_str(3);
+    let c_turn = col_i32(4);
+    let c_agent = col_str(5);
+    let c_name = col_str(6);
+    let c_stype = col_str(7);
+    let c_status = col_str(8);
+    let c_model = col_str(9);
+    let c_prov = col_str(10);
+    let c_tool = col_str(11);
+    let c_start = col_i64(12);
+    let c_end = col_i64(13);
+    let c_arr = col_i64(14);
+    let c_in = col_i32(15);
+    let c_out = col_i32(16);
+    let c_cost = col_f64(17);
+    let c_prompt = col_lstr(18);
+    let c_comp = col_lstr(19);
+    let c_tio = col_lstr(20);
+    let c_attrs = col_lstr(21);
+
+    let mut spans = Vec::with_capacity(n);
+    for i in 0..n {
+        let parent_span_id = if c_parent.is_null(i) {
+            None
+        } else {
+            Some(SpanId::parse(c_parent.value(i))?)
+        };
+        spans.push(Span {
+            trace_id: TraceId::parse(c_trace.value(i))?,
+            span_id: SpanId::parse(c_span.value(i))?,
+            parent_span_id,
+            thread_id: ThreadId(c_thread.value(i).to_string()),
+            turn_index: c_turn.value(i),
+            agent: c_agent.value(i).to_string(),
+            name: c_name.value(i).to_string(),
+            span_type: c_stype.value(i).to_string(),
+            status: c_status.value(i).to_string(),
+            model: (!c_model.is_null(i)).then(|| c_model.value(i).to_string()),
+            provider: (!c_prov.is_null(i)).then(|| c_prov.value(i).to_string()),
+            tool_name: (!c_tool.is_null(i)).then(|| c_tool.value(i).to_string()),
+            start_time_ms: c_start.value(i),
+            end_time_ms: c_end.value(i),
+            arrival_time_ms: c_arr.value(i),
+            input_tokens: c_in.value(i),
+            output_tokens: c_out.value(i),
+            cost_usd: c_cost.value(i),
+            prompt: (!c_prompt.is_null(i)).then(|| c_prompt.value(i).to_string()),
+            completion: (!c_comp.is_null(i)).then(|| c_comp.value(i).to_string()),
+            tool_io_text: (!c_tio.is_null(i)).then(|| c_tio.value(i).to_string()),
+            attributes_json: c_attrs.value(i).to_string(),
+        });
+    }
+    Ok(spans)
+}
+
+/// Build one packed immutable run (`parquet | routes | filter | fts`) sorted thread-major.
+pub(crate) fn build_run(
+    mut spans: Vec<Span>,
+    kind: RunKind,
+    object_key_fn: impl FnOnce(&str) -> String,
+    zstd_level: i32,
+) -> Result<BuiltRun> {
+    if spans.is_empty() {
+        return Err(KuraError::InvalidInput("cannot build run from empty spans".into()));
+    }
+
+    // Thread-major physical order: keeps traces & multi-turn threads in 1 contiguous row group.
+    spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
+
+    let run_id = Ulid::new().to_string();
+    let object_key = object_key_fn(&run_id);
+
+    let mut min_start_ms = i64::MAX;
+    let mut max_start_ms = i64::MIN;
+    let mut min_trace_id = TraceId(u128::MAX);
+    let mut max_trace_id = TraceId(0);
+    for s in &spans {
+        min_start_ms = min_start_ms.min(s.start_time_ms);
+        max_start_ms = max_start_ms.max(s.start_time_ms);
+        min_trace_id = min_trace_id.min(s.trace_id);
+        max_trace_id = max_trace_id.max(s.trace_id);
+    }
+    let min_thread_id = spans.first().unwrap().thread_id.0.clone();
+    let max_thread_id = spans.last().unwrap().thread_id.0.clone();
+
+    // 1. Write Parquet with explicit bounded row groups (<= 2048 rows AND <= 32 MiB raw bytes)
+    let schema = span_arrow_schema();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(zstd_level).unwrap_or_default(),
+        ))
+        .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
+        .build();
+
+    let mut parquet_buf: Vec<u8> = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut parquet_buf, schema, Some(props))
+            .map_err(|e| KuraError::Internal(format!("parquet writer init: {e}")))?;
+        let mut start_idx = 0;
+        while start_idx < spans.len() {
+            let mut end_idx = start_idx;
+            let mut raw_acc = 0usize;
+            while end_idx < spans.len() && (end_idx - start_idx) < MAX_ROW_GROUP_ROWS {
+                let b = spans[end_idx].approx_raw_bytes();
+                if end_idx > start_idx && raw_acc + b > MAX_ROW_GROUP_RAW_BYTES {
+                    break;
+                }
+                raw_acc += b;
+                end_idx += 1;
+            }
+            let batch = spans_to_record_batch(&spans[start_idx..end_idx])?;
+            writer
+                .write(&batch)
+                .map_err(|e| KuraError::Internal(format!("parquet write batch: {e}")))?;
+            writer
+                .flush()
+                .map_err(|e| KuraError::Internal(format!("parquet flush row group: {e}")))?;
+            start_idx = end_idx;
+        }
+        writer
+            .close()
+            .map_err(|e| KuraError::Internal(format!("parquet close: {e}")))?;
+    }
+
+    // 2. Extract exact Parquet footer + per-row-group contiguous byte ranges
+    let parquet_bytes = Bytes::from(parquet_buf);
+    let parquet_len = parquet_bytes.len() as u64;
+    if parquet_len < 12 {
+        return Err(KuraError::Internal("parquet output too small".into()));
+    }
+    let footer_len = u32::from_le_bytes(
+        parquet_bytes[parquet_bytes.len() - 8..parquet_bytes.len() - 4]
+            .try_into()
+            .unwrap(),
+    ) as u64;
+    let footer_total = footer_len + 8;
+    let parquet_footer_offset = parquet_len - footer_total;
+    let parquet_footer_bytes = parquet_bytes[parquet_footer_offset as usize..].to_vec();
+
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&parquet_bytes)
+        .map_err(|e| KuraError::Internal(format!("parse written parquet metadata: {e}")))?;
+
+    let mut row_groups = Vec::with_capacity(metadata.num_row_groups());
+    let mut row_cursor = 0u32;
+    for (rg_idx, rg_meta) in metadata.row_groups().iter().enumerate() {
+        let mut min_off = u64::MAX;
+        let mut max_end = 0u64;
+        for col in rg_meta.columns() {
+            let (off, len) = col.byte_range();
+            min_off = min_off.min(off);
+            max_end = max_end.max(off + len);
+        }
+        let rg_rows = rg_meta.num_rows() as u32;
+        row_groups.push(RowGroupRange {
+            rg_index: rg_idx,
+            row_start: row_cursor,
+            row_end: row_cursor + rg_rows,
+            byte_offset: min_off,
+            byte_len: max_end.saturating_sub(min_off),
+        });
+        row_cursor += rg_rows;
+    }
+
+    // 3. Build routes sidecar (trace_id -> row intervals, thread_id -> row interval)
+    let mut trace_map: BTreeMap<TraceId, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut threads: Vec<(String, u32, u32)> = Vec::new();
+    for (idx, s) in spans.iter().enumerate() {
+        let ord = idx as u32;
+        let intervals = trace_map.entry(s.trace_id).or_default();
+        if let Some(last) = intervals.last_mut() {
+            if last.1 == ord {
+                last.1 = ord + 1;
+            } else {
+                intervals.push((ord, ord + 1));
+            }
+        } else {
+            intervals.push((ord, ord + 1));
+        }
+
+        if let Some(last_th) = threads.last_mut() {
+            if last_th.0 == s.thread_id.0 && last_th.2 == ord {
+                last_th.2 = ord + 1;
+            } else {
+                threads.push((s.thread_id.0.clone(), ord, ord + 1));
+            }
+        } else {
+            threads.push((s.thread_id.0.clone(), ord, ord + 1));
+        }
+    }
+    let routes = RoutesSidecar {
+        traces: trace_map.into_iter().collect(),
+        threads,
+        row_groups,
+        parquet_len,
+        parquet_footer_offset,
+        parquet_footer_bytes,
+    };
+    let routes_raw = bincode::serialize(&routes)
+        .map_err(|e| KuraError::Internal(format!("routes bincode: {e}")))?;
+    let routes_bytes = zstd::bulk::compress(&routes_raw, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("routes zstd: {e}")))?;
+
+    // 4. Build covering filter sidecar grouped by (agent, status) sorted (start_ms DESC, span_id ASC)
+    let mut name_to_id: BTreeMap<String, u16> = BTreeMap::new();
+    let mut name_dict: Vec<String> = Vec::new();
+    let mut filter_map: BTreeMap<(String, String), Vec<CompactFilterRow>> = BTreeMap::new();
+    for s in &spans {
+        let name_idx = match name_to_id.get(&s.name) {
+            Some(&id) => id,
+            None => {
+                let id = name_dict.len() as u16;
+                name_dict.push(s.name.clone());
+                name_to_id.insert(s.name.clone(), id);
+                id
+            }
+        };
+        filter_map
+            .entry((s.agent.clone(), s.status.clone()))
+            .or_default()
+            .push(CompactFilterRow {
+                start_time_ms: s.start_time_ms,
+                span_id: s.span_id.0,
+                trace_id: s.trace_id.0,
+                name_idx,
+            });
+    }
+    let mut groups = Vec::with_capacity(filter_map.len());
+    for ((agent, status), mut rows) in filter_map {
+        rows.sort_by(|a, b| b.start_time_ms.cmp(&a.start_time_ms).then(a.span_id.cmp(&b.span_id)));
+        let max_s = rows.first().map_or(i64::MIN, |r| r.start_time_ms);
+        let min_s = rows.last().map_or(i64::MAX, |r| r.start_time_ms);
+        groups.push(FilterGroup {
+            agent,
+            status,
+            min_start_ms: min_s,
+            max_start_ms: max_s,
+            rows,
+        });
+    }
+    let filter_sidecar = FilterSidecar { name_dict, groups };
+    let filter_raw = bincode::serialize(&filter_sidecar)
+        .map_err(|e| KuraError::Internal(format!("filter bincode: {e}")))?;
+    let filter_bytes = zstd::bulk::compress(&filter_raw, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("filter zstd: {e}")))?;
+
+    // 5. Build exact-substring FTS sidecar
+    let fts_bytes = build_fts_bytes(&spans, zstd_level)?;
+
+    // 6. Pack into one immutable object: [parquet | routes | filter | fts]
+    let total_len =
+        parquet_bytes.len() + routes_bytes.len() + filter_bytes.len() + fts_bytes.len();
+    let mut packed = Vec::with_capacity(total_len);
+    let parquet_ext = Extent {
+        offset: 0,
+        len: parquet_bytes.len() as u64,
+    };
+    packed.extend_from_slice(&parquet_bytes);
+
+    let routes_ext = Extent {
+        offset: packed.len() as u64,
+        len: routes_bytes.len() as u64,
+    };
+    packed.extend_from_slice(&routes_bytes);
+
+    let filter_ext = Extent {
+        offset: packed.len() as u64,
+        len: filter_bytes.len() as u64,
+    };
+    packed.extend_from_slice(&filter_bytes);
+
+    let fts_ext = Extent {
+        offset: packed.len() as u64,
+        len: fts_bytes.len() as u64,
+    };
+    packed.extend_from_slice(&fts_bytes);
+
+    let object_bytes = Bytes::from(packed);
+    let run_ref = RunRef {
+        id: run_id,
+        object_key,
+        kind,
+        row_count: spans.len() as u32,
+        min_start_ms,
+        max_start_ms,
+        min_trace_id,
+        max_trace_id,
+        min_thread_id,
+        max_thread_id,
+        parquet: parquet_ext,
+        routes: routes_ext,
+        filter: filter_ext,
+        fts: fts_ext,
+        object_bytes: object_bytes.len() as u64,
+    };
+    Ok(BuiltRun {
+        run_ref,
+        object_bytes,
+    })
+}
+
+/// In-memory `ChunkReader` serving ONE fetched Parquet row group + its cached footer bytes.
+/// Guarantees zero extra S3 GETs or HEADs during Parquet decoding.
+#[derive(Clone)]
+struct SingleRowGroupReader {
+    parquet_len: u64,
+    rg_offset: u64,
+    rg_bytes: Bytes,
+    footer_offset: u64,
+    footer_bytes: Bytes,
+}
+
+impl Length for SingleRowGroupReader {
+    fn len(&self) -> u64 {
+        self.parquet_len
+    }
+}
+
+impl ChunkReader for SingleRowGroupReader {
+    type T = Cursor<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let rg_end = self.rg_offset + self.rg_bytes.len() as u64;
+        if start >= self.rg_offset && start <= rg_end {
+            let s = (start - self.rg_offset) as usize;
+            return Ok(Cursor::new(self.rg_bytes.slice(s..)));
+        }
+        let footer_end = self.footer_offset + self.footer_bytes.len() as u64;
+        if start >= self.footer_offset && start <= footer_end {
+            let s = (start - self.footer_offset) as usize;
+            return Ok(Cursor::new(self.footer_bytes.slice(s..)));
+        }
+        Err(ParquetError::General(format!(
+            "unexpected parquet get_read({start}) outside rg [{0}..{rg_end}) and footer [{1}..{footer_end})",
+            self.rg_offset, self.footer_offset
+        )))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let end = start + length as u64;
+        if start >= self.footer_offset && end <= self.footer_offset + self.footer_bytes.len() as u64
+        {
+            let s = (start - self.footer_offset) as usize;
+            return Ok(self.footer_bytes.slice(s..s + length));
+        }
+        if start >= self.rg_offset && end <= self.rg_offset + self.rg_bytes.len() as u64 {
+            let s = (start - self.rg_offset) as usize;
+            return Ok(self.rg_bytes.slice(s..s + length));
+        }
+        // Parquet reader occasionally reads header magic "PAR1" at offset 0..4
+        if start == 0 && length == 4 {
+            return Ok(Bytes::from_static(b"PAR1"));
+        }
+        Err(ParquetError::General(format!(
+            "unexpected parquet read [{start}..{end}) outside rg [{0}..{1}) and footer [{2}..{3})",
+            self.rg_offset,
+            self.rg_offset + self.rg_bytes.len() as u64,
+            self.footer_offset,
+            self.footer_offset + self.footer_bytes.len() as u64,
+        )))
+    }
+}
+
+pub(crate) async fn load_routes(io: &RunIo, run: &RunRef) -> Result<RoutesSidecar> {
+    let raw = io
+        .get_range_cached(&run.object_key, run.routes.offset, run.routes.len)
+        .await?;
+    let decompressed = zstd::stream::decode_all(raw.as_ref())
+        .map_err(|e| KuraError::CorruptData(format!("routes zstd decode: {e}")))?;
+    bincode::deserialize(&decompressed)
+        .map_err(|e| KuraError::CorruptData(format!("routes bincode decode: {e}")))
+}
+
+pub(crate) async fn load_filter(io: &RunIo, run: &RunRef) -> Result<FilterSidecar> {
+    let raw = io
+        .get_range_cached(&run.object_key, run.filter.offset, run.filter.len)
+        .await?;
+    let decompressed = zstd::stream::decode_all(raw.as_ref())
+        .map_err(|e| KuraError::CorruptData(format!("filter zstd decode: {e}")))?;
+    bincode::deserialize(&decompressed)
+        .map_err(|e| KuraError::CorruptData(format!("filter bincode decode: {e}")))
+}
+
+pub(crate) async fn load_fts(io: &RunIo, run: &RunRef) -> Result<FtsIndex> {
+    let raw = io
+        .get_range_cached(&run.object_key, run.fts.offset, run.fts.len)
+        .await?;
+    decode_fts_bytes(&raw)
+}
+
+/// Decode one specific Parquet row group from a run via 1 range GET (cached or uncached).
+pub(crate) async fn read_row_group_spans(
+    io: &RunIo,
+    run: &RunRef,
+    routes: &RoutesSidecar,
+    rg: &RowGroupRange,
+    use_cache: bool,
+) -> Result<Vec<Span>> {
+    let abs_off = run.parquet.offset + rg.byte_offset;
+    let rg_bytes = if use_cache {
+        io.get_range_cached(&run.object_key, abs_off, rg.byte_len)
+            .await?
+    } else {
+        io.get_range_uncached(&run.object_key, abs_off, rg.byte_len)
+            .await?
+    };
+    let reader = SingleRowGroupReader {
+        parquet_len: routes.parquet_len,
+        rg_offset: rg.byte_offset,
+        rg_bytes,
+        footer_offset: routes.parquet_footer_offset,
+        footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
+    };
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
+        .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
+    let batch_reader = builder
+        .with_row_groups(vec![rg.rg_index])
+        .with_batch_size(2048)
+        .build()
+        .map_err(|e| KuraError::CorruptData(format!("parquet build reader: {e}")))?;
+
+    let mut out = Vec::with_capacity((rg.row_end - rg.row_start) as usize);
+    for batch_res in batch_reader {
+        let batch =
+            batch_res.map_err(|e| KuraError::CorruptData(format!("parquet read batch: {e}")))?;
+        out.extend(record_batch_to_spans(&batch)?);
+    }
+    Ok(out)
+}
+
+/// Read all spans in a run (used during compaction; bypasses query cache so compaction won't evict it).
+pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Result<Vec<Span>> {
+    let raw_routes = io
+        .get_range_uncached(&run.object_key, run.routes.offset, run.routes.len)
+        .await?;
+    let routes_dec = zstd::stream::decode_all(raw_routes.as_ref())
+        .map_err(|e| KuraError::CorruptData(format!("routes decode: {e}")))?;
+    let routes: RoutesSidecar = bincode::deserialize(&routes_dec)
+        .map_err(|e| KuraError::CorruptData(format!("routes bincode: {e}")))?;
+
+    let mut all = Vec::with_capacity(run.row_count as usize);
+    for rg in &routes.row_groups {
+        all.extend(read_row_group_spans(io, run, &routes, rg, false).await?);
+    }
+    Ok(all)
+}
+
+impl FilterSidecar {
+    pub(crate) fn query_top_k(&self, filter: &MetadataFilter) -> Vec<MetadataRow> {
+        let Ok(idx) = self.groups.binary_search_by(|g| {
+            g.agent
+                .cmp(&filter.agent)
+                .then_with(|| g.status.cmp(&filter.status))
+        }) else {
+            return Vec::new();
+        };
+        let group = &self.groups[idx];
+        if group.max_start_ms < filter.window_start_ms
+            || group.min_start_ms > filter.window_end_ms
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(filter.top_k.min(group.rows.len()));
+        for r in &group.rows {
+            if r.start_time_ms > filter.window_end_ms {
+                continue;
+            }
+            if r.start_time_ms < filter.window_start_ms {
+                break; // rows are sorted start_time_ms DESC
+            }
+            out.push(MetadataRow {
+                trace_id: TraceId(r.trace_id).to_ulid_string(),
+                span_id: SpanId(r.span_id).to_ulid_string(),
+                start_time_ms: r.start_time_ms,
+                name: self.name_dict[r.name_idx as usize].clone(),
+                status: group.status.clone(),
+                agent: group.agent.clone(),
+            });
+            if out.len() >= filter.top_k {
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Write-through admit freshly written WAL sidecars & row groups into cache for instant freshness!
+pub(crate) fn admit_built_run_to_cache(io: &RunIo, built: &BuiltRun) {
+    let r = &built.run_ref;
+    let b = &built.object_bytes;
+    io.admit_range(
+        &r.object_key,
+        r.routes.offset,
+        b.slice(r.routes.offset as usize..(r.routes.offset + r.routes.len) as usize),
+    );
+    io.admit_range(
+        &r.object_key,
+        r.filter.offset,
+        b.slice(r.filter.offset as usize..(r.filter.offset + r.filter.len) as usize),
+    );
+    io.admit_range(
+        &r.object_key,
+        r.fts.offset,
+        b.slice(r.fts.offset as usize..(r.fts.offset + r.fts.len) as usize),
+    );
+    // Also admit small WAL row groups directly so immediate OTLP read-back takes 0 S3 GETs
+    if let Ok(dec) = zstd::stream::decode_all(
+        &b[r.routes.offset as usize..(r.routes.offset + r.routes.len) as usize],
+    ) {
+        if let Ok(routes) = bincode::deserialize::<RoutesSidecar>(&dec) {
+            for rg in &routes.row_groups {
+                let start = (r.parquet.offset + rg.byte_offset) as usize;
+                let end = start + rg.byte_len as usize;
+                if end <= b.len() {
+                    io.admit_range(
+                        &r.object_key,
+                        r.parquet.offset + rg.byte_offset,
+                        b.slice(start..end),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Keep unused `Read` import clean when needed by parquet internals.
+#[allow(dead_code)]
+fn _assert_cursor_read(_c: &mut Cursor<Bytes>) -> usize {
+    let mut buf = [0u8; 1];
+    _c.read(&mut buf).unwrap_or(0)
+}

@@ -1,0 +1,95 @@
+# Kura Phase 2 Architecture — Synthesized Design (`Parquet + Split Sidecars + S3 CAS Manifest`)
+
+## Problem
+
+Kura stores AI agent traces on S3-compatible object storage and serves four primary read patterns plus live OTLP ingest:
+
+1. Load a full trace tree by `trace_id` including 4–8h late-arriving annotations and exact wide payloads (`prompt`, `completion`, `tool_io_text`).
+2. Filter recent spans by `(agent, status, start_time_ms range)` and return the top-K newest without touching wide payloads.
+3. Exact substring full-text search (`contains(lower(field), needle)`) across `prompt`, `completion`, and `tool_io_text` grouped by `agent`.
+4. Reconstruct a full multi-turn conversation thread across multiple traces sharing `thread_id`.
+5. Ingest live OTLP traces (both binary protobuf and JSON, mapping `tool_io_text` and GenAI attributes) with sub-80 ms freshness and survive dropped S3 `PUT`s and writer `SIGKILL` crashes.
+
+Phase 1 baselines (50,016 spans, 1.27 GB raw payloads, 20 ms simulated S3 RTT) showed why neither existing engine clears the bar unmodified:
+
+- **Zenith (`Polarityinc/zenith`)** delivers 1.7–10.1 ms warm queries and 3.8–4.2 ms FTS, but downloads the entire **633.7 MB** segment on every cold query (`2.0–2.3 s` for 9 spans), inflates storage **30.5x** over Zstd Parquet, drops OTLP/protobuf and `tool_io_text`, requires external Postgres, and exhibits a **1-second silent-empty-read bug** after every compaction because `SegmentListCache` (1s TTL) is not invalidated when Postgres marks WAL objects consumed.
+- **DuckDB over S3 Parquet/Vortex** achieves **20.8 MB** Zstd storage and **1.06 MB** cold trace loads, but lacks an inverted FTS index (222–912 ms linear scans scaling to seconds at 1M spans), pays per-file `HEAD` RTTs even when warm (48–61 ms floor), and has no native OTLP ingest or compactor.
+
+## Usage (caller's view)
+
+One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required):
+
+```text
+POST /v1/traces                 OTLP/protobuf or OTLP/JSON → 200 only after durable S3 commit
+POST /v1/ingest                 Canonical JSON span batch  → 200 only after durable S3 commit
+POST /v1/compact                Compacts all live runs atomically; returns after swap is visible
+GET  /v1/traces/{trace_id}      JSON array of spans ordered (start_time_ms, span_id) with full payloads
+GET  /v1/threads/{thread_id}    JSON array of spans ordered (turn_index, start_time_ms, span_id)
+POST /v1/spans/filter           {"agent","status","start_ms","end_ms","limit"} → narrow MetadataRow[]
+GET  /v1/search/count-by-agent?q=errwatchdogx → [{"agent","match_count"}]
+GET  /v1/readyz | /v1/stats     Readiness probe and live storage/cache/manifest stats
+```
+
+Rust library API (`kura_engine`):
+
+```rust
+let kura = Kura::open(cfg).await?;                              // recovers & fences CURRENT on S3
+let batch = kura_engine::decode_otlp_protobuf(&bytes)?;         // boundary validation
+let receipt = kura.ingest(batch).await?;                        // durable on S3 + visible immediately
+
+let trace = kura.query_trace(trace_id).await?;                  // pinned snapshot, exact oracle order
+let top = kura.query_filter(&filter).await?;                    // zero wide-column bytes read
+let counts = kura.query_fts_count_by_agent("errwatchdogx").await?;
+let thread = kura.query_thread(&thread_id).await?;
+let report = kura.compact_all().await?;                         // atomic CURRENT CAS + ArcSwap swap
+```
+
+## Shape
+
+1. **One authoritative S3 manifest (`CURRENT`) with `If-Match` CAS (zero Postgres, zero visibility gap):**
+   - `CURRENT` holds the generation counter, a random fencing nonce, the complete list of live immutable runs (`RunRef`), and a bounded ring of recent idempotency receipts (capped at 1,000).
+   - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (verified on VersityGW + `S3Proxy`), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
+   - Queries clone one `Arc<Manifest>` at entry and read only the immutable runs in that snapshot. Compaction atomically swaps out exactly the compacted input run IDs while carrying forward any WAL runs appended concurrently. There is no second catalog store and no TTL cache that can hide committed rows.
+2. **Unified packed immutable run format (same reader for WAL and compacted runs):**
+   - Each run is a single immutable S3 object (`runs/{run_id}.krun`) containing four contiguous byte extents whose exact `(offset, len)` ranges live in `RunRef` inside `CURRENT`:
+     - **`parquet`**: Apache Parquet (Zstd compression, sorted by **thread-major `row_order_key = (thread_id, turn_index, trace_id, start_time_ms, span_id)`**, 2,048-row / 32 MiB raw row-group cap). Sorting by thread keeps both an entire trace AND an entire multi-turn thread inside a single contiguous row group (~0.5–1.0 MB cold read) while preserving Parquet's ~21 MB Zstd footprint.
+     - **`routes`** (Zstd-compressed): sorted `trace_id -> row_range`, sorted `thread_id -> row_range`, exact byte range of every Parquet row group in the object, and the raw Parquet footer. A cold trace or thread lookup reads only `routes` (~50 KB) + the 1 matching Parquet row group (~0.5–1.0 MB) = **2 S3 GETs (~45–80 ms)**, with zero hidden startup preloading.
+     - **`filter`** (Zstd-compressed): covering metadata index grouped by `(agent, status)` sorted by `(start_time_ms DESC, span_id ASC)` with per-group `(min_start_ms, max_start_ms)` summaries. Cold Query (b) reads only the tiny `filter` extent (**1 S3 GET, ~25–45 ms, 0 wide bytes**).
+     - **`fts`** (Zstd-compressed): `fst::Map` over lowercase ASCII alphanumeric tokens (with 128-byte sliding windows / 63-byte overlap for long tokens) -> `roaring::RoaringBitmap` of row ordinals + compact dictionary-encoded `agent_ids` vector. Cold Query (c) reads only `fts` (**1 S3 GET, ~35–80 ms, 0 wide bytes**), matching exact substrings (`term.contains(needle)`) and falling back to bounded projected Parquet scans for needles containing non-alphanumeric characters so 100% DuckDB `contains(lower(x), needle)` parity holds for every string.
+3. **Immutable byte-bounded RAM (+ optional NVMe) range cache:**
+   - `RunIo` caches `(object_key, offset, len)` byte slices in a byte-weighted `moka` cache. Because object keys are immutable ULIDs, **warm queries issue 0 S3 GETs and 0 S3 HEADs** (eliminating DuckDB's 48–61 ms `HEAD` floor).
+   - Freshly committed WAL objects are admitted write-through into the local cache on commit, so OTLP freshness read-back hits RAM with 0 S3 GETs.
+4. **Thin boundary decoding (`wire.rs`):**
+   - Native OTLP/protobuf (`opentelemetry-proto` + `prost`) and OTLP/JSON share one canonical `ATTRIBUTE_MAP` (explicitly extracting `tool_io_text`, `gen_ai.*`, `user.id`, `session.id`, and free-form `status` strings including `"timeout"`). Wire types never cross into storage or query modules (`per boundary-discipline`).
+
+## Synthesis decision
+
+Three multi-model candidates were produced independently in `.data/arena-phase2/` and scored blindly by an independent read-only cross-judge (`Claude Sonnet 5.5`) against our 6-criterion rubric and `design-red-flags.md`:
+
+- **Candidate 2 (`GPT-6.2 Sol` — Parquet Zstd + split sidecars + single S3 `CURRENT` CAS manifest): 24/30 — CHOSEN BASE.** Won on durability/commit semantics (5/5 — eliminates Postgres, the 1s post-compaction visibility gap, and C1/C3 crash-ghost/restart-loss bugs), honest cold reads (no hidden startup directory preloading), and proven Parquet Zstd storage footprint.
+- **Candidate 1 (`Claude Opus 5.5` — Hardened Zenith `KSEG` format): 21/30 — SOURCE OF 3 GRAFTS.** Provided three high-leverage improvements: (1) thread-major sort key `(thread_id, turn_index, trace_id, start_time_ms, span_id)` (measured by the cross-judge to cut thread reads from 2–3 row groups down to 1), (2) `object_store` explicit conditional-PUT config + `PutOutcome` + `opentelemetry-proto` single `ATTRIBUTE_MAP` + write-through WAL caching, (3) splitting `routes` from `filter`/`fts` so trace lookups never fetch unrelated metadata. Rejected its custom `KSEG` binary format, L0-floor protocol (had a folded-L0 replay bug), startup preloading, and restricted `SpanStatus` enum.
+- **Candidate 3 (`Grok 4.7` — Spine & Capsule with FastCDC): 13/30 — REJECTED.** Rejected due to multi-restart epoch data loss, ghost rows on dropped marker responses, `span_id`-only dedup collisions, monolithic full-corpus rewrites on compaction, and token-only FTS without substring fallback.
+- **Cleaned up within Candidate 2 before coding:** dropped the shallow `Projection`/`GroupRows<P>` phantom layer, eliminated duplicate `GroupLayout`/`RowGroup` structs, fixed the `model -> query` dependency cycle, kept `RunIo` internals private, and capped `CURRENT` batch receipts at 1,000.
+
+## Tradeoffs accepted
+
+- We accept a single active writer process per S3 prefix (fenced on startup via `CURRENT` CAS) in exchange for zero Postgres dependency, instant snapshot visibility, and zero warm S3 `HEAD`s.
+- We accept two serial S3 PUTs on live ingest (`PUT runs/{id}.krun` + `If-Match` CAS on `CURRENT`, ~45–60 ms at 20 ms RTT) in exchange for strict crash atomicity and zero ghost rows on ambiguous failures.
+- We accept a small amount of narrow-column duplication in the `filter` sidecar (~0.5 MB on 50k spans) in exchange for 1-GET cold metadata filtering with zero wide-column reads.
+- We accept typed query endpoints rather than a full SQL parser in exchange for fixed, predictable S3 fetch plans (1–2 GETs cold, 0 warm) and a small, auditable codebase.
+
+## Alternatives considered
+
+- **Hardening Zenith's custom PAX format (Candidate 1):** viable warm and cold latency, but requires re-implementing custom binary codecs, dictionary training, and L0-floor crash recovery from scratch while losing Parquet/Arrow interoperability.
+- **FastCDC content-addressed prompt deduplication (Candidate 3):** exploits repeated prompts, but monolithic single-pack snapshots don't scale past small corpora and standard Zstd Parquet already achieves 61x compression (20.8 MB on 1.27 GB raw).
+- **Keeping Postgres + invalidating Zenith's `SegmentListCache`:** leaves two separate stores that must coordinate without a shared transaction and keeps an external database in the deployment.
+
+## Open questions and risks
+
+1. **Arrow-rs Parquet Zstd compression vs PyArrow/DuckDB:** verify on `.data/medium` that `arrow-rs` Parquet Zstd level 3/6 achieves <= 25 MB and total live S3 size (Parquet + routes + filter + FTS) stays <= 40–50 MB.
+2. **200 MB single-trace RSS under JSON HTTP serialization:** streaming/chunked JSON encoding in `server.rs` must avoid holding multiple uncompressed copies of the 209.7 MB trace in memory simultaneously.
+3. **Non-ASCII `lower()` parity with DuckDB:** verify Rust `str::to_lowercase()` matches DuckDB `lower()` on our corpus and add a parity test before relying on the FST fast path for non-ASCII needles.
+
+## Next implementation step
+
+Scaffold `kura-engine/` against this synthesized module map (`cargo check` green), then implement `model`, `store`, `index`, `run`, `catalog`, `query`, `wire`, `engine`, and `server` step-by-step and verify against unit tests + the frozen Phase 1 `kura-bench` harness.

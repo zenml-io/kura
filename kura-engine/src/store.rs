@@ -1,0 +1,290 @@
+//! S3 object-storage wrapper with explicit conditional PUTs, PutOutcome classification,
+//! and a byte-weighted immutable range cache (zero warm S3 GETs or HEADs).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use moka::sync::Cache;
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjPath;
+use object_store::{ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig, UpdateVersion};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{KuraError, Result};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub prefix: String,
+    pub allow_http: bool,
+    pub max_retries: usize,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:19000".into(),
+            bucket: "kura-engine".into(),
+            region: "us-east-1".into(),
+            access_key: "kuraadmin".into(),
+            secret_key: "kurabenchpassword".into(),
+            prefix: "kura".into(),
+            allow_http: true,
+            max_retries: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PutOutcome {
+    Stored { etag: String },
+    PreconditionFailed,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+struct RangeKey {
+    key: String,
+    start: u64,
+    len: u64,
+}
+
+pub(crate) struct RunIo {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    cache: Cache<RangeKey, Bytes>,
+    max_cache_entry_bytes: u64,
+}
+
+impl RunIo {
+    pub(crate) fn s3(cfg: &S3Config, cache_max_bytes: u64) -> Result<Self> {
+        let retry = RetryConfig {
+            max_retries: cfg.max_retries,
+            retry_timeout: Duration::from_secs(15),
+            ..Default::default()
+        };
+        let client_opts = ClientOptions::new()
+            .with_allow_http(cfg.allow_http)
+            .with_timeout(Duration::from_secs(60));
+        let s3 = AmazonS3Builder::new()
+            .with_endpoint(&cfg.endpoint)
+            .with_bucket_name(&cfg.bucket)
+            .with_region(&cfg.region)
+            .with_access_key_id(&cfg.access_key)
+            .with_secret_access_key(&cfg.secret_key)
+            .with_allow_http(cfg.allow_http)
+            .with_virtual_hosted_style_request(false)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_retry(retry)
+            .with_client_options(client_opts)
+            .build()
+            .map_err(|e| KuraError::StorageUnavailable(format!("s3 builder: {e}")))?;
+
+        Ok(Self::from_store(
+            Arc::new(s3),
+            cfg.prefix.trim_matches('/').to_string(),
+            cache_max_bytes,
+        ))
+    }
+
+    pub(crate) fn in_memory(prefix: &str, cache_max_bytes: u64) -> Self {
+        Self::from_store(
+            Arc::new(InMemory::new()),
+            prefix.trim_matches('/').to_string(),
+            cache_max_bytes,
+        )
+    }
+
+    fn from_store(store: Arc<dyn ObjectStore>, prefix: String, cache_max_bytes: u64) -> Self {
+        let max_bytes = cache_max_bytes.max(1024 * 1024);
+        let cache = Cache::builder()
+            .max_capacity(max_bytes)
+            .weigher(|_k: &RangeKey, v: &Bytes| -> u32 { v.len().min(u32::MAX as usize) as u32 })
+            .build();
+        Self {
+            store,
+            prefix,
+            cache,
+            // Avoid letting a single 200 MB stress trace evict all cached sidecars
+            max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
+        }
+    }
+
+    pub(crate) fn prefixed_key(&self, rel: &str) -> String {
+        if self.prefix.is_empty() {
+            rel.trim_start_matches('/').to_string()
+        } else {
+            format!("{}/{}", self.prefix, rel.trim_start_matches('/'))
+        }
+    }
+
+    pub(crate) fn cache_weighted_bytes(&self) -> u64 {
+        self.cache.weighted_size()
+    }
+
+    pub(crate) fn cache_entry_count(&self) -> u64 {
+        self.cache.entry_count()
+    }
+
+    /// Admit an immutable byte range into the local cache (write-through for fresh WAL runs).
+    pub(crate) fn admit_range(&self, key: &str, start: u64, bytes: Bytes) {
+        let len = bytes.len() as u64;
+        if len > 0 && len <= self.max_cache_entry_bytes {
+            self.cache.insert(
+                RangeKey {
+                    key: key.to_string(),
+                    start,
+                    len,
+                },
+                bytes,
+            );
+        }
+    }
+
+    /// Conditional create (`If-None-Match: *`). Fails loudly on storage errors.
+    pub(crate) async fn put_if_absent(&self, key: &str, bytes: Bytes) -> Result<PutOutcome> {
+        let path = ObjPath::from(key);
+        let res = self
+            .store
+            .put_opts(
+                &path,
+                PutPayload::from(bytes),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await;
+        match res {
+            Ok(put_res) => Ok(PutOutcome::Stored {
+                etag: put_res.e_tag.unwrap_or_default(),
+            }),
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
+            Err(e) => Err(KuraError::StorageUnavailable(format!(
+                "put_if_absent {key}: {e}"
+            ))),
+        }
+    }
+
+    /// Conditional replace (`If-Match: etag`). Used exclusively by `Catalog` on `CURRENT`.
+    pub(crate) async fn put_if_match(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        bytes: Bytes,
+    ) -> Result<PutOutcome> {
+        let path = ObjPath::from(key);
+        let res = self
+            .store
+            .put_opts(
+                &path,
+                PutPayload::from(bytes),
+                PutOptions {
+                    mode: PutMode::Update(UpdateVersion {
+                        e_tag: Some(expected_etag.to_string()),
+                        version: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match res {
+            Ok(put_res) => Ok(PutOutcome::Stored {
+                etag: put_res.e_tag.unwrap_or_default(),
+            }),
+            Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
+            Err(e) => Err(KuraError::StorageUnavailable(format!(
+                "put_if_match {key}: {e}"
+            ))),
+        }
+    }
+
+    /// Strong read of an object plus its ETag (returns `None` only on explicit NotFound).
+    pub(crate) async fn get_with_etag(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        let path = ObjPath::from(key);
+        match self.store.get(&path).await {
+            Ok(res) => {
+                let etag = res.meta.e_tag.clone().unwrap_or_default();
+                let bytes = res
+                    .bytes()
+                    .await
+                    .map_err(|e| KuraError::StorageUnavailable(format!("get bytes {key}: {e}")))?;
+                Ok(Some((bytes, etag)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(KuraError::StorageUnavailable(format!("get {key}: {e}"))),
+        }
+    }
+
+    /// Fetch an exact immutable byte range `[start..start+len)` through the byte-bounded cache.
+    /// Zero S3 HEAD requests; immutable keys never require revalidation.
+    pub(crate) async fn get_range_cached(&self, key: &str, start: u64, len: u64) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let rk = RangeKey {
+            key: key.to_string(),
+            start,
+            len,
+        };
+        if let Some(hit) = self.cache.get(&rk) {
+            return Ok(hit);
+        }
+        let path = ObjPath::from(key);
+        let end = start.checked_add(len).ok_or_else(|| {
+            KuraError::CorruptData(format!("range overflow for {key}: {start}+{len}"))
+        })?;
+        let bytes = self
+            .store
+            .get_range(&path, start..end)
+            .await
+            .map_err(|e| {
+                KuraError::StorageUnavailable(format!("get_range {key}[{start}..{end}]: {e}"))
+            })?;
+        if bytes.len() as u64 != len {
+            return Err(KuraError::CorruptData(format!(
+                "short range read for {key}[{start}..{end}]: got {} bytes, expected {len}",
+                bytes.len()
+            )));
+        }
+        if len <= self.max_cache_entry_bytes {
+            self.cache.insert(rk, bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    /// Uncached range fetch (used during compaction so compaction cannot evict query cache).
+    pub(crate) async fn get_range_uncached(&self, key: &str, start: u64, len: u64) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let path = ObjPath::from(key);
+        let end = start + len;
+        let bytes = self
+            .store
+            .get_range(&path, start..end)
+            .await
+            .map_err(|e| {
+                KuraError::StorageUnavailable(format!("get_range {key}[{start}..{end}]: {e}"))
+            })?;
+        if bytes.len() as u64 != len {
+            return Err(KuraError::CorruptData(format!(
+                "short uncached range read for {key}: got {}, expected {len}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Best-effort delete for retired immutable artifacts.
+    pub(crate) async fn delete_best_effort(&self, key: &str) {
+        let path = ObjPath::from(key);
+        let _ = self.store.delete(&path).await;
+    }
+}
