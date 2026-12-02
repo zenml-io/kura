@@ -329,17 +329,109 @@ def render_scale_1m_svg() -> str:
     return "\n".join(lines) + "\n"
 
 
+# Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
+# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.45 MB total), 8/8 EXACT DuckDB 2.0.1 parity.
+COMPLEX_SEARCH_MS = [
+    ("Exact error ID (tool:rate_limit_exceeded)", 0.47, 1.14),
+    ("NOT quoted phrase + agent + JSON tier", 0.53, 1.76),
+    ("Metadata + range + JSON (duration>30s)", 0.57, 1.31),
+    ("Prefix wildcard (tool:rate_limit*)", 0.67, 1.60),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 6.38, 2.21),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 6.64, 6.81),
+    ("Infix wildcard (*watchdog* across all fields)", 6.66, 20.99),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 6.83, 2.35),
+]
+
+
+def render_complex_search_svg() -> str:
+    w, h = 780, 444
+    left_x = 26
+    bar_x = 296
+    chart_w = 390
+    top_y = 98
+    group_h = 36
+    bar_h = 10.5
+    bar_gap = 2.5
+
+    min_log = math.log10(0.3)
+    max_log = math.log10(30.0)
+
+    def x_pos(val: float) -> float:
+        t = (math.log10(max(val, 0.3)) - min_log) / (max_log - min_log)
+        return bar_x + max(0.0, min(1.0, t)) * chart_w
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1">',
+        "  <style>",
+        "    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }",
+        "    .title { font-size: 16px; font-weight: 700; fill: #0F172A; }",
+        "    .sub { font-size: 11.5px; fill: #475569; }",
+        "    .group-label { font-size: 11px; font-weight: 600; fill: #1E293B; }",
+        "    .val { font-size: 10px; fill: #334155; font-variant-numeric: tabular-nums; }",
+        "    .val-kura { font-size: 10px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
+        "    .tick { font-size: 9.8px; fill: #64748B; }",
+        "    .legend { font-size: 11px; fill: #334155; }",
+        "    .pill-bg { fill: #F0FDFA; stroke: #99F6E4; }",
+        "    .pill-txt { font-size: 10.2px; font-weight: 600; fill: #115E59; }",
+        "  </style>",
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
+        '  <text x="26" y="31" class="title">Complex Search (Bench v2): Kura POST /v1/search vs. DuckDB 2.0.1</text>',
+        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20,000 spans (45k realistic vocab) · local --data-dir · 5-run median · 8/8 EXACT parity</text>',
+        '  <rect x="26" y="61" width="10" height="10" rx="2.5" fill="#0F766E"/>',
+        '  <text x="41" y="70" class="legend">Kura POST /v1/search (exact count)</text>',
+        '  <rect x="248" y="61" width="10" height="10" rx="2.5" fill="#475569"/>',
+        '  <text x="263" y="70" class="legend">DuckDB 2.0.1 (direct read_parquet on same .krun)</text>',
+    ]
+
+    grid_top = top_y - 10
+    grid_bottom = top_y + len(COMPLEX_SEARCH_MS) * group_h - 6
+    for t in [0.5, 1.0, 2.0, 5.0, 10.0, 20.0]:
+        gx = x_pos(t)
+        lines.append(
+            f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
+        )
+        tlabel = f"{t:.1f} ms" if t < 1 else f"{int(t)} ms"
+        lines.append(
+            f'  <text x="{gx:.1f}" y="{grid_bottom + 14}" text-anchor="middle" class="tick">{tlabel}</text>'
+        )
+
+    for gi, (glabel, kura_ms, duck_ms) in enumerate(COMPLEX_SEARCH_MS):
+        gy = top_y + gi * group_h
+        lines.append(f'  <text x="{left_x}" y="{gy + 14.5:.1f}" class="group-label">{glabel}</text>')
+        for si, (val, color, cls) in enumerate(
+            [(kura_ms, "#0F766E", "val-kura"), (duck_ms, "#475569", "val")]
+        ):
+            by = gy + si * (bar_h + bar_gap)
+            bw = max(5.0, x_pos(val) - bar_x)
+            lines.append(
+                f'  <rect x="{bar_x}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{color}"/>'
+            )
+            lines.append(
+                f'  <text x="{bar_x + bw + 5:.1f}" y="{by + 8.8:.1f}" class="{cls}">{fmt_ms(val)}</text>'
+            )
+
+    lines.append('  <rect x="26" y="400" width="728" height="30" rx="8" class="pill-bg"/>')
+    lines.append(
+        '  <text x="390" y="419" text-anchor="middle" class="pill-txt">Same footer-last .krun file serves both Kura sub-ms indexed search &amp; stock DuckDB SQL analytics (0 extra bytes, 0 ETL)</text>'
+    )
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     lat_path = OUT_DIR / "benchmark_latency.svg"
     sto_path = OUT_DIR / "storage_and_read_amp.svg"
     scale_path = OUT_DIR / "scale_1m.svg"
+    complex_path = OUT_DIR / "complex_search_bench.svg"
     lat_path.write_text(render_latency_svg(), encoding="utf-8")
     sto_path.write_text(render_storage_svg(), encoding="utf-8")
     scale_path.write_text(render_scale_1m_svg(), encoding="utf-8")
+    complex_path.write_text(render_complex_search_svg(), encoding="utf-8")
     print(f"Wrote {lat_path} ({lat_path.stat().st_size} B)")
     print(f"Wrote {sto_path} ({sto_path.stat().st_size} B)")
     print(f"Wrote {scale_path} ({scale_path.stat().st_size} B)")
+    print(f"Wrote {complex_path} ({complex_path.stat().st_size} B)")
 
 
 if __name__ == "__main__":

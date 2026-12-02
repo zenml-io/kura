@@ -38,6 +38,12 @@ At 20× the data (1,000,008 spans, 462 MB on S3), DuckDB's linear prompt search 
 
 ![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
 
+### 3. Complex text search & zero-ETL DuckDB (Bench v2)
+
+On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3), `POST /v1/search` answers exact identifiers, prefixes, infixes, boolean `NOT` phrases, metadata ranges, and JSON paths in **0.47–6.83 ms** with **8/8 exact DuckDB 2.0.1 parity** — while stock DuckDB queries the exact same footer-last `.krun` files directly with zero ETL:
+
+![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
+
 ### Scorecard
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
@@ -72,6 +78,8 @@ flowchart LR
 - **Footer-last Parquet-polyglot format + 4 compact sidecars:** Every `.krun` object puts the standard Parquet footer at the very end (`[row_groups | routes | filter | fts_v3 | cols | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly with zero extra bytes. Kura's own fast paths read `routes` (trace/thread offsets), `filter` (top-K metadata), split-fetch `fts_v3` (downloading only matching Roaring bitmaps), and `cols` (row-aligned metadata + content hashes for `POST /v1/search`).
 - **Bounded-RAM background compaction + Bloom pruning:** As traces arrive, a background worker merges WAL files in 55k-span batches without rewriting older compacted files. Compact per-run Bloom filters inside `CURRENT` let trace and thread queries skip non-matching files without making S3 requests.
 - **Two-tier immutable cache (RAM + optional NVMe):** Because every `.krun` file has a unique ULID name and never changes, cached byte ranges never go stale — warm queries and NVMe restarts make **0 S3 GETs and 0 S3 HEADs**.
+
+- **Formally verified manifest protocol & DST:** Kura's `CURRENT` CAS fencing, lost-response reconciliation, persisted `retired_runs` grace window, multi-generation reader pins, and orphan GC are modeled in TLA+ ([`formal/KuraManifestProtocol.tla`](formal/KuraManifestProtocol.tla) — **49.0M states / 7.71M distinct states, depth 31, 0 errors** in `everystate 0.4.2`) and cross-checked against real Rust execution via a seeded `FaultyCasStore` deterministic simulation suite and `everystate conform`. See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, HTTP/Rust API contract, and design trade-offs.
 
