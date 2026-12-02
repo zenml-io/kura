@@ -1,0 +1,236 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""Generate clean, deterministic SVG benchmark charts for README.md from verified results."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+OUT_DIR = Path(__file__).resolve().parent.parent / "docs" / "assets"
+
+# Verified 5-run medians on .data/medium (50,016 spans, 1.27 GB raw, 20 ms S3 RTT).
+# Sources: .data/results/medium_5x.json, .data/results/stress_faults.json,
+#          .data/results/phase4_final_5x.json.
+ENGINES = [
+    ("kura", "Kura", "#0F766E"),
+    ("parquet", "DuckDB Parquet", "#475569"),
+    ("vortex", "DuckDB Vortex", "#94A3B8"),
+    ("zenith", "Zenith", "#D97706"),
+]
+
+COLD_MS = [
+    ("Trace Load (9 spans)", {"kura": 61.1, "parquet": 166.1, "vortex": 158.6, "zenith": 2198.5}),
+    ("Metadata Filter (top-50)", {"kura": 36.2, "parquet": 440.1, "vortex": 126.0, "zenith": 1992.0}),
+    ("FTS Count by Agent", {"kura": 55.4, "parquet": 383.2, "vortex": 911.7, "zenith": 2300.4}),
+    ("Thread Reconstruct (135)", {"kura": 72.0, "parquet": 207.2, "vortex": 159.0, "zenith": 2224.0}),
+]
+
+WARM_MS = [
+    ("Trace Load (9 spans)", {"kura": 3.62, "parquet": 48.07, "vortex": 150.19, "zenith": 1.73}),
+    ("Metadata Filter (top-50)", {"kura": 0.67, "parquet": 52.54, "vortex": 129.50, "zenith": 1.79}),
+    ("FTS Count by Agent", {"kura": 0.92, "parquet": 222.21, "vortex": 868.13, "zenith": 4.23}),
+    ("Thread Reconstruct (135)", {"kura": 11.37, "parquet": 54.15, "vortex": 148.08, "zenith": 10.13}),
+]
+
+STORAGE_MB = [
+    ("kura", "Kura (Parquet+idx)", 22.4, "22.4 MB"),
+    ("parquet", "DuckDB Parquet", 20.8, "20.8 MB (no FTS)"),
+    ("vortex", "DuckDB Vortex", 173.8, "173.8 MB"),
+    ("zenith", "Zenith (PAX)", 633.7, "633.7 MB (28×)"),
+]
+
+COLD_READ_MB = [
+    ("kura", "Kura", 0.47, "0.47 MB · 2 GETs"),
+    ("parquet", "DuckDB Parquet", 1.01, "1.01 MB · 13 GETs"),
+    ("vortex", "DuckDB Vortex", 26.20, "26.2 MB · 5 GETs"),
+    ("zenith", "Zenith", 633.70, "633.7 MB · full seg"),
+]
+
+
+def fmt_ms(v: float) -> str:
+    if v >= 1000:
+        return f"{v:,.0f} ms"
+    if v >= 100:
+        return f"{v:.0f} ms"
+    if v >= 10:
+        return f"{v:.1f} ms"
+    return f"{v:.2f} ms"
+
+
+def render_latency_svg() -> str:
+    # 780px matches GitHub README column cleanly without shrinking or overflow
+    w, h = 780, 480
+    left_x = 26
+    right_x = 414
+    top_y = 112
+    group_h = 82
+    bar_h = 13
+    bar_gap = 3
+    chart_w = 276
+
+    min_log = math.log10(0.4)
+    max_log = math.log10(4500.0)
+
+    def x_pos(panel_x: float, val: float) -> float:
+        t = (math.log10(max(val, 0.4)) - min_log) / (max_log - min_log)
+        return panel_x + max(0.0, min(1.0, t)) * chart_w
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Kura vs DuckDB vs Zenith Cold and Warm Query Latency">',
+        "  <style>",
+        "    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }",
+        "    .title { font-size: 16px; font-weight: 700; fill: #0F172A; }",
+        "    .sub { font-size: 11.5px; fill: #475569; }",
+        "    .panel-title { font-size: 12.5px; font-weight: 700; fill: #0F172A; }",
+        "    .group-label { font-size: 11.5px; font-weight: 600; fill: #1E293B; }",
+        "    .val { font-size: 10.5px; fill: #334155; font-variant-numeric: tabular-nums; }",
+        "    .val-kura { font-size: 10.5px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
+        "    .tick { font-size: 9.8px; fill: #64748B; }",
+        "    .legend { font-size: 11px; fill: #334155; }",
+        "  </style>",
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
+        '  <text x="26" y="32" class="title">Query Latency: Cold S3 vs. Warm Cache</text>',
+        '  <text x="26" y="50" class="sub">Lower is better · log scale · 50,016 spans (1.27 GB raw) · 20 ms S3 RTT · 5-run median · 100% DuckDB parity</text>',
+    ]
+
+    lx = 26.0
+    for _key, label, color in ENGINES:
+        lines.append(f'  <rect x="{lx:.0f}" y="63" width="10" height="10" rx="2.5" fill="{color}"/>')
+        lines.append(f'  <text x="{lx + 15:.0f}" y="72" class="legend">{label}</text>')
+        lx += len(label) * 7.2 + 30
+
+    lines.append('  <line x1="392" y1="92" x2="392" y2="444" stroke="#E2E8F0"/>')
+
+    panels = [
+        ("Cold S3 (fresh process, 20 ms RTT)", left_x, COLD_MS),
+        ("Warm Cache (steady state)", right_x, WARM_MS),
+    ]
+    ticks = [1, 10, 100, 1000]
+
+    for ptitle, px, groups in panels:
+        lines.append(f'  <text x="{px}" y="{top_y - 10}" class="panel-title">{ptitle}</text>')
+        grid_top = top_y + 4
+        grid_bottom = top_y + len(groups) * group_h - 6
+        for t in ticks:
+            gx = x_pos(px, float(t))
+            lines.append(
+                f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
+            )
+            lines.append(
+                f'  <text x="{gx:.1f}" y="{grid_bottom + 14}" text-anchor="middle" class="tick">{t:,} ms</text>'
+            )
+
+        for gi, (glabel, vals) in enumerate(groups):
+            gy = top_y + gi * group_h + 13
+            lines.append(f'  <text x="{px}" y="{gy}" class="group-label">{glabel}</text>')
+            for ei, (ekey, _elabel, color) in enumerate(ENGINES):
+                v = vals[ekey]
+                by = gy + 6 + ei * (bar_h + bar_gap)
+                bx_end = x_pos(px, v)
+                bw = max(5.0, bx_end - px)
+                lines.append(
+                    f'  <rect x="{px}" y="{by}" width="{bw:.1f}" height="{bar_h}" rx="3" fill="{color}"/>'
+                )
+                cls = "val-kura" if ekey == "kura" else "val"
+                lines.append(
+                    f'  <text x="{px + bw + 5:.1f}" y="{by + 10}" class="{cls}">{fmt_ms(v)}</text>'
+                )
+
+    lines.append(
+        '  <text x="26" y="465" class="tick">Kura warm queries: 0 S3 GETs, 0 S3 HEADs. DuckDB Parquet: 6 HEADs (48–54 ms floor). DuckDB Vortex: bypasses external_file_cache.</text>'
+    )
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def render_storage_svg() -> str:
+    w, h = 780, 306
+    left_x = 26
+    right_x = 414
+    top_y = 96
+    row_h = 36
+    bar_h = 19
+
+    colors = {k: c for k, _l, c in ENGINES}
+
+    def log_bar(val: float, min_v: float, max_v: float, max_w: float) -> float:
+        t = (math.log10(max(val, min_v)) - math.log10(min_v)) / (
+            math.log10(max_v) - math.log10(min_v)
+        )
+        return max(10.0, min(1.0, t) * max_w)
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="S3 Storage Footprint and Cold Read Amplification">',
+        "  <style>",
+        "    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }",
+        "    .title { font-size: 16px; font-weight: 700; fill: #0F172A; }",
+        "    .sub { font-size: 11.5px; fill: #475569; }",
+        "    .panel-title { font-size: 12.5px; font-weight: 700; fill: #0F172A; }",
+        "    .lbl { font-size: 11px; fill: #1E293B; }",
+        "    .lbl-kura { font-size: 11px; font-weight: 700; fill: #0F766E; }",
+        "    .val { font-size: 10.5px; fill: #334155; font-variant-numeric: tabular-nums; }",
+        "    .val-kura { font-size: 10.5px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
+        "    .pill-bg { fill: #F0FDFA; stroke: #99F6E4; }",
+        "    .pill-txt { font-size: 10.8px; font-weight: 600; fill: #115E59; }",
+        "  </style>",
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
+        '  <text x="26" y="32" class="title">Storage Footprint &amp; Cold S3 Read Amplification</text>',
+        '  <text x="26" y="50" class="sub">Lower is better · log scale · 50,016 agent spans (1.27 GB raw JSON payloads)</text>',
+        f'  <text x="{left_x}" y="81" class="panel-title">Total S3 Storage (50k spans)</text>',
+        f'  <text x="{right_x}" y="81" class="panel-title">Cold S3 Bytes Read (Trace Load, 9 spans)</text>',
+        '  <line x1="392" y1="66" x2="392" y2="238" stroke="#E2E8F0"/>',
+    ]
+
+    # Left: bar starts x=142, max_w=138 -> bar ends <=280, label <=380 (<392)
+    left_bar_x = 142
+    for i, (key, label, mb, text_val) in enumerate(STORAGE_MB):
+        y = top_y + i * row_h
+        lbl_cls = "lbl-kura" if key == "kura" else "lbl"
+        val_cls = "val-kura" if key == "kura" else "val"
+        bw = log_bar(mb, 5.0, 900.0, 138.0)
+        lines.append(f'  <text x="{left_x}" y="{y + 13.5}" class="{lbl_cls}">{label}</text>')
+        lines.append(
+            f'  <rect x="{left_bar_x}" y="{y}" width="{bw:.1f}" height="{bar_h}" rx="4" fill="{colors[key]}"/>'
+        )
+        lines.append(
+            f'  <text x="{left_bar_x + bw + 6:.1f}" y="{y + 13.5}" class="{val_cls}">{text_val}</text>'
+        )
+
+    # Right: bar starts x=510, max_w=142 -> bar ends <=652, label <=760 (<780)
+    right_bar_x = 510
+    for i, (key, label, mb, text_val) in enumerate(COLD_READ_MB):
+        y = top_y + i * row_h
+        lbl_cls = "lbl-kura" if key == "kura" else "lbl"
+        val_cls = "val-kura" if key == "kura" else "val"
+        bw = log_bar(mb, 0.2, 900.0, 142.0)
+        lines.append(f'  <text x="{right_x}" y="{y + 13.5}" class="{lbl_cls}">{label}</text>')
+        lines.append(
+            f'  <rect x="{right_bar_x}" y="{y}" width="{bw:.1f}" height="{bar_h}" rx="4" fill="{colors[key]}"/>'
+        )
+        lines.append(
+            f'  <text x="{right_bar_x + bw + 6:.1f}" y="{y + 13.5}" class="{val_cls}">{text_val}</text>'
+        )
+
+    lines.append('  <rect x="26" y="250" width="728" height="36" rx="8" class="pill-bg"/>')
+    lines.append(
+        '  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.34 MB stored · 1.29 MB read (2 GETs) · 402 MB RSS (vs. DuckDB 695 MB, Zenith 821 MB)</text>'
+    )
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    lat_path = OUT_DIR / "benchmark_latency.svg"
+    sto_path = OUT_DIR / "storage_and_read_amp.svg"
+    lat_path.write_text(render_latency_svg(), encoding="utf-8")
+    sto_path.write_text(render_storage_svg(), encoding="utf-8")
+    print(f"Wrote {lat_path} ({lat_path.stat().st_size} B)")
+    print(f"Wrote {sto_path} ({sto_path.stat().st_size} B)")
+
+
+if __name__ == "__main__":
+    main()
