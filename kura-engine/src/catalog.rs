@@ -10,7 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -25,11 +25,40 @@ use crate::store::{PutOutcome, RunIo};
 const MANIFEST_FORMAT_VERSION: u16 = 1;
 const MAX_RECENT_RECEIPTS: usize = 1_000;
 
+/// Wall-clock source for `retired_at_ms`, retention cutoffs, and deletion grace checks.
+/// Production uses [`SystemClock`]; deterministic simulation tests inject a controllable fake clock.
+pub(crate) trait Clock: Send + Sync {
+    fn now_ms(&self) -> i64;
+}
+
+pub(crate) struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BatchReceipt {
     pub batch_id: String,
     pub digest_hex: String,
     pub receipt: CommitReceipt,
+}
+
+/// Durable grace-period record persisted inside `CURRENT` whenever a run is removed from
+/// `live_runs` (compaction or retention). Ensures a failover or restarted writer's orphan GC
+/// never deletes a recently retired run out from under active replicas or draining readers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RetiredRunEntry {
+    pub id: String,
+    pub object_key: String,
+    pub parquet_http_len: u64,
+    pub retired_at_gen: u64,
+    pub retired_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,6 +68,8 @@ pub(crate) struct Manifest {
     pub fence_nonce: String,
     pub live_runs: Vec<RunRef>,
     pub recent_receipts: VecDeque<BatchReceipt>,
+    #[serde(default)]
+    pub retired_runs: Vec<RetiredRunEntry>,
 }
 
 impl Manifest {
@@ -49,6 +80,7 @@ impl Manifest {
             fence_nonce: Ulid::new().to_string(),
             live_runs: Vec::new(),
             recent_receipts: VecDeque::new(),
+            retired_runs: Vec::new(),
         }
     }
 }
@@ -68,7 +100,7 @@ struct RetiredBatch {
     /// Generation of the manifest that removed these run keys. Any reader pinning
     /// a snapshot with `generation < retired_at_gen` may still need these objects.
     retired_at_gen: u64,
-    retired_at: Instant,
+    retired_at_ms: i64,
     keys: Vec<String>,
     runs: Vec<RetiredRunMeta>,
 }
@@ -119,6 +151,7 @@ pub(crate) struct Catalog {
     current_key: String,
     read_only: bool,
     deletion_grace: Duration,
+    clock: Arc<dyn Clock>,
     view: ArcSwap<Manifest>,
     publish_gate: Mutex<PublisherState>,
     /// Single mutex protecting BOTH superseded snapshot pins AND retired batches so publication
@@ -132,6 +165,14 @@ impl Catalog {
     /// Reconciles ambiguous startup transport errors so a lost response never fences the incumbent
     /// without starting the replacement.
     pub(crate) async fn open(io: Arc<RunIo>, deletion_grace: Duration) -> Result<Self> {
+        Self::open_with_clock(io, deletion_grace, Arc::new(SystemClock)).await
+    }
+
+    pub(crate) async fn open_with_clock(
+        io: Arc<RunIo>,
+        deletion_grace: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
         let current_key = io.prefixed_key("CURRENT");
         for _attempt in 0..4 {
             match io.get_with_etag(&current_key).await? {
@@ -141,7 +182,15 @@ impl Catalog {
                     let body = encode_manifest(&initial)?;
                     match io.put_if_absent(&current_key, body).await {
                         Ok(PutOutcome::Stored { etag }) => {
-                            return Ok(Self::from_initial(io, current_key, false, deletion_grace, etag, initial));
+                            return Ok(Self::from_initial(
+                                io,
+                                current_key,
+                                false,
+                                deletion_grace,
+                                clock,
+                                etag,
+                                initial,
+                            ));
                         }
                         Ok(PutOutcome::PreconditionFailed) => continue,
                         Err(orig_err) => {
@@ -153,6 +202,7 @@ impl Catalog {
                                             current_key,
                                             false,
                                             deletion_grace,
+                                            clock,
                                             live_etag,
                                             live,
                                         ));
@@ -170,7 +220,15 @@ impl Catalog {
                     let body = encode_manifest(&manifest)?;
                     match io.put_if_match(&current_key, &etag, body).await {
                         Ok(PutOutcome::Stored { etag: new_etag }) => {
-                            return Ok(Self::from_initial(io, current_key, false, deletion_grace, new_etag, manifest));
+                            return Ok(Self::from_initial(
+                                io,
+                                current_key,
+                                false,
+                                deletion_grace,
+                                clock,
+                                new_etag,
+                                manifest,
+                            ));
                         }
                         Ok(PutOutcome::PreconditionFailed) => continue,
                         Err(orig_err) => {
@@ -182,6 +240,7 @@ impl Catalog {
                                             current_key,
                                             false,
                                             deletion_grace,
+                                            clock,
                                             live_etag,
                                             live,
                                         ));
@@ -204,17 +263,38 @@ impl Catalog {
         current_key: String,
         read_only: bool,
         deletion_grace: Duration,
+        clock: Arc<dyn Clock>,
         etag: String,
         manifest: Manifest,
     ) -> Self {
+        // Seed local retirement tracking from persisted `CURRENT.retired_runs` so a failover or
+        // restarted writer protects in-grace retired objects from orphan GC and finishes reclaiming
+        // them cleanly once grace elapses.
+        let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
+        for entry in &manifest.retired_runs {
+            initial_retired.push(RetiredBatch {
+                retired_at_gen: entry.retired_at_gen,
+                retired_at_ms: entry.retired_at_ms,
+                keys: vec![entry.object_key.clone()],
+                runs: vec![RetiredRunMeta {
+                    id: entry.id.clone(),
+                    object_key: entry.object_key.clone(),
+                    parquet_http_len: entry.parquet_http_len,
+                }],
+            });
+        }
         Self {
             io,
             current_key,
             read_only,
             deletion_grace,
+            clock,
             view: ArcSwap::from_pointee(manifest.clone()),
             publish_gate: Mutex::new(PublisherState { etag, manifest }),
-            retirement: std::sync::Mutex::new(RetirementState::default()),
+            retirement: std::sync::Mutex::new(RetirementState {
+                active_snapshots: Vec::new(),
+                retired: initial_retired,
+            }),
             fenced_out: AtomicBool::new(false),
         }
     }
@@ -223,6 +303,14 @@ impl Catalog {
     /// Retains removed run metadata for `deletion_grace` across refreshes so in-flight HTTP Range
     /// / DuckDB queries against replicas do not 404 immediately after compaction.
     pub(crate) async fn open_read_only(io: Arc<RunIo>, deletion_grace: Duration) -> Result<Self> {
+        Self::open_read_only_with_clock(io, deletion_grace, Arc::new(SystemClock)).await
+    }
+
+    pub(crate) async fn open_read_only_with_clock(
+        io: Arc<RunIo>,
+        deletion_grace: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
         let current_key = io.prefixed_key("CURRENT");
         let (manifest, etag) = match io.get_with_etag(&current_key).await? {
             Some((raw, etag)) => (decode_manifest(&raw)?, etag),
@@ -233,16 +321,32 @@ impl Catalog {
             current_key,
             true,
             deletion_grace,
+            clock,
             etag,
             manifest,
         ))
     }
 
+    /// Prune already-reclaimed entries from `manifest.retired_runs` whose grace has elapsed,
+    /// keeping `CURRENT` small while always preserving every run still inside grace or pinned.
+    fn prune_manifest_retired(&self, manifest: &mut Manifest) {
+        let now_ms = self.clock.now_ms();
+        let grace_ms = self.deletion_grace.as_millis() as i64;
+        let still_tracked = self.retired_keys_set();
+        manifest.retired_runs.retain(|e| {
+            let in_grace = now_ms.saturating_sub(e.retired_at_ms) < grace_ms;
+            in_grace || still_tracked.contains(&e.object_key)
+        });
+    }
+
     /// Install a new authoritative view atomically while recording both the superseded snapshot's
-    /// weak pointer AND every run removed between `prev` and `next` (plus any explicit retired keys).
+    /// weak pointer AND every run removed between `prev` and `next` (plus any persisted or
+    /// explicit retired keys).
     fn install_view(&self, next: Manifest, explicit_retired_keys: Vec<String>) {
+        let now_ms = self.clock.now_ms();
         let next_gen = next.generation;
         let next_live_ids: HashSet<String> = next.live_runs.iter().map(|r| r.id.clone()).collect();
+        let persisted_retired = next.retired_runs.clone();
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
 
@@ -275,38 +379,73 @@ impl Catalog {
         if weak.strong_count() > 0 {
             state.active_snapshots.push((prev_gen, weak));
         }
-        if !retired_keys.is_empty() || !retired_runs.is_empty() {
+        let mut already_tracked: HashSet<String> = state
+            .retired
+            .iter()
+            .flat_map(|b| b.keys.iter().cloned())
+            .collect();
+        // Merge any persisted `CURRENT.retired_runs` we hadn't recorded locally yet.
+        for entry in persisted_retired {
+            if already_tracked.insert(entry.object_key.clone()) {
+                state.retired.push(RetiredBatch {
+                    retired_at_gen: entry.retired_at_gen,
+                    retired_at_ms: entry.retired_at_ms,
+                    keys: vec![entry.object_key.clone()],
+                    runs: vec![RetiredRunMeta {
+                        id: entry.id,
+                        object_key: entry.object_key,
+                        parquet_http_len: entry.parquet_http_len,
+                    }],
+                });
+            }
+        }
+        let fresh_keys: Vec<String> = retired_keys
+            .into_iter()
+            .filter(|k| already_tracked.insert(k.clone()))
+            .collect();
+        let fresh_runs: Vec<RetiredRunMeta> = retired_runs
+            .into_iter()
+            .filter(|r| fresh_keys.contains(&r.object_key))
+            .collect();
+        if !fresh_keys.is_empty() || !fresh_runs.is_empty() {
             state.retired.push(RetiredBatch {
                 retired_at_gen: next_gen,
-                retired_at: Instant::now(),
-                keys: retired_keys,
-                runs: retired_runs,
+                retired_at_ms: now_ms,
+                keys: fresh_keys,
+                runs: fresh_runs,
             });
         }
         // On read-only replicas, keep memory bounded by pruning grace-expired metadata entries
         // (replicas never issue S3 DELETEs).
         if self.read_only {
             let min_live_gen = state.active_snapshots.iter().map(|(g, _)| *g).min();
-            let grace = self.deletion_grace;
+            let grace_ms = self.deletion_grace.as_millis() as i64;
             state.retired.retain(|b| {
                 let readers_drained = min_live_gen.map_or(true, |mg| mg >= b.retired_at_gen);
-                let grace_elapsed = b.retired_at.elapsed() >= grace;
+                let grace_elapsed = now_ms.saturating_sub(b.retired_at_ms) >= grace_ms;
                 !(readers_drained && grace_elapsed)
             });
         }
     }
 
     /// Look up `(object_key, parquet_http_len)` for a live run (or a recently retired run still
-    /// protected inside its deletion grace window) so HTTP Range/DuckDB readers never 404 mid-query.
+    /// protected inside its deletion grace window) for HTTP HEAD checks.
     pub(crate) fn lookup_run_for_range(&self, run_id: &str) -> Option<(String, u64)> {
+        self.pin_run_for_range(run_id)
+            .map(|(_, key, len)| (key, len))
+    }
+
+    /// Pin the current `Manifest` snapshot alongside `(object_key, parquet_http_len)` so callers
+    /// can hold the pin across async HTTP Range reads (preventing reclamation mid-read).
+    pub(crate) fn pin_run_for_range(&self, run_id: &str) -> Option<(Arc<Manifest>, String, u64)> {
         let snap = self.pin();
         if let Some(r) = snap.live_runs.iter().find(|r| r.id == run_id) {
-            return Some((r.object_key.clone(), r.parquet_http_len()));
+            return Some((snap.clone(), r.object_key.clone(), r.parquet_http_len()));
         }
         let state = self.retirement.lock().unwrap();
         for batch in &state.retired {
             if let Some(m) = batch.runs.iter().find(|r| r.id == run_id) {
-                return Some((m.object_key.clone(), m.parquet_http_len));
+                return Some((snap, m.object_key.clone(), m.parquet_http_len));
             }
         }
         None
@@ -327,6 +466,9 @@ impl Catalog {
         let mut out = self.retired_keys_set();
         for run in &manifest.live_runs {
             out.insert(run.object_key.clone());
+        }
+        for entry in &manifest.retired_runs {
+            out.insert(entry.object_key.clone());
         }
         out
     }
@@ -417,6 +559,7 @@ impl Catalog {
             let target_gen = gate.manifest.generation + 1;
             let mut next = gate.manifest.clone();
             next.generation = target_gen;
+            self.prune_manifest_retired(&mut next);
             let body = encode_manifest(&next)?;
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
@@ -513,10 +656,21 @@ impl Catalog {
             let mut keep = Vec::with_capacity(gate.manifest.live_runs.len());
             let mut expired_ids = Vec::new();
             let mut retired_keys = Vec::new();
+            let mut new_retired_entries = Vec::new();
+            let prev_gen = gate.manifest.generation;
+            let next_gen = prev_gen + 1;
+            let now_ms = self.clock.now_ms();
             for run in &gate.manifest.live_runs {
                 if run.retention_timestamp_ms() < cutoff_ms {
                     expired_ids.push(run.id.clone());
                     retired_keys.push(run.object_key.clone());
+                    new_retired_entries.push(RetiredRunEntry {
+                        id: run.id.clone(),
+                        object_key: run.object_key.clone(),
+                        parquet_http_len: run.parquet_http_len(),
+                        retired_at_gen: next_gen,
+                        retired_at_ms: now_ms,
+                    });
                 } else {
                     keep.push(run.clone());
                 }
@@ -527,10 +681,11 @@ impl Catalog {
             let expired_count = retired_keys.len();
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
-            let prev_gen = gate.manifest.generation;
             let mut next = gate.manifest.clone();
-            next.generation = prev_gen + 1;
+            next.generation = next_gen;
             next.live_runs = keep;
+            self.prune_manifest_retired(&mut next);
+            next.retired_runs.extend(new_retired_entries);
             let body = encode_manifest(&next)?;
 
             let change_present = |m: &Manifest| -> bool {
@@ -702,7 +857,9 @@ impl Catalog {
         let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
-                return Err(WalPublishError::ConfirmedNotPublished(
+                // A fenced writer must never issue S3 DELETEs (leave any unreferenced WAL to the
+                // new active writer's orphan GC).
+                return Err(WalPublishError::Uncertain(
                     KuraError::ManifestConflict("writer fenced out by another owner".into()),
                 ));
             }
@@ -737,6 +894,7 @@ impl Catalog {
                 object_bytes: run_ref.object_bytes,
             };
             next.live_runs.push(run_ref.clone());
+            self.prune_manifest_retired(&mut next);
             if let Some(ref bid) = batch_id {
                 next.recent_receipts.push_back(BatchReceipt {
                     batch_id: bid.clone(),
@@ -796,7 +954,9 @@ impl Catalog {
                             continue;
                         }
                         Ok(ReconcileState::FencedOut) => {
-                            return Err(WalPublishError::ConfirmedNotPublished(
+                            // CRITICAL: Never delete on FencedOut! Our PUT may have landed before
+                            // takeover and been compacted/expired into the new writer's grace queue.
+                            return Err(WalPublishError::Uncertain(
                                 KuraError::ManifestConflict(
                                     "CURRENT modified concurrently by another writer".into(),
                                 ),
@@ -847,7 +1007,9 @@ impl Catalog {
                             continue;
                         }
                         Ok(ReconcileState::FencedOut) => {
-                            return Err(WalPublishError::ConfirmedNotPublished(orig_err));
+                            // CRITICAL: Never delete on FencedOut! Our PUT may have landed before
+                            // takeover and been compacted/expired into the new writer's grace queue.
+                            return Err(WalPublishError::Uncertain(orig_err));
                         }
                         Ok(ReconcileState::UnchangedAtExpectedEtag) | Err(_) => {
                             // CRITICAL: `expected_etag` is still live on S3 (or S3 is unreachable).
@@ -897,6 +1059,9 @@ impl Catalog {
 
             let new_ids: Vec<String> = new_runs.iter().map(|r| r.id.clone()).collect();
             let mut retired_keys = Vec::new();
+            let mut new_retired_entries = Vec::new();
+            let next_gen = gate.manifest.generation + 1;
+            let now_ms = self.clock.now_ms();
             let mut next_live = Vec::with_capacity(
                 gate.manifest
                     .live_runs
@@ -908,6 +1073,13 @@ impl Catalog {
             for run in &gate.manifest.live_runs {
                 if replace_set.contains(run.id.as_str()) {
                     retired_keys.push(run.object_key.clone());
+                    new_retired_entries.push(RetiredRunEntry {
+                        id: run.id.clone(),
+                        object_key: run.object_key.clone(),
+                        parquet_http_len: run.parquet_http_len(),
+                        retired_at_gen: next_gen,
+                        retired_at_ms: now_ms,
+                    });
                 } else {
                     next_live.push(run.clone());
                 }
@@ -916,8 +1088,10 @@ impl Catalog {
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
             let mut next = gate.manifest.clone();
-            next.generation += 1;
+            next.generation = next_gen;
             next.live_runs = next_live;
+            self.prune_manifest_retired(&mut next);
+            next.retired_runs.extend(new_retired_entries);
             let body = encode_manifest(&next)?;
 
             let all_new_present = |m: &Manifest| -> bool {
@@ -1007,6 +1181,8 @@ impl Catalog {
         if self.read_only || self.is_fenced_out() {
             return;
         }
+        let now_ms = self.clock.now_ms();
+        let grace_ms = self.deletion_grace.as_millis() as i64;
         let ready_keys: Vec<String> = {
             let mut state = self.retirement.lock().unwrap();
             state.active_snapshots.retain(|(_, w)| w.strong_count() > 0);
@@ -1016,7 +1192,7 @@ impl Catalog {
             for batch in state.retired.drain(..) {
                 let readers_drained =
                     min_live_gen.map_or(true, |min_g| min_g >= batch.retired_at_gen);
-                let grace_elapsed = batch.retired_at.elapsed() >= self.deletion_grace;
+                let grace_elapsed = now_ms.saturating_sub(batch.retired_at_ms) >= grace_ms;
                 if readers_drained && grace_elapsed {
                     ready.extend(batch.keys);
                 } else {
@@ -1126,7 +1302,7 @@ mod tests {
             .await;
         assert!(matches!(
             err,
-            Err(WalPublishError::ConfirmedNotPublished(
+            Err(WalPublishError::Uncertain(
                 KuraError::ManifestConflict(_)
             ))
         ));
@@ -1175,7 +1351,7 @@ mod tests {
             .await;
         assert!(matches!(
             err2,
-            Err(WalPublishError::ConfirmedNotPublished(
+            Err(WalPublishError::Uncertain(
                 KuraError::ManifestConflict(_)
             ))
         ));
@@ -1227,5 +1403,84 @@ mod tests {
         assert_eq!(expired, 2);
         assert!(!catalog.is_fenced_out());
         assert_eq!(catalog.pin().live_runs.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn failover_inherits_persisted_retired_runs_for_gc_and_range_grace() {
+        use std::sync::atomic::AtomicI64;
+
+        struct FakeClock(AtomicI64);
+        impl Clock for FakeClock {
+            fn now_ms(&self) -> i64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let shared = Arc::new(object_store::memory::InMemory::new());
+        let clock = Arc::new(FakeClock(AtomicI64::new(1_000_000)));
+        let io_a = Arc::new(
+            RunIo::with_shared_store(
+                shared.clone(),
+                "test",
+                1024 * 1024,
+                None,
+                0,
+                Arc::new(crate::metrics::Metrics::default()),
+            )
+            .unwrap(),
+        );
+        let cat_a = Catalog::open_with_clock(io_a.clone(), Duration::from_secs(30), clock.clone())
+            .await
+            .unwrap();
+
+        let run_old = dummy_run("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        io_a.put_if_absent(&run_old.object_key, Bytes::from_static(b"old-run-bytes"))
+            .await
+            .unwrap();
+        cat_a
+            .publish_wal(run_old.clone(), None, "d-old".into())
+            .await
+            .unwrap_or_else(|_| panic!("wal publish failed"));
+
+        // Writer A expires `run_old` at t=1_000_000ms (persisted into CURRENT.retired_runs).
+        assert_eq!(cat_a.expire_runs_older_than(10_000).await.unwrap(), 1);
+
+        // Writer B takes over 5 seconds later (still inside 30s grace window).
+        clock.0.store(1_005_000, Ordering::Relaxed);
+        let io_b = Arc::new(
+            RunIo::with_shared_store(
+                shared,
+                "test",
+                1024 * 1024,
+                None,
+                0,
+                Arc::new(crate::metrics::Metrics::default()),
+            )
+            .unwrap(),
+        );
+        let cat_b = Catalog::open_with_clock(io_b.clone(), Duration::from_secs(30), clock.clone())
+            .await
+            .unwrap();
+
+        // Finding #2 proof: Writer B's orphan GC protected set MUST include `run_old` AND
+        // Writer B's HTTP Range lookup still serves `run_old` during grace!
+        let protected = cat_b.verify_ownership_for_gc().await.unwrap();
+        assert!(
+            protected.contains(&run_old.object_key),
+            "failover writer must protect persisted retired_runs from orphan GC"
+        );
+        assert!(
+            cat_b.pin_run_for_range(&run_old.id).is_some(),
+            "failover writer must keep serving retired run over HTTP Range during grace"
+        );
+
+        // Reclaiming before grace elapses must NOT delete `run_old`.
+        cat_b.reclaim_drained_retired().await;
+        assert!(io_b.get_with_etag(&run_old.object_key).await.unwrap().is_some());
+
+        // Advance clock past 30s grace: Writer B reclaims and deletes `run_old` cleanly!
+        clock.0.store(1_035_000, Ordering::Relaxed);
+        cat_b.reclaim_drained_retired().await;
+        assert!(io_b.get_with_etag(&run_old.object_key).await.unwrap().is_none());
     }
 }

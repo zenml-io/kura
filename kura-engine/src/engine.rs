@@ -974,7 +974,7 @@ impl Kura {
         start: u64,
         len: u64,
     ) -> Result<Option<(bytes::Bytes, u64)>> {
-        let Some((key, total_size)) = self.catalog.lookup_run_for_range(run_id) else {
+        let Some((_pin, key, total_size)) = self.catalog.pin_run_for_range(run_id) else {
             return Ok(None);
         };
         if start > total_size || start.saturating_add(len) > total_size {
@@ -2958,6 +2958,7 @@ mod tests {
             fence_nonce: "old".into(),
             live_runs: vec![fake_legacy_ref.clone()],
             recent_receipts: std::collections::VecDeque::new(),
+            retired_runs: Vec::new(),
         };
         leg_io
             .put_if_absent(

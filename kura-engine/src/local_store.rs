@@ -229,6 +229,12 @@ impl ObjectStore for LocalCasStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OsResult<PutResult> {
+        if self.process_lock.is_none() {
+            return Err(OsError::Generic {
+                store: STORE_NAME,
+                source: "read-only LocalCasStore cannot mutate files".into(),
+            });
+        }
         let target = self.resolve_path(location)?;
         let tmp_dir = self.tmp_dir.clone();
         let lock = self.write_lock.clone();
@@ -462,6 +468,12 @@ impl ObjectStore for LocalCasStore {
     }
 
     async fn delete(&self, location: &ObjPath) -> OsResult<()> {
+        if self.process_lock.is_none() {
+            return Err(OsError::Generic {
+                store: STORE_NAME,
+                source: "read-only LocalCasStore cannot delete files".into(),
+            });
+        }
         let target = self.resolve_path(location)?;
         let lock = self.write_lock.clone();
         let proc_lock = self.process_lock.clone();
