@@ -1,98 +1,113 @@
 # Kura
 
-**Object-storage-native trace engine for AI agents.** Single Rust binary, S3-only (zero Postgres), Parquet-grade Zstd compression, 1–2 S3 range GETs on cold reads, and sub-millisecond warm metadata and full-text queries.
+**Fast, cheap S3 storage for AI agent traces — one Rust binary, no database to run.**
+
+## TL;DR: Why we built this (and what we tried first)
+
+AI agent traces don't look like normal web logs. One trace can hold multi-megabyte prompts and tool dumps, span a multi-turn conversation thread, and receive eval scores 4–8 hours later. We wanted to store all of that directly on S3 (cheap, durable, no Postgres or ClickHouse cluster to babysit) while keeping trace inspection and keyword search snappy.
+
+Before writing a line of engine code, we built a realistic agent-trace benchmark and tested the two obvious options on S3:
+
+- **We tried [Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store). It is very fast once data is already in RAM, *but* it inflated 1.27 GB of traces into **634 MB** (30× bigger than Parquet), downloaded the entire 634 MB file just to display 9 spans (**2.2 seconds** on a cold read), required a separate Postgres database, rejected binary OpenTelemetry (`HTTP 415`), and had a 1-second bug where fresh queries returned empty right after compaction.
+- **We tried DuckDB over Parquet & Vortex on S3.** Parquet compressed those same traces down to **21 MB** (great S3 bills!), *but* searching prompts for an error keyword had to scan every file linearly (**3.4–4.9 seconds** at 1M spans), warm queries still hit S3 to check file headers (~50–84 ms floor), Vortex inflated text 8× and bypassed DuckDB's cache, and neither ships with OpenTelemetry ingestion.
+
+**What Kura does instead:** Kura combines the best half of each. It stores your traces in standard compressed Parquet on S3 (tiny bills — **22 MB** at 50k spans, **464 MB** for 1M spans / 26.7 GB raw), packs three tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
+
+- **28× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
+- **10–243× faster full-text search than DuckDB** at 1M spans (14 ms warm RAM / 497 ms cold vs. 3.4–4.9 s).
+- **Zero S3 calls after a container restart** when local NVMe caching is enabled (16–38 ms post-restart).
+- **Bounded memory at scale:** ingests and auto-compacts **1,000,008 spans (26.7 GB raw)** in **1.59 GB peak RAM**, with **68–106 MB** query memory.
+- **Crash-safe and OTLP-native:** survives dropped S3 writes and `SIGKILL` crashes with zero ghost data, and accepts both binary OTLP/protobuf and OTLP/JSON out of the box.
 
 ---
 
 ## Benchmarks
 
-Evaluated on 50,016 realistic AI agent spans (**1.27 GB** raw JSON payloads — multi-turn threads, 50 KB–5 MB repeated prompts/tool outputs, 4–8h late-arriving spans) over S3 with **20 ms simulated RTT**. Every query is checked for exact row, order, and payload SHA-256 parity against DuckDB.
+All numbers below use a frozen synthetic AI agent workload (multi-turn threads, 50 KB–5 MB prompts/tool outputs, 4–8h late-arriving eval spans) over S3 with **20 ms simulated network RTT**. Every query result is verified for exact row, order, and payload SHA-256 parity against DuckDB.
+
+### 1. Head-to-head at 50,000 spans (1.27 GB raw)
 
 ![Cold S3 vs. Warm Cache Query Latency](docs/assets/benchmark_latency.svg)
 
 ![Storage Footprint and Cold S3 Read Amplification](docs/assets/storage_and_read_amp.svg)
 
-### Capability & Reliability Matrix
+### 2. Scaling to 1,000,000 spans (26.7 GB raw)
 
-| Capability | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
+At 20× the data (1,000,008 spans), DuckDB's linear prompt search slows to **3.4–4.9 seconds** and needs **1.5–2.0 GB RAM** per query. Kura auto-compacts in bounded 55k-span batches (**1.59 GB peak RAM**), prunes runs with per-run Bloom filters, and serves warm NVMe restarts with **0 S3 requests**.
+
+![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
+
+### Scorecard
+
+| What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
 | :--- | :---: | :---: | :---: | :---: |
-| **50k S3 storage** (1.27 GB raw) | **22.4 MB** | 20.8 MB | 173.8 MB | 633.7 MB |
-| **Cold S3 queries** (20 ms RTT) | **36–72 ms** (1–2 GETs) | 166–440 ms | 126–912 ms | 1,992–2,300 ms |
-| **Warm FTS count by agent** | **0.92 ms** (0 S3 calls) | 222 ms (6 HEADs) | 868 ms (20 GETs) | 4.23 ms |
-| **OTLP/protobuf + `tool_io_text`** | **Yes (51.2 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
-| **External DB required** | **None (S3 CAS)** | None | None | Postgres |
-| **Post-compaction visibility gap** | **0 ms (atomic swap)** | N/A | N/A | ~1,000 ms bug |
-| **S3 PUT fault & `SIGKILL` recovery** | **Pass (3/3)** | N/A | N/A | Fail (post-compact gap) |
+| **Storage on S3** (50k / 1M spans) | **22.4 MB / 464 MB** | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
+| **Cold trace load** (50k / 1M) | **61 ms / 72 ms** | 166 ms / 252 ms | 159 ms / — | 2,199 ms / — |
+| **Warm keyword search** (50k / 1M) | **0.9 ms / 14 ms** | 222 ms / 3,387 ms | 868 ms / — | 4.2 ms / — |
+| **Post-restart NVMe trace load (1M)** | **15.6 ms (0 S3 calls)** | 59.9 ms (27 HEADs) | — | — |
+| **OTLP/protobuf + `tool_io_text`** | **Yes (51 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
+| **Extra database needed** | **None (S3 only)** | None | None | Postgres |
+| **Fault & `SIGKILL` recovery** | **Pass (3/3, 0 ms gap)** | N/A | N/A | 1s empty-read bug |
 
 ---
 
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-    Ingest["OTLP/protobuf · OTLP/JSON · Bulk JSON"] --> Wire["wire.rs<br/>Strict ID & GenAI validation"]
-    Wire --> Builder["run.rs<br/>Thread-major Parquet + 3 Zstd sidecars"]
-    Builder -->|"1. PUT If-None-Match"| RunObj["S3: runs/{ulid}.krun<br/>[parquet | routes | filter | fts]"]
-    Builder -->|"2. PUT If-Match CAS"| Current["S3: CURRENT manifest<br/>Live runs + fence nonce + receipts"]
-    Current --> View["ArcSwap&lt;Manifest&gt;<br/>Lock-free pinned snapshots"]
-    View --> Query["query.rs<br/>1–2 range GETs cold · 0 calls warm"]
-    RunObj --> Cache["RunIo Byte-Weighted RAM Cache<br/>Raw ranges + decoded sidecars"]
+    Ingest["OTLP/protobuf · OTLP/JSON · Bulk JSON"] --> Wire["Validate & normalize"]
+    Wire --> Builder["Pack Parquet + 3 Zstd sidecars"]
+    Builder -->|"1. Conditional PUT"| RunObj["S3: runs/{ulid}.krun<br/>[parquet | routes | filter | fts]"]
+    Builder -->|"2. Atomic CAS PUT"| Current["S3: CURRENT manifest<br/>Live runs + Bloom filters"]
+    Current --> View["Lock-free snapshot<br/>(ArcSwap)"]
+    RunObj --> Cache["RAM + optional NVMe cache<br/>(immutable, 0 S3 HEADs)"]
+    View --> Query["Fast Queries<br/>Trace · Thread · Filter · FTS"]
     Cache --> Query
 ```
 
-### Core Innovations
+- **One S3 manifest replaces Postgres:** A single `CURRENT` file updated with S3 `If-Match` compare-and-swap decides which runs are live. If S3 drops a response mid-commit, Kura re-reads `CURRENT` before touching any uploaded file. Old files are only deleted after every active query finishes reading them.
+- **Standard Parquet + three tiny sidecars per file:** Every `.krun` object holds thread-sorted Zstd Parquet alongside tiny compressed indexes (`routes` for trace/thread byte offsets, `filter` for top-K metadata without reading prompts, and `fts` for exact substring search).
+- **Bounded-RAM background compaction + Bloom pruning:** As traces arrive, a background worker merges WAL files in 55k-span batches without rewriting older compacted files. Compact per-run Bloom filters inside `CURRENT` let trace and thread queries skip non-matching files without making S3 requests.
+- **Two-tier immutable cache (RAM + optional NVMe):** Because every `.krun` file has a unique ULID name and never changes, cached byte ranges never go stale — warm queries and NVMe restarts make **0 S3 GETs and 0 S3 HEADs**.
 
-- **Zero-Postgres atomic S3 catalog (`CURRENT` CAS):** One S3 manifest updated with `If-Match` ETag compare-and-swap owns all visibility. On an ambiguous S3 failure (such as a dropped response), Kura reads `CURRENT` back before ever deleting a WAL object. Compaction swaps in-process snapshots via `ArcSwap` and defers deleting retired S3 runs until every pinned reader finishes.
-- **Unified packed runs with split Zstd sidecars:** Every WAL and compacted run is one immutable S3 object containing four exact byte ranges stored in `CURRENT`:
-  - `parquet` — Zstd Parquet sorted **thread-major** `(thread_id, turn_index, trace_id, start_time_ms, span_id)` with wide-string stats disabled so both single traces and full multi-turn threads sit in 1 contiguous row group.
-  - `routes` — tiny trace/thread routing table + Parquet footer (~85 KB) for 2-GET cold reads with `RowSelection` pushdown.
-  - `filter` — covering `(agent, status)` metadata index for 1-GET cold / 0.67 ms warm top-K filtering without touching wide prompts.
-  - `fts` — `fst` + `roaring` exact-substring index across `prompt`, `completion`, and `tool_io_text` (with projected 4-column Parquet fallback for punctuation phrases and DuckDB-exact Unicode casefolding).
-- **Zero-HEAD warm cache:** Because every `.krun` object is immutable and content-addressed by ULID, Kura caches raw byte ranges and decoded sidecars in RAM without ever issuing warm S3 `HEAD` revalidations.
-- **Native OTLP/protobuf & OTLP/JSON:** Both encodings share one attribute mapper (preserving `tool_io_text`, `gen_ai.*`, and nested attributes) and return spec-compliant `ExportTraceServiceResponse` protobuf payloads.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design rationale and module map.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, HTTP/Rust API contract, and design trade-offs.
 
 ---
 
 ## Quick Start
 
-### 1. Build & test the Rust engine (`kura-engine/`)
+### Run Kura locally
 
 ```bash
 cd kura-engine
 cargo test
 cargo build --release
-```
 
-Run `kura` against any S3-compatible endpoint (AWS S3, VersityGW, MinIO, R2):
-
-```bash
 ./target/release/kura \
   --listen 127.0.0.1:8080 \
   --s3-endpoint http://127.0.0.1:19000 \
   --s3-bucket kura-traces \
-  --s3-prefix prod
+  --s3-prefix prod \
+  --disk-cache-dir /tmp/kura-cache \
+  --disk-cache-mb 2048
 ```
 
-### 2. Reproduce the frozen benchmark suite (`src/kura_bench/`)
+### Reproduce the benchmarks
 
 ```bash
-# Start local S3 (VersityGW with conditional PUTs) and Postgres (for Zenith baseline)
+# Start local S3 (VersityGW with conditional PUTs) and Postgres (for Zenith)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait
 
-# Install Python harness dependencies and run unit tests
+# Install Python harness and run unit tests
 uv sync --extra dev --python 3.14
 uv run pytest
 
-# Copy release binary and run the 50k benchmark + OTLP + 200 MB stress + fault suite
+# Copy release binary
 mkdir -p .cache/.bin && cp kura-engine/target/release/kura .cache/.bin/kura
+
+# 50k head-to-head + OTLP + 200 MB stress + fault tests
 uv run kura-bench run-kura --dataset-dir .data/medium --results .data/results/kura_5x.json --iterations 5 --s3-latency-ms 20.0
+
+# 1,000,000-span scale benchmark (Kura Cold S3 + NVMe Restart + Warm RAM vs DuckDB Parquet)
+uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/scale_1m.json --preset full --iterations 3 --s3-latency-ms 20.0
 ```
-
-### Repository Layout
-
-- [`kura-engine/`](kura-engine/) — Rust trace storage engine and HTTP/OTLP server (`kura` binary)
-- [`src/kura_bench/`](src/kura_bench/) — Frozen benchmark generator, DuckDB ground-truth oracle, wire-counting `S3Proxy`, and fault-injection suites
-- [`scripts/generate_charts.py`](scripts/generate_charts.py) — Deterministic generator for the SVG charts in [`docs/assets/`](docs/assets/)
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Synthesized architecture, tradeoffs, and HTTP/Rust API contract

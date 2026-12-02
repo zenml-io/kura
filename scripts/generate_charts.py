@@ -49,6 +49,35 @@ COLD_READ_MB = [
     ("zenith", "Zenith", 633.70, "633.7 MB · full seg"),
 ]
 
+# Verified 3-run medians on .data/full_1m (1,000,008 spans, 26.72 GB raw, 20 ms S3 RTT).
+# Source: .data/results/scale_1m.json.
+SCALE_1M_SERIES = [
+    ("kura_ram", "Kura Warm RAM (0 S3)", "#0F766E"),
+    ("kura_nvme", "Kura NVMe Restart (0 S3)", "#14B8A6"),
+    ("kura_cold", "Kura Cold S3", "#0284C7"),
+    ("pq_warm", "DuckDB Parquet Warm", "#475569"),
+    ("pq_cold", "DuckDB Parquet Cold", "#94A3B8"),
+]
+
+SCALE_1M_MS = [
+    (
+        "Trace Load (24 spans)",
+        {"kura_ram": 10.82, "kura_nvme": 15.57, "kura_cold": 72.40, "pq_warm": 59.91, "pq_cold": 251.62},
+    ),
+    (
+        "Metadata Filter (top-50)",
+        {"kura_ram": 0.57, "kura_nvme": 31.18, "kura_cold": 106.18, "pq_warm": 84.07, "pq_cold": 1457.28},
+    ),
+    (
+        "FTS Count by Agent (1M spans)",
+        {"kura_ram": 13.96, "kura_nvme": 307.94, "kura_cold": 496.63, "pq_warm": 3386.76, "pq_cold": 4893.22},
+    ),
+    (
+        "Thread Reconstruct (118 spans)",
+        {"kura_ram": 30.72, "kura_nvme": 38.39, "kura_cold": 107.27, "pq_warm": 70.99, "pq_cold": 264.50},
+    ),
+]
+
 
 def fmt_ms(v: float) -> str:
     if v >= 1000:
@@ -222,14 +251,95 @@ def render_storage_svg() -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_scale_1m_svg() -> str:
+    w, h = 780, 462
+    left_x = 26
+    bar_x = 220
+    chart_w = 455
+    top_y = 104
+    group_h = 74
+    bar_h = 10
+    bar_gap = 2.5
+
+    min_log = math.log10(0.4)
+    max_log = math.log10(7500.0)
+
+    def x_pos(val: float) -> float:
+        t = (math.log10(max(val, 0.4)) - min_log) / (max_log - min_log)
+        return bar_x + max(0.0, min(1.0, t)) * chart_w
+
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet">',
+        "  <style>",
+        "    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }",
+        "    .title { font-size: 16px; font-weight: 700; fill: #0F172A; }",
+        "    .sub { font-size: 11.5px; fill: #475569; }",
+        "    .group-label { font-size: 11.5px; font-weight: 600; fill: #1E293B; }",
+        "    .val { font-size: 10px; fill: #334155; font-variant-numeric: tabular-nums; }",
+        "    .val-kura { font-size: 10px; font-weight: 700; fill: #0F766E; font-variant-numeric: tabular-nums; }",
+        "    .tick { font-size: 9.8px; fill: #64748B; }",
+        "    .legend { font-size: 10.5px; fill: #334155; }",
+        "    .pill-bg { fill: #F0FDFA; stroke: #99F6E4; }",
+        "    .pill-txt { font-size: 10.2px; font-weight: 600; fill: #115E59; }",
+        "  </style>",
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
+        '  <text x="26" y="31" class="title">At 1,000,000 Spans (26.7 GB raw): Kura vs. Sorted DuckDB Parquet</text>',
+        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 464 MB total on S3</text>',
+    ]
+
+    # Compact legend across 1 clean row
+    lx = 26.0
+    for _key, label, color in SCALE_1M_SERIES:
+        lines.append(f'  <rect x="{lx:.0f}" y="62" width="10" height="10" rx="2.5" fill="{color}"/>')
+        lines.append(f'  <text x="{lx + 14:.0f}" y="70.5" class="legend">{label}</text>')
+        lx += len(label) * 6.05 + 22
+
+    grid_top = top_y - 12
+    grid_bottom = top_y + len(SCALE_1M_MS) * group_h - 8
+    for t in [1, 10, 100, 1000, 5000]:
+        gx = x_pos(float(t))
+        lines.append(
+            f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
+        )
+        tlabel = f"{t // 1000}s" if t >= 1000 else f"{t} ms"
+        lines.append(
+            f'  <text x="{gx:.1f}" y="{grid_bottom + 14}" text-anchor="middle" class="tick">{tlabel}</text>'
+        )
+
+    for gi, (glabel, vals) in enumerate(SCALE_1M_MS):
+        gy = top_y + gi * group_h
+        lines.append(f'  <text x="{left_x}" y="{gy + 32}" class="group-label">{glabel}</text>')
+        for si, (skey, _slabel, color) in enumerate(SCALE_1M_SERIES):
+            v = vals[skey]
+            by = gy + si * (bar_h + bar_gap)
+            bw = max(5.0, x_pos(v) - bar_x)
+            lines.append(
+                f'  <rect x="{bar_x}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="2.5" fill="{color}"/>'
+            )
+            cls = "val-kura" if skey.startswith("kura") else "val"
+            lines.append(
+                f'  <text x="{bar_x + bw + 5:.1f}" y="{by + 8.5:.1f}" class="{cls}">{fmt_ms(v)}</text>'
+            )
+
+    lines.append('  <rect x="26" y="418" width="728" height="30" rx="8" class="pill-bg"/>')
+    lines.append(
+        '  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M ingest + compaction peak RSS: 1.59 GB (on 26.7 GB raw) · Query RSS: 68–106 MB (DuckDB: 1.5–2.0 GB) · NVMe restart: 0 S3 calls</text>'
+    )
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     lat_path = OUT_DIR / "benchmark_latency.svg"
     sto_path = OUT_DIR / "storage_and_read_amp.svg"
+    scale_path = OUT_DIR / "scale_1m.svg"
     lat_path.write_text(render_latency_svg(), encoding="utf-8")
     sto_path.write_text(render_storage_svg(), encoding="utf-8")
+    scale_path.write_text(render_scale_1m_svg(), encoding="utf-8")
     print(f"Wrote {lat_path} ({lat_path.stat().st_size} B)")
     print(f"Wrote {sto_path} ({sto_path.stat().st_size} B)")
+    print(f"Wrote {scale_path} ({scale_path.stat().st_size} B)")
 
 
 if __name__ == "__main__":
