@@ -1,9 +1,10 @@
-//! Unified packed immutable run (`runs/{run_id}.krun`):
-//!   [ parquet_bytes | routes_bytes | filter_bytes | fts_bytes ]
+//! Unified packed immutable Parquet-polyglot run (`runs/{run_id}.krun`):
+//!   [ parquet_row_groups | routes_bytes | filter_bytes | fts_bytes | parquet_footer ]
 //!
+//! Placing the standard Parquet footer at the very end makes every `.krun` object a 100% valid
+//! Parquet file directly readable by DuckDB, PyArrow, Polars, and Athena with ZERO extra bytes
+//! and ZERO extra S3 PUTs, while every row group stays at its exact original byte offset from 0.
 //! Both fresh WAL ingests and compacted runs use this exact layout and reader path.
-//! Each Parquet row group is fetched on demand via a single S3 range GET using the
-//! pre-recorded byte range and Parquet footer stored inside `routes`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
@@ -642,15 +643,21 @@ pub(crate) fn build_run(
     // 5. Build exact-substring FTS sidecar
     let fts_bytes = build_fts_bytes(&spans, zstd_level)?;
 
-    // 6. Pack into one immutable object: [parquet | routes | filter | fts]
+    // 6. Pack into one immutable Parquet-polyglot object:
+    //    [ parquet_row_groups_and_page_indexes | routes | filter | fts | parquet_footer ]
+    // Every Parquet row group stays at its exact original offset from byte 0, while placing the
+    // Thrift footer + `PAR1` magic at the end makes every `.krun` directly readable by DuckDB,
+    // PyArrow, Polars, and Athena with zero extra bytes!
+    let data_end = parquet_footer_offset as usize;
+    let footer_slice = &parquet_bytes[data_end..];
     let total_len =
-        parquet_bytes.len() + routes_bytes.len() + filter_bytes.len() + fts_bytes.len();
+        data_end + routes_bytes.len() + filter_bytes.len() + fts_bytes.len() + footer_slice.len();
     let mut packed = Vec::with_capacity(total_len);
     let parquet_ext = Extent {
         offset: 0,
         len: parquet_bytes.len() as u64,
     };
-    packed.extend_from_slice(&parquet_bytes);
+    packed.extend_from_slice(&parquet_bytes[..data_end]);
 
     let routes_ext = Extent {
         offset: packed.len() as u64,
@@ -669,6 +676,8 @@ pub(crate) fn build_run(
         len: fts_bytes.len() as u64,
     };
     packed.extend_from_slice(&fts_bytes);
+
+    packed.extend_from_slice(footer_slice);
 
     let object_bytes = Bytes::from(packed);
     let run_ref = RunRef {

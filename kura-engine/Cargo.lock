@@ -1235,10 +1235,12 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "arrow",
+ "async-trait",
  "axum",
  "bincode",
  "blake3",
  "bytes",
+ "chrono",
  "clap",
  "crc32fast",
  "flate2",

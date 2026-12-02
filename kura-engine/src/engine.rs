@@ -31,6 +31,11 @@ use crate::store::{PutOutcome, RunIo, S3Config};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub s3: S3Config,
+    /// Optional local single-process data directory (`--data-dir`). When set, Kura stores
+    /// `CURRENT` and `runs/*.krun` directly on local disk using atomic conditional writes and an
+    /// exclusive writer lock file (`.kura.lock`), with zero S3 or Docker required.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
     /// Byte-weighted RAM cache ceiling for immutable object ranges (default 512 MiB).
     pub cache_max_bytes: u64,
     /// Optional local NVMe directory for persistent immutable range caching across restarts.
@@ -71,6 +76,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             s3: S3Config::default(),
+            data_dir: None,
             cache_max_bytes: 512 * 1024 * 1024,
             disk_cache_dir: None,
             disk_cache_max_bytes: 2 * 1024 * 1024 * 1024,
@@ -121,6 +127,27 @@ pub struct EngineStats {
     pub cache_entries: u64,
     pub disk_cache_bytes: u64,
     pub disk_cache_entries: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveRunInfo {
+    pub id: String,
+    pub kind: String,
+    pub row_count: u32,
+    pub object_bytes: u64,
+    pub min_start_ms: i64,
+    pub max_start_ms: i64,
+    pub object_key: String,
+    pub http_path: String,
+    pub s3_uri: Option<String>,
+    pub local_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveRunsResponse {
+    pub generation: u64,
+    pub storage_mode: String,
+    pub runs: Vec<LiveRunInfo>,
 }
 
 struct InFlightUploadGuard {
@@ -201,17 +228,27 @@ impl Drop for Kura {
 }
 
 impl Kura {
-    /// Open Kura against S3. Writers recover and fence `CURRENT`; `--read-only` replicas
-    /// read `CURRENT` without fencing and poll its ETag for lock-free snapshot refreshes.
+    /// Open Kura against S3 (default) or a local single-process `--data-dir`.
+    /// Writers recover and fence `CURRENT`; `--read-only` replicas read `CURRENT` without fencing.
     pub async fn open(cfg: Config) -> Result<Self> {
         let metrics = Arc::new(Metrics::default());
-        let io = Arc::new(RunIo::s3(
-            &cfg.s3,
-            cfg.cache_max_bytes,
-            cfg.disk_cache_dir.clone(),
-            cfg.disk_cache_max_bytes,
-            metrics.clone(),
-        )?);
+        let io = if let Some(ref dir) = cfg.data_dir {
+            Arc::new(RunIo::local_dir(
+                dir.clone(),
+                &cfg.s3.prefix,
+                cfg.read_only,
+                cfg.cache_max_bytes,
+                metrics.clone(),
+            )?)
+        } else {
+            Arc::new(RunIo::s3(
+                &cfg.s3,
+                cfg.cache_max_bytes,
+                cfg.disk_cache_dir.clone(),
+                cfg.disk_cache_max_bytes,
+                metrics.clone(),
+            )?)
+        };
         let catalog = if cfg.read_only {
             Arc::new(Catalog::open_read_only(io.clone()).await?)
         } else {
@@ -748,6 +785,160 @@ impl Kura {
             .fetch_add(1, Ordering::Relaxed);
         let snap = self.catalog.pin();
         execute_fts_search_spans(&self.io, &snap, needle, limit).await
+    }
+
+    /// Snapshot live runs for external SQL engines (DuckDB, Polars, Athena) so they read the
+    /// exact `CURRENT` manifest set without double-counting during compaction.
+    pub fn live_runs_info(&self) -> LiveRunsResponse {
+        let snap = self.catalog.pin();
+        let storage_mode = if self.cfg.data_dir.is_some() {
+            "local".to_string()
+        } else {
+            "s3".to_string()
+        };
+        let runs = snap
+            .live_runs
+            .iter()
+            .map(|r| {
+                let kind = match r.kind {
+                    RunKind::Wal => "wal",
+                    RunKind::Compacted => "compacted",
+                };
+                let (s3_uri, local_path) = if let Some(ref dir) = self.cfg.data_dir {
+                    let abs = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    let p = abs.join(&r.object_key);
+                    (None, Some(p.to_string_lossy().into_owned()))
+                } else {
+                    (
+                        Some(format!("s3://{}/{}", self.cfg.s3.bucket, r.object_key)),
+                        None,
+                    )
+                };
+                LiveRunInfo {
+                    id: r.id.clone(),
+                    kind: kind.to_string(),
+                    row_count: r.row_count,
+                    object_bytes: r.object_bytes,
+                    min_start_ms: r.min_start_ms,
+                    max_start_ms: r.max_start_ms,
+                    object_key: r.object_key.clone(),
+                    http_path: format!("/v1/runs/{}.parquet", r.id),
+                    s3_uri,
+                    local_path,
+                }
+            })
+            .collect();
+        LiveRunsResponse {
+            generation: snap.generation,
+            storage_mode,
+            runs,
+        }
+    }
+
+    /// Generate a ready-to-run DuckDB `CREATE OR REPLACE VIEW` SQL statement over the exact live
+    /// `.krun` Parquet-polyglot runs pinned in `CURRENT`.
+    /// `source`: `"http"` (default — reads via Kura's cached HTTP Range endpoint), `"s3"`, or `"local"`.
+    pub fn duckdb_view_sql(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
+        if view_name.is_empty()
+            || !view_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(KuraError::InvalidInput(format!(
+                "invalid SQL view name '{view_name}'"
+            )));
+        }
+        let info = self.live_runs_info();
+        if info.runs.is_empty() {
+            return Ok(format!(
+                "-- Kura generation {} (0 live runs)\n\
+                 CREATE OR REPLACE VIEW {view_name} AS\n\
+                 SELECT\n\
+                   CAST(NULL AS VARCHAR) AS trace_id,\n\
+                   CAST(NULL AS VARCHAR) AS span_id,\n\
+                   CAST(NULL AS VARCHAR) AS parent_span_id,\n\
+                   CAST(NULL AS VARCHAR) AS thread_id,\n\
+                   CAST(NULL AS INTEGER) AS turn_index,\n\
+                   CAST(NULL AS VARCHAR) AS agent,\n\
+                   CAST(NULL AS VARCHAR) AS name,\n\
+                   CAST(NULL AS VARCHAR) AS span_type,\n\
+                   CAST(NULL AS VARCHAR) AS status,\n\
+                   CAST(NULL AS VARCHAR) AS model,\n\
+                   CAST(NULL AS VARCHAR) AS provider,\n\
+                   CAST(NULL AS VARCHAR) AS tool_name,\n\
+                   CAST(NULL AS BIGINT) AS start_time_ms,\n\
+                   CAST(NULL AS BIGINT) AS end_time_ms,\n\
+                   CAST(NULL AS BIGINT) AS arrival_time_ms,\n\
+                   CAST(NULL AS INTEGER) AS input_tokens,\n\
+                   CAST(NULL AS INTEGER) AS output_tokens,\n\
+                   CAST(NULL AS DOUBLE) AS cost_usd,\n\
+                   CAST(NULL AS VARCHAR) AS prompt,\n\
+                   CAST(NULL AS VARCHAR) AS completion,\n\
+                   CAST(NULL AS VARCHAR) AS tool_io_text,\n\
+                   CAST(NULL AS VARCHAR) AS attributes_json\n\
+                 WHERE FALSE;\n",
+                info.generation
+            ));
+        }
+
+        let trimmed_base = base_url.trim_end_matches('/');
+        let mut uris = Vec::with_capacity(info.runs.len());
+        for r in &info.runs {
+            let uri = match source {
+                "s3" => r.s3_uri.clone().ok_or_else(|| {
+                    KuraError::InvalidInput("source=s3 requires S3 storage mode".into())
+                })?,
+                "local" | "file" => r.local_path.clone().ok_or_else(|| {
+                    KuraError::InvalidInput("source=local requires --data-dir mode".into())
+                })?,
+                "http" => format!("{trimmed_base}{}", r.http_path),
+                other => {
+                    return Err(KuraError::InvalidInput(format!(
+                        "unsupported DuckDB view source '{other}' (expected http, s3, or local)"
+                    )));
+                }
+            };
+            let escaped = uri.replace('\'', "''");
+            uris.push(format!("  '{escaped}'"));
+        }
+        Ok(format!(
+            "-- Kura generation {} ({} live Parquet-polyglot runs, source={source})\n\
+             CREATE OR REPLACE VIEW {view_name} AS\n\
+             SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n",
+            info.generation,
+            info.runs.len(),
+            uris.join(",\n")
+        ))
+    }
+
+    /// Look up total object size for a live (or grace-retained) run for HTTP HEAD/Range requests.
+    pub fn run_object_size(&self, run_id: &str) -> Option<u64> {
+        self.catalog.lookup_run_for_range(run_id).map(|(_, sz)| sz)
+    }
+
+    /// Serve an arbitrary byte range `[start..start+len)` of a live (or grace-retained) `.krun`
+    /// object through Kura's RAM + NVMe cache (for DuckDB / Polars HTTP Range reads).
+    pub async fn read_run_range(
+        &self,
+        run_id: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Option<(bytes::Bytes, u64)>> {
+        let Some((key, total_size)) = self.catalog.lookup_run_for_range(run_id) else {
+            return Ok(None);
+        };
+        if start > total_size || start.saturating_add(len) > total_size {
+            return Err(KuraError::InvalidInput(format!(
+                "range [{start}..{}) exceeds object size {total_size}",
+                start.saturating_add(len)
+            )));
+        }
+        let bytes = if len <= self.io.max_cache_entry_bytes() {
+            self.io.get_range_cached(&key, start, len).await?
+        } else {
+            self.io.get_range_uncached(&key, start, len).await?
+        };
+        Ok(Some((bytes, total_size)))
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -1834,14 +2025,17 @@ mod tests {
         assert_eq!(v1_decoded.traces.len(), 1);
         assert_eq!(v1_decoded.row_groups.len(), v2_decoded.row_groups.len());
 
-        // Repack object with v1 routes and publish into engine: trace read, list_threads, and compaction all work!
-        let pq_slice = &built.object_bytes[0..built.run_ref.parquet.len as usize];
+        // Repack object with legacy [parquet | v1_routes | filter | fts] layout and verify
+        // trace read, list_threads, and compaction all work seamlessly!
+        let data_end = v2_decoded.parquet_footer_offset as usize;
+        let pq_data_slice = &built.object_bytes[0..data_end];
         let filter_slice = &built.object_bytes
             [built.run_ref.filter.offset as usize..(built.run_ref.filter.offset + built.run_ref.filter.len) as usize];
         let fts_slice = &built.object_bytes
             [built.run_ref.fts.offset as usize..(built.run_ref.fts.offset + built.run_ref.fts.len) as usize];
         let mut repacked = Vec::new();
-        repacked.extend_from_slice(pq_slice);
+        repacked.extend_from_slice(pq_data_slice);
+        repacked.extend_from_slice(&v2_decoded.parquet_footer_bytes);
         let routes_off = repacked.len() as u64;
         repacked.extend_from_slice(&v1_zstd);
         let filter_off = repacked.len() as u64;
@@ -2105,5 +2299,104 @@ mod tests {
                 .await,
             Err(KuraError::StorageUnavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn wave4_footer_last_polyglot_parquet_local_data_dir_lock_and_duckdb_view() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 60,
+            ..Default::default()
+        };
+        let writer = Kura::open(cfg.clone()).await.unwrap();
+
+        // A second writer opening the same --data-dir MUST fail fast on .kura.lock!
+        let second_writer = Kura::open(cfg.clone()).await;
+        assert!(
+            matches!(second_writer, Err(KuraError::ManifestConflict(_))),
+            "second writer on same --data-dir must fail fast"
+        );
+
+        // Ingest two batches into local disk mode.
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("loc-1".into()),
+                spans: vec![
+                    make_span(301, 3001, "th-loc-1", 0, "planner", "ok", 10_000, "local alpha"),
+                    make_span(301, 3002, "th-loc-1", 1, "planner", "error", 10_500, "local rate limit"),
+                ],
+            })
+            .await
+            .unwrap();
+
+        // A --read-only instance CAN open the same --data-dir concurrently alongside the live writer!
+        let ro_cfg = Config {
+            read_only: true,
+            ..cfg.clone()
+        };
+        let ro = Kura::open(ro_cfg).await.unwrap();
+        assert_eq!(ro.query_trace(TraceId(301)).await.unwrap().len(), 2);
+
+        // Verify the on-disk `.krun` object is a 100% valid standalone Parquet file (footer-last)!
+        let info = writer.live_runs_info();
+        assert_eq!(info.storage_mode, "local");
+        assert_eq!(info.runs.len(), 1);
+        let run_id = info.runs[0].id.clone();
+        let local_file = info.runs[0].local_path.as_ref().unwrap();
+        let raw_krun = bytes::Bytes::from(std::fs::read(local_file).unwrap());
+        assert!(raw_krun.starts_with(b"PAR1"));
+        assert!(raw_krun.ends_with(b"PAR1"));
+        let reader = ParquetRecordBatchReaderBuilder::try_new(raw_krun)
+            .expect("footer-last .krun must parse directly as standard Parquet")
+            .build()
+            .unwrap();
+        let parquet_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(parquet_rows, 2);
+
+        // Verify DuckDB view SQL generation for both http and local sources + Range reads.
+        let sql_http = writer
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .unwrap();
+        assert!(sql_http.contains(&format!("http://127.0.0.1:18095/v1/runs/{run_id}.parquet")));
+        let sql_local = writer
+            .duckdb_view_sql("local", "http://127.0.0.1:18095", "kura_spans")
+            .unwrap();
+        assert!(sql_local.contains(local_file));
+
+        let total_sz = writer.run_object_size(&run_id).unwrap();
+        let (tail, sz) = writer
+            .read_run_range(&run_id, total_sz - 4, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sz, total_sz);
+        assert_eq!(tail.as_ref(), b"PAR1");
+
+        // Compact, then verify retired run is STILL readable during grace window for in-flight DuckDB queries!
+        writer.compact_all().await.unwrap();
+        assert!(writer.run_object_size(&run_id).is_some());
+
+        // Read-only local replica picks up compaction cleanly.
+        assert!(ro.refresh_replica().await.unwrap());
+        assert_eq!(ro.query_trace(TraceId(301)).await.unwrap().len(), 2);
+
+        // Drop writer (releasing .kura.lock) and reopen cleanly from local disk!
+        writer.shutdown().await;
+        drop(writer);
+        drop(ro);
+        let reopened = Kura::open(cfg).await.unwrap();
+        assert_eq!(reopened.query_trace(TraceId(301)).await.unwrap().len(), 2);
+        assert_eq!(
+            reopened
+                .query_fts_count_by_agent("rate limit")
+                .await
+                .unwrap()[0]
+                .match_count,
+            1
+        );
     }
 }

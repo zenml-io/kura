@@ -22,6 +22,9 @@ struct Cli {
     s3_secret_key: String,
     #[arg(long, env = "KURA_S3_PREFIX", default_value = "kura")]
     s3_prefix: String,
+    /// Optional local single-process data directory (no S3 or Docker required).
+    #[arg(long, env = "KURA_DATA_DIR")]
+    data_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 512)]
     cache_mb: u64,
     #[arg(long, env = "KURA_DISK_CACHE_DIR")]
@@ -74,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allow_http: true,
             max_retries: cli.s3_max_retries,
         },
+        data_dir: cli.data_dir,
         cache_max_bytes: cli.cache_mb * 1024 * 1024,
         disk_cache_dir: cli.disk_cache_dir,
         disk_cache_max_bytes: cli.disk_cache_mb * 1024 * 1024,

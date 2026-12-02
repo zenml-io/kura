@@ -9,6 +9,7 @@ mod catalog;
 mod disk_cache;
 mod engine;
 mod index;
+mod local_store;
 mod metrics;
 mod model;
 mod query;
@@ -17,7 +18,7 @@ pub mod server;
 mod store;
 mod wire;
 
-pub use engine::{CompactReport, Config, EngineStats, Kura};
+pub use engine::{CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse};
 pub use model::{
     AgentCount, CommitReceipt, GcReport, KuraError, MetadataFilter, MetadataRow, Result,
     SearchSpanHit, SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId,

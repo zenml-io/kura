@@ -58,12 +58,19 @@ struct PublisherState {
     manifest: Manifest,
 }
 
+struct RetiredRunMeta {
+    id: String,
+    object_key: String,
+    object_bytes: u64,
+}
+
 struct RetiredBatch {
     /// Generation of the manifest that removed these run keys. Any reader pinning
     /// a snapshot with `generation < retired_at_gen` may still need these objects.
     retired_at_gen: u64,
     retired_at: Instant,
     keys: Vec<String>,
+    runs: Vec<RetiredRunMeta>,
 }
 
 enum ReconcileState {
@@ -201,6 +208,20 @@ impl Catalog {
         let next_gen = next.generation;
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
+        let retired_runs: Vec<RetiredRunMeta> = if retired_keys.is_empty() {
+            Vec::new()
+        } else {
+            let key_set: HashSet<&str> = retired_keys.iter().map(String::as_str).collect();
+            prev.live_runs
+                .iter()
+                .filter(|r| key_set.contains(r.object_key.as_str()))
+                .map(|r| RetiredRunMeta {
+                    id: r.id.clone(),
+                    object_key: r.object_key.clone(),
+                    object_bytes: r.object_bytes,
+                })
+                .collect()
+        };
         let weak = Arc::downgrade(&prev);
         drop(prev);
 
@@ -217,8 +238,25 @@ impl Catalog {
                 retired_at_gen: next_gen,
                 retired_at: Instant::now(),
                 keys: retired_keys,
+                runs: retired_runs,
             });
         }
+    }
+
+    /// Look up `(object_key, object_bytes)` for a live run (or a recently retired run still
+    /// protected inside its deletion grace window) so HTTP Range/DuckDB readers never 404 mid-query.
+    pub(crate) fn lookup_run_for_range(&self, run_id: &str) -> Option<(String, u64)> {
+        let snap = self.pin();
+        if let Some(r) = snap.live_runs.iter().find(|r| r.id == run_id) {
+            return Some((r.object_key.clone(), r.object_bytes));
+        }
+        let guard = self.retired.lock().unwrap();
+        for batch in guard.iter() {
+            if let Some(m) = batch.runs.iter().find(|r| r.id == run_id) {
+                return Some((m.object_key.clone(), m.object_bytes));
+            }
+        }
+        None
     }
 
     fn retired_keys_set(&self) -> HashSet<String> {

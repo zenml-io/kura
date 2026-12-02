@@ -213,6 +213,12 @@ pub fn router(engine: Arc<Kura>) -> Router {
         .route("/v1/compact", post(handle_compact))
         .route("/v1/admin/gc", post(handle_admin_gc))
         .route("/v1/threads", get(handle_list_threads))
+        .route("/v1/runs", get(handle_list_runs))
+        .route(
+            "/v1/runs/{run_file}",
+            get(handle_get_run_range).head(handle_head_run_range),
+        )
+        .route("/v1/duckdb/view.sql", get(handle_duckdb_view_sql))
         .route("/v1/traces/{trace_id}", get(handle_get_trace))
         .route("/v1/threads/{thread_id}", get(handle_get_thread))
         .route("/v1/spans/filter", post(handle_filter))
@@ -492,4 +498,171 @@ async fn handle_fts_search_spans(
         .await
         .map_err(map_err)?;
     Ok(Json(resp))
+}
+
+async fn handle_list_runs(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(state.engine.live_runs_info())
+}
+
+#[derive(Deserialize, Default)]
+struct DuckDbViewParams {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
+}
+
+async fn handle_duckdb_view_sql(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<DuckDbViewParams>,
+) -> std::result::Result<Response, (StatusCode, String)> {
+    let source = params.source.as_deref().unwrap_or("http");
+    let view = params.view.as_deref().unwrap_or("kura_spans");
+    let base_url = params.base_url.unwrap_or_else(|| {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("127.0.0.1:18095");
+        format!("http://{host}")
+    });
+    let sql = state
+        .engine
+        .duckdb_view_sql(source, &base_url, view)
+        .map_err(map_err)?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        sql,
+    )
+        .into_response())
+}
+
+fn strip_run_extension(run_file: &str) -> Option<&str> {
+    let id = run_file
+        .strip_suffix(".parquet")
+        .or_else(|| run_file.strip_suffix(".krun"))
+        .unwrap_or(run_file);
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn parse_byte_range(header_val: &str, total: u64) -> std::result::Result<(u64, u64), ()> {
+    if total == 0 {
+        return Err(());
+    }
+    let spec = header_val.trim().strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = total.saturating_sub(suffix);
+        return Ok((start, total - 1));
+    }
+    let start: u64 = start_s.trim().parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        let parsed: u64 = end_s.trim().parse().map_err(|_| ())?;
+        if parsed < start {
+            return Err(());
+        }
+        parsed.min(total - 1)
+    };
+    Ok((start, end))
+}
+
+fn run_common_headers(run_id: &str, content_len: u64) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apache.parquet"),
+    );
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("\"{run_id}\"")) {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&content_len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    h
+}
+
+async fn handle_head_run_range(
+    State(state): State<ServerState>,
+    Path(run_file): Path<String>,
+) -> std::result::Result<Response, (StatusCode, String)> {
+    let Some(run_id) = strip_run_extension(&run_file) else {
+        return Err((StatusCode::BAD_REQUEST, "invalid run path".into()));
+    };
+    let Some(total) = state.engine.run_object_size(run_id) else {
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+    };
+    let headers = run_common_headers(run_id, total);
+    Ok((StatusCode::OK, headers, Body::empty()).into_response())
+}
+
+async fn handle_get_run_range(
+    State(state): State<ServerState>,
+    Path(run_file): Path<String>,
+    req_headers: HeaderMap,
+) -> std::result::Result<Response, (StatusCode, String)> {
+    let Some(run_id) = strip_run_extension(&run_file) else {
+        return Err((StatusCode::BAD_REQUEST, "invalid run path".into()));
+    };
+    let Some(total) = state.engine.run_object_size(run_id) else {
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+    };
+
+    if let Some(range_hdr) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let Ok((start, end)) = parse_byte_range(range_hdr, total) else {
+            let mut h = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response());
+        };
+        let len = end - start + 1;
+        let Some((bytes, total_sz)) = state
+            .engine
+            .read_run_range(run_id, start, len)
+            .await
+            .map_err(map_err)?
+        else {
+            return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+        };
+        let mut h = run_common_headers(run_id, bytes.len() as u64);
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_sz}")) {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+        return Ok((StatusCode::PARTIAL_CONTENT, h, bytes).into_response());
+    }
+
+    let Some((bytes, _)) = state
+        .engine
+        .read_run_range(run_id, 0, total)
+        .await
+        .map_err(map_err)?
+    else {
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+    };
+    let h = run_common_headers(run_id, bytes.len() as u64);
+    Ok((StatusCode::OK, h, bytes).into_response())
 }

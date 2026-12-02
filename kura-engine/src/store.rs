@@ -16,6 +16,7 @@ use object_store::{ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, 
 use serde::{Deserialize, Serialize};
 
 use crate::disk_cache::DiskRangeCache;
+use crate::local_store::LocalCasStore;
 use crate::metrics::Metrics;
 use crate::model::{KuraError, Result};
 
@@ -111,6 +112,27 @@ impl RunIo {
             disk_cache,
             metrics,
         ))
+    }
+
+    pub(crate) fn local_dir(
+        root: PathBuf,
+        prefix: &str,
+        read_only: bool,
+        cache_max_bytes: u64,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self> {
+        let local = Arc::new(LocalCasStore::open(root, read_only)?);
+        Ok(Self::from_store(
+            local,
+            prefix.trim_matches('/').to_string(),
+            cache_max_bytes,
+            None,
+            metrics,
+        ))
+    }
+
+    pub(crate) fn max_cache_entry_bytes(&self) -> u64 {
+        self.max_cache_entry_bytes
     }
 
     pub(crate) fn in_memory(
