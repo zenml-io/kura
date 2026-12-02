@@ -1,0 +1,18 @@
+# Local caches, built third-party binaries, and benchmark data
+.cache/
+.data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.duckdb
+*.duckdb.wal
+
+# Local audit/experiment logs (keep local unless explicitly authorized to commit)
+experiments.tsv
+decisions.tsv
+.audit/
+
+# OS / editor noise
+.DS_Store
+design/
