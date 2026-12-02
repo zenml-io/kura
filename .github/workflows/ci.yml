@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (`kura-engine`)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kura-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kura-engine
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Check release binary build
+        run: cargo check --release --locked
+
+  python:
+    name: Python (`kura-bench`)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --extra dev --frozen
+      - name: Run harness unit tests
+        run: uv run pytest tests/ -v
+      - name: Verify chart generator
+        run: uv run scripts/generate_charts.py
