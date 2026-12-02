@@ -1,8 +1,8 @@
 //! Exact-substring full-text search sidecar: `fst::Map` + `roaring::RoaringBitmap` + `agent` vector.
 //!
 //! Matches DuckDB `contains(lower(coalesce(prompt,'')), needle) OR ... GROUP BY agent` with
-//! zero Parquet payload reads on alphanumeric needles (<= 64 bytes), and cleanly signals
-//! exact fallback for non-alphanumeric or >64-byte needles so parity never drifts.
+//! zero Parquet payload reads on ASCII alphanumeric needles (<= 64 bytes) and empty needles,
+//! using DuckDB-compatible simple 1:1 Unicode lowercase (`utf8proc` parity for `İ` and `Σ`).
 
 use std::collections::BTreeMap;
 
@@ -21,18 +21,45 @@ struct FtsWire {
     fst_bytes: Vec<u8>,
     postings: Vec<Vec<u8>>,
     agent_dict: Vec<String>,
-    row_agents: Vec<u16>,
+    row_agents: Vec<u32>,
 }
 
 pub(crate) struct FtsIndex {
     terms: Map<Vec<u8>>,
     postings: Vec<RoaringBitmap>,
     agent_dict: Vec<String>,
-    row_agents: Vec<u16>,
+    row_agents: Vec<u32>,
+}
+
+/// Simple 1:1 codepoint lowercasing matching DuckDB's `utf8proc` `lower()`:
+/// - U+0130 ('İ') -> 'i' (not "i\u{0307}")
+/// - U+03A3 ('Σ') -> 'σ' everywhere (no contextual final 'ς')
+/// - Otherwise first char of simple lowercase mapping when 1:1.
+pub(crate) fn lower_like_duckdb(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '\u{0130}' {
+            out.push('i');
+        } else if ch == '\u{03A3}' {
+            out.push('\u{03C3}');
+        } else {
+            let mut it = ch.to_lowercase();
+            let first = it.next().unwrap_or(ch);
+            if it.next().is_none() {
+                out.push(first);
+            } else {
+                // Multi-char expansion in full Unicode (e.g. rarely beyond İ): keep single-char simple mapping
+                out.push(first);
+            }
+        }
+    }
+    out
 }
 
 fn index_text_tokens(text: &str, row_ord: u32, map: &mut BTreeMap<String, RoaringBitmap>) {
-    let lower = text.to_lowercase();
+    let lower = lower_like_duckdb(text);
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -48,7 +75,6 @@ fn index_text_tokens(text: &str, row_ord: u32, map: &mut BTreeMap<String, Roarin
             if tok.len() <= MAX_WINDOW_BYTES {
                 map.entry(tok.to_string()).or_default().insert(row_ord);
             } else {
-                // Overlapping 128-byte windows guarantee any <=64-byte substring matches intact.
                 let mut pos = 0;
                 while pos < tok.len() {
                     let end = (pos + MAX_WINDOW_BYTES).min(tok.len());
@@ -68,16 +94,18 @@ fn index_text_tokens(text: &str, row_ord: u32, map: &mut BTreeMap<String, Roarin
 /// Build and Zstd-compress the FTS sidecar from spans in their exact physical row order.
 pub(crate) fn build_fts_bytes(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
     let mut term_postings: BTreeMap<String, RoaringBitmap> = BTreeMap::new();
-    let mut agent_to_id: BTreeMap<String, u16> = BTreeMap::new();
+    let mut agent_to_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut agent_dict: Vec<String> = Vec::new();
-    let mut row_agents: Vec<u16> = Vec::with_capacity(spans.len());
+    let mut row_agents: Vec<u32> = Vec::with_capacity(spans.len());
 
     for (idx, span) in spans.iter().enumerate() {
-        let row_ord = idx as u32;
+        let row_ord = u32::try_from(idx)
+            .map_err(|_| KuraError::Internal("run row count exceeds u32".into()))?;
         let agent_id = match agent_to_id.get(&span.agent) {
             Some(&id) => id,
             None => {
-                let id = agent_dict.len() as u16;
+                let id = u32::try_from(agent_dict.len())
+                    .map_err(|_| KuraError::Internal("agent dictionary exceeds u32".into()))?;
                 agent_dict.push(span.agent.clone());
                 agent_to_id.insert(span.agent.clone(), id);
                 id
@@ -128,6 +156,14 @@ pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
         .map_err(|e| KuraError::CorruptData(format!("fts zstd decode: {e}")))?;
     let wire: FtsWire = bincode::deserialize(&raw)
         .map_err(|e| KuraError::CorruptData(format!("fts bincode decode: {e}")))?;
+    let dict_len = wire.agent_dict.len();
+    for &aid in &wire.row_agents {
+        if (aid as usize) >= dict_len {
+            return Err(KuraError::CorruptData(format!(
+                "fts row_agent id {aid} out of bounds for dict len {dict_len}"
+            )));
+        }
+    }
     let terms = Map::new(wire.fst_bytes)
         .map_err(|e| KuraError::CorruptData(format!("fst open: {e}")))?;
     let mut postings = Vec::with_capacity(wire.postings.len());
@@ -145,15 +181,35 @@ pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
 }
 
 pub(crate) fn can_use_fast_fts(needle: &str) -> bool {
-    !needle.is_empty()
-        && needle.len() <= MAX_FAST_NEEDLE_BYTES
-        && needle.bytes().all(|b| b.is_ascii_alphanumeric())
+    needle.is_empty()
+        || (needle.len() <= MAX_FAST_NEEDLE_BYTES
+            && needle.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 impl FtsIndex {
-    /// Exact substring match count grouped by agent for any ASCII alphanumeric needle <= 64 bytes.
+    /// Count every row grouped by agent (exact match for empty needle `""` under DuckDB coalesce).
+    pub(crate) fn count_all_by_agent(&self) -> Vec<AgentCount> {
+        let mut counts = vec![0u64; self.agent_dict.len()];
+        for &agent_id in &self.row_agents {
+            counts[agent_id as usize] += 1;
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| *c > 0)
+            .map(|(idx, match_count)| AgentCount {
+                agent: self.agent_dict[idx].clone(),
+                match_count,
+            })
+            .collect()
+    }
+
+    /// Exact substring match count grouped by agent for empty or ASCII alphanumeric needle <= 64 B.
     /// Returns `None` if the needle requires fallback projected scanning.
     pub(crate) fn count_by_agent(&self, needle: &str) -> Option<Vec<AgentCount>> {
+        if needle.is_empty() {
+            return Some(self.count_all_by_agent());
+        }
         if !can_use_fast_fts(needle) {
             return None;
         }
@@ -231,19 +287,23 @@ mod tests {
     }
 
     #[test]
-    fn exact_substring_and_multi_field_dedup() {
+    fn exact_substring_multi_field_unicode_and_empty_needle_parity() {
         let spans = vec![
-            // Matches in BOTH prompt and tool_io_text -> must count ONCE!
             dummy_span("a1", Some("prefix ErrWatchdogX suffix"), Some("also errwatchdogx")),
-            // Substring inside a longer token -> must match!
             dummy_span("a2", Some("fooerrwatchdogxbar"), None),
-            // Inside a >200-byte unbroken alphanumeric token -> must match via sliding window!
-            dummy_span("a2", Some(&format!("{}errwatchdogx{}", "a".repeat(150), "b".repeat(150))), None),
-            // No match
-            dummy_span("a1", Some("nothing here"), None),
+            dummy_span(
+                "a2",
+                Some(&format!("{}errwatchdogx{}", "a".repeat(150), "b".repeat(150))),
+                None,
+            ),
+            // Turkish dotted İ -> 'i' (DuckDB parity: "İstanbul" matches "istanbul")
+            dummy_span("a3", Some("İstanbul ΟΔΟΣ"), None),
+            // All-null wide fields: must STILL match empty needle "" like DuckDB coalesce
+            dummy_span("a3", None, None),
         ];
         let raw = build_fts_bytes(&spans, 3).unwrap();
         let idx = decode_fts_bytes(&raw).unwrap();
+
         let mut res = idx.count_by_agent("errwatchdogx").unwrap();
         res.sort_by(|a, b| a.agent.cmp(&b.agent));
         assert_eq!(
@@ -251,6 +311,25 @@ mod tests {
             vec![
                 AgentCount { agent: "a1".into(), match_count: 1 },
                 AgentCount { agent: "a2".into(), match_count: 2 },
+            ]
+        );
+
+        // Turkish İ parity
+        let ist = idx.count_by_agent("istanbul").unwrap();
+        assert_eq!(ist, vec![AgentCount { agent: "a3".into(), match_count: 1 }]);
+
+        // Greek Σ simple lowercasing parity (DuckDB produces οδοσ, not οδος)
+        assert_eq!(lower_like_duckdb("ΟΔΟΣ"), "οδοσ");
+
+        // Empty needle counts every span including all-null wide fields
+        let mut empty = idx.count_by_agent("").unwrap();
+        empty.sort_by(|a, b| a.agent.cmp(&b.agent));
+        assert_eq!(
+            empty,
+            vec![
+                AgentCount { agent: "a1".into(), match_count: 1 },
+                AgentCount { agent: "a2".into(), match_count: 2 },
+                AgentCount { agent: "a3".into(), match_count: 2 },
             ]
         );
     }

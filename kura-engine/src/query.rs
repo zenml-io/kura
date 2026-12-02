@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::try_join_all;
 
 use crate::catalog::Manifest;
-use crate::index::can_use_fast_fts;
-use crate::model::{AgentCount, MetadataFilter, MetadataRow, Result, Span, ThreadId, TraceId};
+use crate::index::{can_use_fast_fts, lower_like_duckdb};
+use crate::model::{
+    AgentCount, MetadataFilter, MetadataRow, Result, ThreadId, TraceId, TraceSpan,
+};
 use crate::run::{
-    load_filter, load_fts, load_routes, read_row_group_spans, read_row_groups_coalesced,
-    RowGroupRange, RunRef,
+    load_filter, load_fts, load_routes, read_row_groups_trace_spans,
+    scan_row_group_fts_fallback_uncached, RowGroupRange, RunRef,
 };
 use crate::store::RunIo;
 
@@ -36,7 +38,7 @@ pub(crate) async fn execute_trace_query(
     io: &RunIo,
     manifest: &Manifest,
     trace_id: TraceId,
-) -> Result<Vec<Span>> {
+) -> Result<Vec<TraceSpan>> {
     let candidates: Vec<&RunRef> = manifest
         .live_runs
         .iter()
@@ -46,16 +48,16 @@ pub(crate) async fn execute_trace_query(
     let per_run_futs = candidates.into_iter().map(|run| async move {
         let routes = load_routes(io, run).await?;
         let Ok(pos) = routes.traces.binary_search_by_key(&trace_id, |(tid, _)| *tid) else {
-            return Ok::<Vec<Span>, crate::model::KuraError>(Vec::new());
+            return Ok::<Vec<TraceSpan>, crate::model::KuraError>(Vec::new());
         };
         let intervals = &routes.traces[pos].1;
         let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
-        let spans = read_row_groups_coalesced(io, run, &routes, &rgs, true, Some(intervals)).await?;
-        let matched: Vec<Span> = spans.into_iter().filter(|s| s.trace_id == trace_id).collect();
+        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, intervals).await?;
+        let matched: Vec<TraceSpan> = spans.into_iter().filter(|s| s.trace_id == trace_id).collect();
         Ok(matched)
     });
 
-    let mut all: Vec<Span> = try_join_all(per_run_futs)
+    let mut all: Vec<TraceSpan> = try_join_all(per_run_futs)
         .await?
         .into_iter()
         .flatten()
@@ -74,7 +76,7 @@ pub(crate) async fn execute_thread_query(
     io: &RunIo,
     manifest: &Manifest,
     thread_id: &ThreadId,
-) -> Result<Vec<Span>> {
+) -> Result<Vec<TraceSpan>> {
     let candidates: Vec<&RunRef> = manifest
         .live_runs
         .iter()
@@ -90,20 +92,20 @@ pub(crate) async fn execute_thread_query(
             .threads
             .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id.0.as_str()))
         else {
-            return Ok::<Vec<Span>, crate::model::KuraError>(Vec::new());
+            return Ok::<Vec<TraceSpan>, crate::model::KuraError>(Vec::new());
         };
         let (_, lo, hi) = &routes.threads[pos];
         let intervals = [(*lo, *hi)];
         let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
-        let spans = read_row_groups_coalesced(io, run, &routes, &rgs, true, Some(&intervals)).await?;
-        let matched: Vec<Span> = spans
+        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
+        let matched: Vec<TraceSpan> = spans
             .into_iter()
             .filter(|s| s.thread_id == *thread_id)
             .collect();
         Ok(matched)
     });
 
-    let mut all: Vec<Span> = try_join_all(per_run_futs)
+    let mut all: Vec<TraceSpan> = try_join_all(per_run_futs)
         .await?
         .into_iter()
         .flatten()
@@ -151,8 +153,8 @@ pub(crate) async fn execute_filter_query(
 }
 
 /// Query (c): exact substring FTS across `prompt`, `completion`, `tool_io_text` grouped by `agent`.
-/// Fast path reads ONLY `fts` sidecar (0 Parquet payload bytes); exact fallback handles
-/// needles containing punctuation, spaces, or >64-byte tokens.
+/// Fast path reads ONLY `fts` sidecar (0 Parquet payload bytes); fallback projects ONLY the 4
+/// needed columns uncached so punctuation/non-ASCII scans cannot evict warm sidecars.
 pub(crate) async fn execute_fts_count_by_agent(
     io: &RunIo,
     manifest: &Manifest,
@@ -173,25 +175,23 @@ pub(crate) async fn execute_fts_count_by_agent(
             }
         }
     } else {
-        // Exact fallback matching DuckDB contains(lower(coalesce(field, '')), lower(needle))
-        let needle_lower = needle.to_lowercase();
+        let needle_lower = lower_like_duckdb(needle);
         for run in &manifest.live_runs {
             let routes = load_routes(io, run).await?;
             for rg in &routes.row_groups {
-                let spans = read_row_group_spans(io, run, &routes, rg, true, None).await?;
-                for s in spans {
-                    let hit = s
-                        .prompt
+                let rows = scan_row_group_fts_fallback_uncached(io, run, &routes, rg).await?;
+                for (agent, prompt, completion, tool_io) in rows {
+                    let hit = prompt
                         .as_deref()
-                        .is_some_and(|p| p.to_lowercase().contains(&needle_lower))
-                        || s.completion
+                        .is_some_and(|p| lower_like_duckdb(p).contains(&needle_lower))
+                        || completion
                             .as_deref()
-                            .is_some_and(|c| c.to_lowercase().contains(&needle_lower))
-                        || s.tool_io_text
+                            .is_some_and(|c| lower_like_duckdb(c).contains(&needle_lower))
+                        || tool_io
                             .as_deref()
-                            .is_some_and(|t| t.to_lowercase().contains(&needle_lower));
+                            .is_some_and(|t| lower_like_duckdb(t).contains(&needle_lower));
                     if hit {
-                        *totals.entry(s.agent).or_insert(0) += 1;
+                        *totals.entry(agent).or_insert(0) += 1;
                     }
                 }
             }

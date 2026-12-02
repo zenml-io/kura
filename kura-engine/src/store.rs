@@ -201,9 +201,15 @@ impl RunIo {
             )
             .await;
         match res {
-            Ok(put_res) => Ok(PutOutcome::Stored {
-                etag: put_res.e_tag.unwrap_or_default(),
-            }),
+            Ok(put_res) => {
+                let etag = put_res.e_tag.unwrap_or_default();
+                if etag.is_empty() {
+                    return Err(KuraError::StorageUnavailable(format!(
+                        "put_if_absent {key}: backend omitted required ETag"
+                    )));
+                }
+                Ok(PutOutcome::Stored { etag })
+            }
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
             Err(e) => Err(KuraError::StorageUnavailable(format!(
@@ -235,9 +241,15 @@ impl RunIo {
             )
             .await;
         match res {
-            Ok(put_res) => Ok(PutOutcome::Stored {
-                etag: put_res.e_tag.unwrap_or_default(),
-            }),
+            Ok(put_res) => {
+                let etag = put_res.e_tag.unwrap_or_default();
+                if etag.is_empty() {
+                    return Err(KuraError::StorageUnavailable(format!(
+                        "put_if_match {key}: backend omitted required ETag"
+                    )));
+                }
+                Ok(PutOutcome::Stored { etag })
+            }
             Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
             Err(e) => Err(KuraError::StorageUnavailable(format!(
                 "put_if_match {key}: {e}"
@@ -251,6 +263,11 @@ impl RunIo {
         match self.store.get(&path).await {
             Ok(res) => {
                 let etag = res.meta.e_tag.clone().unwrap_or_default();
+                if etag.is_empty() {
+                    return Err(KuraError::StorageUnavailable(format!(
+                        "get {key}: backend omitted required ETag"
+                    )));
+                }
                 let bytes = res
                     .bytes()
                     .await

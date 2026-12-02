@@ -20,14 +20,14 @@ Phase 1 baselines (50,016 spans, 1.27 GB raw payloads, 20 ms simulated S3 RTT) s
 One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required):
 
 ```text
-POST /v1/traces                 OTLP/protobuf or OTLP/JSON → 200 only after durable S3 commit
+POST /v1/traces                 OTLP/protobuf (returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
 POST /v1/ingest                 Canonical JSON span batch  → 200 only after durable S3 commit
 POST /v1/compact                Compacts all live runs atomically; returns after swap is visible
-GET  /v1/traces/{trace_id}      JSON array of spans ordered (start_time_ms, span_id) with full payloads
-GET  /v1/threads/{thread_id}    JSON array of spans ordered (turn_index, start_time_ms, span_id)
-POST /v1/spans/filter           {"agent","status","start_ms","end_ms","limit"} → narrow MetadataRow[]
+GET  /v1/traces/{trace_id}      NDJSON stream of spans ordered (start_time_ms, span_id) with full payloads
+GET  /v1/threads/{thread_id}    NDJSON stream of spans ordered (turn_index, start_time_ms, span_id)
+POST /v1/spans/filter           {"agent","status","window_start_ms","window_end_ms","top_k"} → narrow MetadataRow[]
 GET  /v1/search/count-by-agent?q=errwatchdogx → [{"agent","match_count"}]
-GET  /v1/readyz | /v1/stats     Readiness probe and live storage/cache/manifest stats
+GET  /v1/readyz | /v1/stats     Readiness probe (503 if fenced out) and live storage/cache/manifest stats
 ```
 
 Rust library API (`kura_engine`):

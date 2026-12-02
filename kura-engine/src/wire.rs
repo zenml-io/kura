@@ -32,7 +32,7 @@ struct MappedAttrs {
 }
 
 impl MappedAttrs {
-    fn insert_kv(&mut self, key: &str, val: Value) {
+    fn insert_kv(&mut self, key: &str, val: Value) -> Result<()> {
         let as_str = || val.as_str().map(str::to_string);
         let as_i64 = || {
             val.as_i64()
@@ -83,7 +83,10 @@ impl MappedAttrs {
             }
             "turn_index" => {
                 if let Some(v) = as_i64() {
-                    self.turn_index = Some(v as i32);
+                    let v32 = i32::try_from(v).map_err(|_| {
+                        KuraError::InvalidInput(format!("turn_index out of i32 range: {v}"))
+                    })?;
+                    self.turn_index = Some(v32);
                 }
             }
             "span_type" => {
@@ -98,12 +101,16 @@ impl MappedAttrs {
             }
             "gen_ai.usage.prompt_tokens" | "gen_ai.usage.input_tokens" => {
                 if let Some(v) = as_i64() {
-                    self.input_tokens = v as i32;
+                    self.input_tokens = i32::try_from(v).map_err(|_| {
+                        KuraError::InvalidInput(format!("input_tokens out of i32 range: {v}"))
+                    })?;
                 }
             }
             "gen_ai.usage.completion_tokens" | "gen_ai.usage.output_tokens" => {
                 if let Some(v) = as_i64() {
-                    self.output_tokens = v as i32;
+                    self.output_tokens = i32::try_from(v).map_err(|_| {
+                        KuraError::InvalidInput(format!("output_tokens out of i32 range: {v}"))
+                    })?;
                 }
             }
             "gen_ai.usage.cost_usd" | "cost_usd" => {
@@ -114,6 +121,7 @@ impl MappedAttrs {
             _ => {}
         }
         self.raw_map.insert(key.to_string(), val);
+        Ok(())
     }
 
     fn finish_span(
@@ -181,12 +189,23 @@ impl MappedAttrs {
     }
 }
 
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn proto_any_to_json(val: Option<ProtoAnyVal>) -> Value {
     match val {
         Some(ProtoAnyVal::StringValue(s)) => Value::String(s),
         Some(ProtoAnyVal::BoolValue(b)) => Value::Bool(b),
         Some(ProtoAnyVal::IntValue(i)) => Value::from(i),
         Some(ProtoAnyVal::DoubleValue(d)) => Value::from(d),
+        Some(ProtoAnyVal::BytesValue(b)) => Value::String(bytes_to_hex(&b)),
         Some(ProtoAnyVal::ArrayValue(arr)) => Value::Array(
             arr.values
                 .into_iter()
@@ -200,8 +219,23 @@ fn proto_any_to_json(val: Option<ProtoAnyVal>) -> Value {
             }
             Value::Object(m)
         }
-        _ => Value::Null,
+        None => Value::Null,
     }
+}
+
+fn validate_nonzero_fixed<const N: usize>(field: &str, bytes: &[u8]) -> Result<[u8; N]> {
+    let arr: [u8; N] = bytes.try_into().map_err(|_| {
+        KuraError::InvalidInput(format!(
+            "otlp {field} must be exactly {N} bytes, got {}",
+            bytes.len()
+        ))
+    })?;
+    if arr.iter().all(|&b| b == 0) {
+        return Err(KuraError::InvalidInput(format!(
+            "otlp {field} must not be all-zero"
+        )));
+    }
+    Ok(arr)
 }
 
 /// Decode standard binary OTLP/protobuf (`application/x-protobuf`) into a validated `SpanBatch`.
@@ -222,23 +256,28 @@ pub fn decode_otlp_protobuf(body: &[u8]) -> Result<SpanBatch> {
         }
         for ss in rs.scope_spans {
             for sp in ss.spans {
-                let mut tid_bytes = [0u8; 16];
-                let n = sp.trace_id.len().min(16);
-                tid_bytes[16 - n..].copy_from_slice(&sp.trace_id[..n]);
+                let tid_bytes = validate_nonzero_fixed::<16>("trace_id", &sp.trace_id)?;
                 let trace_id = TraceId::from_bytes(tid_bytes);
-                let span_id = SpanId::from_otlp_8(&sp.span_id);
+                let sid_bytes = validate_nonzero_fixed::<8>("span_id", &sp.span_id)?;
+                let span_id = SpanId::from_otlp_8(&sid_bytes);
                 let parent_span_id = if sp.parent_span_id.is_empty() {
                     None
                 } else {
-                    Some(SpanId::from_otlp_8(&sp.parent_span_id))
+                    let pid_bytes =
+                        validate_nonzero_fixed::<8>("parent_span_id", &sp.parent_span_id)?;
+                    Some(SpanId::from_otlp_8(&pid_bytes))
                 };
-                let start_ms = (sp.start_time_unix_nano / 1_000_000) as i64;
-                let end_ms = (sp.end_time_unix_nano / 1_000_000) as i64;
+                let start_ms = i64::try_from(sp.start_time_unix_nano / 1_000_000).map_err(|_| {
+                    KuraError::InvalidInput("otlp start_time_unix_nano overflow".into())
+                })?;
+                let end_ms = i64::try_from(sp.end_time_unix_nano / 1_000_000).map_err(|_| {
+                    KuraError::InvalidInput("otlp end_time_unix_nano overflow".into())
+                })?;
                 let status_code = sp.status.as_ref().map_or(0, |s| s.code);
 
                 let mut mapped = MappedAttrs::default();
                 for kv in sp.attributes {
-                    mapped.insert_kv(&kv.key, proto_any_to_json(kv.value.and_then(|v| v.value)));
+                    mapped.insert_kv(&kv.key, proto_any_to_json(kv.value.and_then(|v| v.value)))?;
                 }
                 spans.push(mapped.finish_span(
                     trace_id,
@@ -335,37 +374,86 @@ fn otlp_json_val(v: &Value) -> Value {
     if let Some(b) = v.get("boolValue") {
         return b.clone();
     }
+    if let Some(b) = v.get("bytesValue") {
+        return b.clone();
+    }
+    if let Some(arr) = v.get("arrayValue") {
+        let items = arr
+            .get("values")
+            .and_then(Value::as_array)
+            .map(|vals| vals.iter().map(otlp_json_val).collect())
+            .unwrap_or_default();
+        return Value::Array(items);
+    }
+    if let Some(kvl) = v.get("kvlistValue") {
+        let mut m = Map::new();
+        if let Some(entries) = kvl.get("values").and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(k) = entry.get("key").and_then(Value::as_str) {
+                    let val = entry.get("value").map_or(Value::Null, otlp_json_val);
+                    m.insert(k.to_string(), val);
+                }
+            }
+        }
+        return Value::Object(m);
+    }
     Value::Null
 }
 
-fn parse_nano_val(v: &Value) -> i64 {
-    let nanos = v
-        .as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        .unwrap_or(0);
-    (nanos / 1_000_000) as i64
+fn parse_nano_val(field: &str, v: &Value) -> Result<i64> {
+    let nanos = match v {
+        Value::Null => 0u64,
+        Value::Number(n) => n.as_u64().ok_or_else(|| {
+            KuraError::InvalidInput(format!("otlp {field} must be an unsigned integer"))
+        })?,
+        Value::String(s) if s.is_empty() => 0u64,
+        Value::String(s) => s.parse::<u64>().map_err(|_| {
+            KuraError::InvalidInput(format!("otlp {field} is not a valid u64 timestamp: '{s}'"))
+        })?,
+        _ => {
+            return Err(KuraError::InvalidInput(format!(
+                "otlp {field} has unsupported JSON type"
+            )))
+        }
+    };
+    i64::try_from(nanos / 1_000_000)
+        .map_err(|_| KuraError::InvalidInput(format!("otlp {field} overflows i64 milliseconds")))
 }
 
-fn hex_to_bytes(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        let hi = hex_nibble(bytes[i]);
-        let lo = hex_nibble(bytes[i + 1]);
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> u8 {
+fn hex_nibble(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
+}
+
+fn decode_hex_nonzero<const N: usize>(field: &str, s: &str) -> Result<[u8; N]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(KuraError::InvalidInput(format!(
+            "otlp {field} must be {} hex chars, got {}",
+            N * 2,
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = hex_nibble(bytes[i * 2]).ok_or_else(|| {
+            KuraError::InvalidInput(format!("otlp {field} contains invalid hex in '{s}'"))
+        })?;
+        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
+            KuraError::InvalidInput(format!("otlp {field} contains invalid hex in '{s}'"))
+        })?;
+        out[i] = (hi << 4) | lo;
+    }
+    if out.iter().all(|&b| b == 0) {
+        return Err(KuraError::InvalidInput(format!(
+            "otlp {field} must not be all-zero"
+        )));
+    }
+    Ok(out)
 }
 
 /// Decode standard OTLP/JSON (`application/json`) into a validated `SpanBatch`.
@@ -384,26 +472,24 @@ pub fn decode_otlp_json(body: &[u8]) -> Result<SpanBatch> {
         }
         for ss in rs.scope_spans {
             for sp in ss.spans {
-                let raw_tid = hex_to_bytes(&sp.trace_id);
-                let mut tid_bytes = [0u8; 16];
-                let n = raw_tid.len().min(16);
-                tid_bytes[16 - n..].copy_from_slice(&raw_tid[..n]);
+                let tid_bytes = decode_hex_nonzero::<16>("traceId", &sp.trace_id)?;
                 let trace_id = TraceId::from_bytes(tid_bytes);
 
-                let raw_sid = hex_to_bytes(&sp.span_id);
-                let span_id = SpanId::from_otlp_8(&raw_sid);
+                let sid_bytes = decode_hex_nonzero::<8>("spanId", &sp.span_id)?;
+                let span_id = SpanId::from_otlp_8(&sid_bytes);
                 let parent_span_id = if sp.parent_span_id.is_empty() {
                     None
                 } else {
-                    Some(SpanId::from_otlp_8(&hex_to_bytes(&sp.parent_span_id)))
+                    let pid_bytes = decode_hex_nonzero::<8>("parentSpanId", &sp.parent_span_id)?;
+                    Some(SpanId::from_otlp_8(&pid_bytes))
                 };
-                let start_ms = parse_nano_val(&sp.start_time_unix_nano);
-                let end_ms = parse_nano_val(&sp.end_time_unix_nano);
+                let start_ms = parse_nano_val("startTimeUnixNano", &sp.start_time_unix_nano)?;
+                let end_ms = parse_nano_val("endTimeUnixNano", &sp.end_time_unix_nano)?;
                 let status_code = sp.status.as_ref().map_or(0, |s| s.code);
 
                 let mut mapped = MappedAttrs::default();
                 for kv in sp.attributes {
-                    mapped.insert_kv(&kv.key, otlp_json_val(&kv.value));
+                    mapped.insert_kv(&kv.key, otlp_json_val(&kv.value))?;
                 }
                 spans.push(mapped.finish_span(
                     trace_id,

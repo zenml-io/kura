@@ -21,7 +21,10 @@ from typing import Any
 import httpx
 import psutil
 import pyarrow.parquet as pq
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
+)
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
@@ -519,10 +522,12 @@ def run_otlp_freshness_kura(
             content=wire_bytes,
             headers={"content-type": "application/x-protobuf"},
         )
-        if r.status_code != 200:
+        if r.status_code != 200 or "protobuf" not in r.headers.get("content-type", ""):
             pb_errors += 1
             pb_parity = False
             continue
+        pb_resp = ExportTraceServiceResponse()
+        pb_resp.ParseFromString(r.content)
         q = kura._client.get(f"/v1/traces/{trace_ulid}")
         q.raise_for_status()
         rows = _parse_ndjson(q.text)

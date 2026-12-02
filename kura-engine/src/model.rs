@@ -151,6 +151,26 @@ pub struct MetadataRow {
     pub agent: String,
 }
 
+/// Projected span returned by trace (Query a) and thread (Query d) reads.
+/// Distinct from `Span` so callers never observe invented default values for unprojected columns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub parent_span_id: Option<SpanId>,
+    pub thread_id: ThreadId,
+    pub turn_index: i32,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub status: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub prompt: Option<String>,
+    pub completion: Option<String>,
+    pub tool_io_text: Option<String>,
+}
+
 /// Output row for Query (c) FTS + GROUP BY agent.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentCount {

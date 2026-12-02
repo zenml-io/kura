@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Kura;
-use crate::model::{KuraError, MetadataFilter, Span, SpanId, ThreadId, TraceId};
+use crate::model::{KuraError, MetadataFilter, SpanId, ThreadId, TraceId, TraceSpan};
 use crate::wire::{decode_json_batch, decode_otlp_json, decode_otlp_protobuf};
 
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -37,8 +39,8 @@ struct SpanWireOut {
     tool_io_text: Option<String>,
 }
 
-impl From<Span> for SpanWireOut {
-    fn from(s: Span) -> Self {
+impl From<TraceSpan> for SpanWireOut {
+    fn from(s: TraceSpan) -> Self {
         Self {
             trace_id: s.trace_id.to_ulid_string(),
             span_id: s.span_id.to_ulid_string(),
@@ -69,7 +71,7 @@ fn map_err(e: KuraError) -> (StatusCode, String) {
     }
 }
 
-fn stream_spans_ndjson(spans: Vec<Span>) -> Response {
+fn stream_spans_ndjson(spans: Vec<TraceSpan>) -> Response {
     let iter = spans.into_iter().map(|span| {
         let mut line = serde_json::to_vec(&SpanWireOut::from(span)).unwrap_or_default();
         line.push(b'\n');
@@ -110,9 +112,20 @@ async fn handle_healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
 }
 
-async fn handle_readyz(State(engine): State<Arc<Kura>>) -> Json<serde_json::Value> {
+async fn handle_readyz(State(engine): State<Arc<Kura>>) -> Response {
     let st = engine.stats();
-    Json(serde_json::json!({"status": "ready", "generation": st.generation}))
+    if engine.is_fenced_out() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "fenced_out", "generation": st.generation})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"status": "ready", "generation": st.generation})),
+    )
+        .into_response()
 }
 
 async fn handle_stats(State(engine): State<Arc<Kura>>) -> impl IntoResponse {
@@ -123,18 +136,34 @@ async fn handle_otlp_traces(
     State(engine): State<Arc<Kura>>,
     headers: HeaderMap,
     body: Bytes,
-) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+) -> std::result::Result<Response, (StatusCode, String)> {
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
-    let batch = if ct.contains("protobuf") || ct.contains("octet-stream") {
+    let is_proto = ct.contains("protobuf") || ct.contains("octet-stream");
+    let batch = if is_proto {
         decode_otlp_protobuf(&body).map_err(map_err)?
     } else {
         decode_otlp_json(&body).map_err(map_err)?
     };
     let receipt = engine.ingest(batch).await.map_err(map_err)?;
-    Ok(Json(receipt))
+    if is_proto {
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&receipt.run_id) {
+            resp_headers.insert(HeaderName::from_static("x-kura-run-id"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&receipt.spans_accepted.to_string()) {
+            resp_headers.insert(HeaderName::from_static("x-kura-spans-accepted"), v);
+        }
+        let body = ExportTraceServiceResponse::default().encode_to_vec();
+        return Ok((StatusCode::OK, resp_headers, body).into_response());
+    }
+    Ok(Json(receipt).into_response())
 }
 
 async fn handle_ingest(
