@@ -447,9 +447,17 @@ impl RunIo {
         }
     }
 
-    /// List object keys under a relative prefix (used by safe orphan GC).
-    pub(crate) async fn list_keys(&self, rel_prefix: &str) -> Result<Vec<String>> {
+    /// List direct child object keys immediately under a relative prefix (non-recursive).
+    /// Nested keys like `runs/sub/foo.krun` are excluded so orphan GC can never touch sub-prefixes.
+    pub(crate) async fn list_direct_keys(&self, rel_prefix: &str) -> Result<Vec<String>> {
         let full_prefix = self.prefixed_key(rel_prefix);
+        let prefix_with_slash = if full_prefix.is_empty() {
+            String::new()
+        } else if full_prefix.ends_with('/') {
+            full_prefix.clone()
+        } else {
+            format!("{full_prefix}/")
+        };
         let path = ObjPath::from(full_prefix);
         let metas: Vec<_> = self
             .store
@@ -457,12 +465,38 @@ impl RunIo {
             .try_collect()
             .await
             .map_err(|e| KuraError::StorageUnavailable(format!("list {rel_prefix}: {e}")))?;
-        Ok(metas.into_iter().map(|m| m.location.to_string()).collect())
+        let mut out = Vec::new();
+        for m in metas {
+            let key = m.location.to_string();
+            let rest = if prefix_with_slash.is_empty() {
+                key.as_str()
+            } else if let Some(stripped) = key.strip_prefix(&prefix_with_slash) {
+                stripped
+            } else {
+                continue;
+            };
+            if !rest.is_empty() && !rest.contains('/') {
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete one object key, returning `Ok(true)` if deleted, `Ok(false)` if already absent,
+    /// or `Err` on real storage/permission failure.
+    pub(crate) async fn delete_object(&self, key: &str) -> Result<bool> {
+        let path = ObjPath::from(key);
+        match self.store.delete(&path).await {
+            Ok(()) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(KuraError::StorageUnavailable(format!("delete {key}: {e}"))),
+        }
     }
 
     /// Best-effort delete for retired immutable artifacts.
     pub(crate) async fn delete_best_effort(&self, key: &str) {
-        let path = ObjPath::from(key);
-        let _ = self.store.delete(&path).await;
+        if let Err(e) = self.delete_object(key).await {
+            tracing::warn!(key = %key, error = %e, "best-effort object delete failed");
+        }
     }
 }

@@ -14,7 +14,8 @@ use crate::model::{
     ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::run::{
-    load_filter, load_fts, load_routes, read_row_groups_full_spans, read_row_groups_trace_spans,
+    build_thread_summaries_from_spans, load_filter, load_fts, load_routes,
+    read_all_run_spans_uncached, read_row_groups_full_spans, read_row_groups_trace_spans,
     scan_row_group_fts_fallback_uncached, RowGroupRange, RunRef,
 };
 use crate::store::RunIo;
@@ -347,7 +348,12 @@ pub(crate) async fn execute_thread_detail_query(
 
 async fn load_thread_summaries_in_run(io: &RunIo, run: &RunRef) -> Result<Vec<ThreadSummary>> {
     let routes = load_routes(io, run).await?;
-    Ok(routes.thread_summaries.clone())
+    if routes.has_thread_summaries || routes.threads.is_empty() {
+        return Ok(routes.thread_summaries.clone());
+    }
+    // Legacy v1 run (written before `thread_summaries` existed): derive summaries from Parquet.
+    let spans = read_all_run_spans_uncached(io, run).await?;
+    Ok(build_thread_summaries_from_spans(&spans))
 }
 
 /// List recent conversation threads ordered newest-first (`last_start_ms DESC`).

@@ -56,6 +56,9 @@ pub struct Config {
     pub retention_days: Option<u32>,
     /// Minimum age in seconds before an unreferenced `runs/{ulid}.krun` object is swept by orphan GC (default 3,600s).
     pub orphan_gc_grace_secs: u64,
+    /// Minimum wall-clock grace delay in seconds before deleting retired runs (after local readers
+    /// drain), protecting stateless `--read-only` replicas across polling intervals (default 30s).
+    pub retired_deletion_grace_secs: u64,
 }
 
 impl Default for Config {
@@ -75,6 +78,7 @@ impl Default for Config {
             replica_poll_ms: 2_000,
             retention_days: None,
             orphan_gc_grace_secs: 3_600,
+            retired_deletion_grace_secs: 30,
         }
     }
 }
@@ -111,10 +115,45 @@ pub struct EngineStats {
     pub disk_cache_entries: u64,
 }
 
+struct InFlightUploadGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    keys: Vec<String>,
+}
+
+impl InFlightUploadGuard {
+    fn register(set: Arc<std::sync::Mutex<HashSet<String>>>, key: String) -> Self {
+        set.lock().unwrap().insert(key.clone());
+        Self {
+            set,
+            keys: vec![key],
+        }
+    }
+
+    fn register_many(set: Arc<std::sync::Mutex<HashSet<String>>>, keys: Vec<String>) -> Self {
+        {
+            let mut guard = set.lock().unwrap();
+            for k in &keys {
+                guard.insert(k.clone());
+            }
+        }
+        Self { set, keys }
+    }
+}
+
+impl Drop for InFlightUploadGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap();
+        for k in &self.keys {
+            guard.remove(k);
+        }
+    }
+}
+
 pub struct Kura {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
     metrics: Arc<Metrics>,
+    in_flight_uploads: Arc<std::sync::Mutex<HashSet<String>>>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
@@ -143,7 +182,13 @@ impl Kura {
         let catalog = if cfg.read_only {
             Arc::new(Catalog::open_read_only(io.clone()).await?)
         } else {
-            Arc::new(Catalog::open(io.clone()).await?)
+            Arc::new(
+                Catalog::open(
+                    io.clone(),
+                    Duration::from_secs(cfg.retired_deletion_grace_secs),
+                )
+                .await?,
+            )
         };
         Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
@@ -161,12 +206,19 @@ impl Kura {
         let catalog = if cfg.read_only {
             Arc::new(Catalog::open_read_only(io.clone()).await?)
         } else {
-            Arc::new(Catalog::open(io.clone()).await?)
+            Arc::new(
+                Catalog::open(
+                    io.clone(),
+                    Duration::from_secs(cfg.retired_deletion_grace_secs),
+                )
+                .await?,
+            )
         };
         Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
 
     fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, metrics: Arc<Metrics>, cfg: Config) -> Self {
+        let in_flight_uploads = Arc::new(std::sync::Mutex::new(HashSet::new()));
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -190,6 +242,7 @@ impl Kura {
             let bg_io = io.clone();
             let bg_cat = catalog.clone();
             let bg_metrics = metrics.clone();
+            let bg_uploads = in_flight_uploads.clone();
             let bg_lock = compact_lock.clone();
             let bg_notify = compact_notify.clone();
             let bg_stop = shutdown.clone();
@@ -208,7 +261,17 @@ impl Kura {
                         if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
                             break;
                         }
-                        match compact_one_batch(&bg_io, &bg_cat, &bg_metrics, &bg_lock, &bg_cfg, false).await {
+                        match compact_one_batch(
+                            &bg_io,
+                            &bg_cat,
+                            &bg_metrics,
+                            &bg_uploads,
+                            &bg_lock,
+                            &bg_cfg,
+                            false,
+                        )
+                        .await
+                        {
                             Ok(Some(_)) => continue,
                             Ok(None) => break,
                             Err(e) => {
@@ -217,16 +280,23 @@ impl Kura {
                             }
                         }
                     }
+                    if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                        break;
+                    }
                     // Periodic retention expiry + safe orphan GC every 10 minutes if retention is configured.
                     if bg_cfg.retention_days.is_some() && last_gc.elapsed() >= Duration::from_secs(600) {
                         last_gc = Instant::now();
-                        let _ = run_gc_and_retention(
+                        if let Err(e) = run_gc_and_retention(
                             &bg_io,
                             &bg_cat,
+                            &bg_uploads,
                             bg_cfg.retention_days,
                             bg_cfg.orphan_gc_grace_secs,
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(error = %e, "background retention/GC sweep failed");
+                        }
                     }
                 }
             });
@@ -236,6 +306,7 @@ impl Kura {
             io,
             catalog,
             metrics,
+            in_flight_uploads,
             compact_lock,
             compact_notify,
             shutdown,
@@ -276,6 +347,7 @@ impl Kura {
         run_gc_and_retention(
             &self.io,
             &self.catalog,
+            &self.in_flight_uploads,
             self.cfg.retention_days,
             self.cfg.orphan_gc_grace_secs,
         )
@@ -318,6 +390,7 @@ impl Kura {
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let metrics = self.metrics.clone();
+        let in_flight_uploads = self.in_flight_uploads.clone();
         let compact_notify = self.compact_notify.clone();
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
@@ -337,6 +410,10 @@ impl Kura {
             })
             .await
             .map_err(|e| KuraError::Internal(format!("wal build join: {e}")))??;
+
+            // Register key before S3 upload so concurrent orphan GC cannot sweep an in-flight run.
+            let _upload_guard =
+                InFlightUploadGuard::register(in_flight_uploads, built.run_ref.object_key.clone());
 
             // 1. Upload immutable WAL object via conditional create (`If-None-Match: *`).
             match io
@@ -411,6 +488,7 @@ impl Kura {
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let metrics = self.metrics.clone();
+        let in_flight_uploads = self.in_flight_uploads.clone();
         let compact_lock = self.compact_lock.clone();
         let cfg = self.cfg.clone();
 
@@ -419,8 +497,16 @@ impl Kura {
             let mut total_runs_compacted = 0usize;
             let mut total_rows_compacted = 0usize;
 
-            while let Some((runs_in, rows_in)) =
-                compact_one_batch(&io, &catalog, &metrics, &compact_lock, &cfg, true).await?
+            while let Some((runs_in, rows_in)) = compact_one_batch(
+                &io,
+                &catalog,
+                &metrics,
+                &in_flight_uploads,
+                &compact_lock,
+                &cfg,
+                true,
+            )
+            .await?
             {
                 total_runs_compacted += runs_in;
                 total_rows_compacted += rows_in;
@@ -572,6 +658,7 @@ async fn compact_one_batch(
     io: &Arc<RunIo>,
     catalog: &Arc<Catalog>,
     metrics: &Arc<Metrics>,
+    in_flight_uploads: &Arc<std::sync::Mutex<HashSet<String>>>,
     compact_lock: &Arc<Mutex<()>>,
     cfg: &Config,
     force_drain: bool,
@@ -698,6 +785,12 @@ async fn compact_one_batch(
     .await
     .map_err(|e| KuraError::Internal(format!("compact build join: {e}")))??;
 
+    let upload_keys: Vec<String> = built_runs
+        .iter()
+        .map(|b| b.run_ref.object_key.clone())
+        .collect();
+    let _upload_guard = InFlightUploadGuard::register_many(in_flight_uploads.clone(), upload_keys);
+
     let mut uploaded_refs = Vec::with_capacity(built_runs.len());
     for built in &built_runs {
         match io
@@ -728,9 +821,14 @@ async fn compact_one_batch(
 async fn run_gc_and_retention(
     io: &Arc<RunIo>,
     catalog: &Arc<Catalog>,
+    in_flight_uploads: &Arc<std::sync::Mutex<HashSet<String>>>,
     retention_days: Option<u32>,
     orphan_gc_grace_secs: u64,
 ) -> Result<GcReport> {
+    // 1. Strong-GET CURRENT and verify our fence_nonce before doing any GC work.
+    //    If another writer took over, this fences us out immediately and aborts.
+    let mut protected_keys = catalog.verify_ownership_for_gc().await?;
+
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -741,21 +839,20 @@ async fn run_gc_and_retention(
         let cutoff_ms = now_ms - i64::from(days) * 86_400_000;
         runs_expired = catalog.expire_runs_older_than(cutoff_ms).await?;
         catalog.reclaim_drained_retired().await;
+        // Refresh protected keys (including newly retired expired runs still in grace).
+        protected_keys = catalog.verify_ownership_for_gc().await?;
+    } else {
+        catalog.reclaim_drained_retired().await;
     }
 
-    // Pin live manifest BEFORE listing `runs/` so any newly created upload has a ULID newer
-    // than `now_ms - grace_ms` and can never be misclassified as an orphan.
-    let snap = catalog.pin();
-    let live_keys: HashSet<&str> = snap
-        .live_runs
-        .iter()
-        .map(|r| r.object_key.as_str())
-        .collect();
+    // 2. List ONLY direct children under `runs/` (never nested prefixes).
     let grace_cutoff_ms = now_ms.saturating_sub((orphan_gc_grace_secs as i64) * 1_000);
-    let keys = io.list_keys("runs").await?;
-    let mut orphans_deleted = 0usize;
+    let keys = io.list_direct_keys("runs").await?;
+    let in_flight_snapshot: HashSet<String> = in_flight_uploads.lock().unwrap().clone();
+
+    let mut candidates = Vec::new();
     for key in keys {
-        if live_keys.contains(key.as_str()) {
+        if protected_keys.contains(&key) || in_flight_snapshot.contains(&key) {
             continue;
         }
         let Some(fname) = key.rsplit('/').next() else {
@@ -768,13 +865,38 @@ async fn run_gc_and_retention(
             continue;
         };
         if (ulid.timestamp_ms() as i64) <= grace_cutoff_ms {
-            io.delete_best_effort(&key).await;
-            orphans_deleted += 1;
+            candidates.push(key);
         }
     }
+
+    let mut orphans_deleted = 0usize;
+    let mut delete_failures = 0usize;
+    if !candidates.is_empty() {
+        // 3. Perform a fencing CAS on CURRENT before deleting any candidate:
+        //    proves we STILL own the prefix right now AND advances CURRENT's ETag so any
+        //    earlier delayed conditional PUT against a prior ETag can never publish a deleted key.
+        let post_cas_protected = catalog.confirm_gc_ownership_cas().await?;
+        let post_cas_in_flight: HashSet<String> = in_flight_uploads.lock().unwrap().clone();
+
+        for key in candidates {
+            if post_cas_protected.contains(&key) || post_cas_in_flight.contains(&key) {
+                continue;
+            }
+            match io.delete_object(&key).await {
+                Ok(true) => orphans_deleted += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(key = %key, error = %e, "orphan GC delete failed");
+                    delete_failures += 1;
+                }
+            }
+        }
+    }
+
     Ok(GcReport {
         runs_expired,
         orphans_deleted,
+        delete_failures,
     })
 }
 
@@ -893,7 +1015,13 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_defers_s3_deletion_while_reader_pins_old_snapshot() {
-        let engine = Kura::open_in_memory(Config::default()).await.unwrap();
+        let engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         let b1 = SpanBatch {
             batch_id: Some("pin-b1".into()),
             spans: vec![make_span(20, 200, "thread-pin", 0, "agent-a", "ok", 1_000, "pinned payload")],
@@ -1062,7 +1190,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let cat2 = Arc::new(Catalog::open(io2.clone()).await.unwrap());
+        let cat2 = Arc::new(Catalog::open(io2.clone(), Duration::ZERO).await.unwrap());
         let engine2 = Kura::from_parts(io2, cat2, metrics2, cfg);
 
         assert_eq!(engine2.query_trace(TraceId(50)).await.unwrap().len(), 1);
@@ -1388,5 +1516,245 @@ mod tests {
         assert!(prom.contains("kura_ingest_batches_total 2"));
         assert!(prom.contains("kura_queries_total{query=\"trace\"} 2"));
         assert!(prom.contains("kura_live_runs 1"));
+    }
+
+    #[tokio::test]
+    async fn stale_writer_orphan_gc_cannot_delete_new_writer_live_runs_or_nested_keys() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let base_cfg = Config {
+            auto_compact_wal_runs: 0,
+            orphan_gc_grace_secs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        };
+        let writer_a = Kura::open_in_memory(base_cfg.clone()).await.unwrap();
+        let shared = writer_a.io.shared_store();
+
+        // Plant a nested key under `runs/backup/{ulid}.krun`: non-recursive GC MUST NOT touch it.
+        let old_ulid = Ulid::from_parts((now_ms - 7_200_000) as u64, 99);
+        let nested_key = writer_a
+            .io
+            .prefixed_key(&format!("runs/backup/{old_ulid}.krun"));
+        writer_a
+            .io
+            .put_if_absent(&nested_key, bytes::Bytes::from_static(b"nested-keep"))
+            .await
+            .unwrap();
+
+        // Writer B starts on the same store, fencing Writer A, and commits a live run.
+        let b_metrics = Arc::new(Metrics::default());
+        let b_io = Arc::new(
+            RunIo::with_shared_store(
+                shared,
+                &base_cfg.s3.prefix,
+                base_cfg.cache_max_bytes,
+                None,
+                0,
+                b_metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let b_cat = Arc::new(Catalog::open(b_io.clone(), Duration::ZERO).await.unwrap());
+        let writer_b = Kura::from_parts(b_io, b_cat, b_metrics, base_cfg);
+
+        writer_b
+            .ingest(SpanBatch {
+                batch_id: Some("b-live".into()),
+                spans: vec![make_span(90, 900, "th-b", 0, "agent-b", "ok", now_ms, "live on B")],
+            })
+            .await
+            .unwrap();
+        let b_live_key = writer_b.catalog.pin().live_runs[0].object_key.clone();
+
+        // Stale Writer A has NOT ingested anything so it hasn't noticed takeover yet.
+        // Its orphan GC MUST detect the new fence_nonce, fence itself out, and delete NOTHING.
+        let gc_err = writer_a.gc_and_retention().await;
+        assert!(matches!(gc_err, Err(KuraError::ManifestConflict(_))));
+        assert!(writer_a.is_fenced_out());
+        assert!(
+            writer_b.io.get_with_etag(&b_live_key).await.unwrap().is_some(),
+            "stale writer GC deleted new writer's live run!"
+        );
+        assert_eq!(writer_b.query_trace(TraceId(90)).await.unwrap().len(), 1);
+
+        // Writer B's own GC MUST also ignore nested sub-prefix keys!
+        let b_rep = writer_b.gc_and_retention().await.unwrap();
+        assert_eq!(b_rep.orphans_deleted, 0);
+        assert!(
+            writer_b.io.get_with_etag(&nested_key).await.unwrap().is_some(),
+            "orphan GC must not recurse into nested prefixes"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_generation_reader_pin_and_replica_grace_protect_retired_objects() {
+        // 1. Multi-generation pin protection (gen 1 pinned -> gen 2 WAL -> gen 3 compaction retires gen 1 run).
+        let engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("mg-1".into()),
+                spans: vec![make_span(91, 910, "th-mg", 0, "agent-mg", "ok", 1_000, "gen1")],
+            })
+            .await
+            .unwrap();
+        let gen1_snap = engine.catalog.pin();
+        let gen1_key = gen1_snap.live_runs[0].object_key.clone();
+
+        // Intervening WAL commit creates generation 2 (nobody pins gen 2!).
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("mg-2".into()),
+                spans: vec![make_span(92, 920, "th-mg", 1, "agent-mg", "ok", 2_000, "gen2")],
+            })
+            .await
+            .unwrap();
+
+        // Compaction creates generation 3 and retires both WALs.
+        engine.compact_all().await.unwrap();
+
+        // Gen-1 reader is STILL alive -> gen1_key MUST still exist on storage!
+        assert!(
+            engine.io.get_with_etag(&gen1_key).await.unwrap().is_some(),
+            "multi-generation pinned reader lost its run after intervening WAL + compaction!"
+        );
+        assert_eq!(
+            execute_trace_query(&engine.io, &gen1_snap, TraceId(91))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(gen1_snap);
+        engine.catalog.reclaim_drained_retired().await;
+        assert!(engine.io.get_with_etag(&gen1_key).await.unwrap().is_none());
+
+        // 2. Non-zero replica deletion grace keeps retired runs alive even with zero local pins.
+        let grace_engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 60,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        grace_engine
+            .ingest(SpanBatch {
+                batch_id: Some("rg-1".into()),
+                spans: vec![make_span(93, 930, "th-rg", 0, "agent-rg", "ok", 1_000, "grace")],
+            })
+            .await
+            .unwrap();
+        let wal_key = grace_engine.catalog.pin().live_runs[0].object_key.clone();
+        grace_engine.compact_all().await.unwrap();
+        grace_engine.catalog.reclaim_drained_retired().await;
+        assert!(
+            grace_engine.io.get_with_etag(&wal_key).await.unwrap().is_some(),
+            "retired run deleted before replica grace window elapsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_routes_sidecar_decodes_queries_and_compacts_cleanly() {
+        use crate::run::{build_run, decode_routes_sidecar};
+        use serde::Serialize;
+
+        #[derive(Serialize)]
+        struct V1Routes {
+            traces: Vec<(TraceId, Vec<(u32, u32)>)>,
+            threads: Vec<(String, u32, u32)>,
+            row_groups: Vec<crate::run::RowGroupRange>,
+            parquet_len: u64,
+            parquet_footer_offset: u64,
+            parquet_footer_bytes: Vec<u8>,
+        }
+
+        // Build a normal run, then rewrite its routes bytes into the legacy v1 format (no thread_summaries).
+        let span = make_span(95, 950, "th-legacy", 0, "agent-v1", "ok", 5_000, "legacy run");
+        let built = build_run(vec![span], RunKind::Wal, |id| format!("kura/runs/{id}.krun"), 3).unwrap();
+        let raw_v2_routes = &built.object_bytes
+            [built.run_ref.routes.offset as usize..(built.run_ref.routes.offset + built.run_ref.routes.len) as usize];
+        let (v2_decoded, _) = decode_routes_sidecar(raw_v2_routes).unwrap();
+        assert!(v2_decoded.has_thread_summaries);
+
+        let v1 = V1Routes {
+            traces: v2_decoded.traces.clone(),
+            threads: v2_decoded.threads.clone(),
+            row_groups: v2_decoded.row_groups.clone(),
+            parquet_len: v2_decoded.parquet_len,
+            parquet_footer_offset: v2_decoded.parquet_footer_offset,
+            parquet_footer_bytes: v2_decoded.parquet_footer_bytes.clone(),
+        };
+        let v1_zstd = zstd::bulk::compress(&bincode::serialize(&v1).unwrap(), 3).unwrap();
+        let (v1_decoded, _) = decode_routes_sidecar(&v1_zstd).unwrap();
+        assert!(!v1_decoded.has_thread_summaries);
+        assert_eq!(v1_decoded.traces.len(), 1);
+        assert_eq!(v1_decoded.row_groups.len(), v2_decoded.row_groups.len());
+
+        // Repack object with v1 routes and publish into engine: trace read, list_threads, and compaction all work!
+        let pq_slice = &built.object_bytes[0..built.run_ref.parquet.len as usize];
+        let filter_slice = &built.object_bytes
+            [built.run_ref.filter.offset as usize..(built.run_ref.filter.offset + built.run_ref.filter.len) as usize];
+        let fts_slice = &built.object_bytes
+            [built.run_ref.fts.offset as usize..(built.run_ref.fts.offset + built.run_ref.fts.len) as usize];
+        let mut repacked = Vec::new();
+        repacked.extend_from_slice(pq_slice);
+        let routes_off = repacked.len() as u64;
+        repacked.extend_from_slice(&v1_zstd);
+        let filter_off = repacked.len() as u64;
+        repacked.extend_from_slice(filter_slice);
+        let fts_off = repacked.len() as u64;
+        repacked.extend_from_slice(fts_slice);
+
+        let mut legacy_ref = built.run_ref.clone();
+        legacy_ref.routes = crate::run::Extent {
+            offset: routes_off,
+            len: v1_zstd.len() as u64,
+        };
+        legacy_ref.filter = crate::run::Extent {
+            offset: filter_off,
+            len: filter_slice.len() as u64,
+        };
+        legacy_ref.fts = crate::run::Extent {
+            offset: fts_off,
+            len: fts_slice.len() as u64,
+        };
+        legacy_ref.object_bytes = repacked.len() as u64;
+
+        let engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        engine
+            .io
+            .put_if_absent(&legacy_ref.object_key, bytes::Bytes::from(repacked))
+            .await
+            .unwrap();
+        engine
+            .catalog
+            .publish_wal(legacy_ref, None, "legacy-digest".into())
+            .await
+            .unwrap_or_else(|_| panic!("publish legacy v1 run"));
+
+        assert_eq!(engine.query_trace(TraceId(95)).await.unwrap().len(), 1);
+        let threads = engine.list_threads(10, None, None).await.unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, "th-legacy");
+        assert_eq!(threads[0].agent, "agent-v1");
+
+        // Compaction reads the legacy v1 run and upgrades it to v2 cleanly.
+        engine.compact_all().await.unwrap();
+        assert_eq!(engine.query_trace(TraceId(95)).await.unwrap().len(), 1);
+        assert_eq!(engine.list_threads(10, None, None).await.unwrap().len(), 1);
     }
 }

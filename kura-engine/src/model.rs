@@ -267,6 +267,8 @@ pub struct CommitReceipt {
 pub struct GcReport {
     pub runs_expired: usize,
     pub orphans_deleted: usize,
+    #[serde(default)]
+    pub delete_failures: usize,
 }
 
 /// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.

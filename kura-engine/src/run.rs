@@ -35,6 +35,8 @@ use crate::store::RunIo;
 
 const MAX_ROW_GROUP_ROWS: usize = 2_048;
 const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
+/// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
+const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Extent {
@@ -81,6 +83,16 @@ pub(crate) struct RowGroupRange {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct LegacyRoutesSidecarV1 {
+    pub traces: Vec<(TraceId, Vec<(u32, u32)>)>,
+    pub threads: Vec<(String, u32, u32)>,
+    pub row_groups: Vec<RowGroupRange>,
+    pub parquet_len: u64,
+    pub parquet_footer_offset: u64,
+    pub parquet_footer_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RoutesSidecar {
     /// Sorted by TraceId for O(log N) lookup; each entry lists [start, end) row ordinal intervals.
     pub traces: Vec<(TraceId, Vec<(u32, u32)>)>,
@@ -92,6 +104,123 @@ pub(crate) struct RoutesSidecar {
     pub parquet_len: u64,
     pub parquet_footer_offset: u64,
     pub parquet_footer_bytes: Vec<u8>,
+    /// False when decoded from a legacy v1 routes sidecar (pre-`thread_summaries`); callers can
+    /// derive summaries from Parquet on demand and compaction upgrades the run to v2.
+    #[serde(skip)]
+    pub has_thread_summaries: bool,
+}
+
+fn routes_footer_valid(parquet_len: u64, footer_offset: u64, footer_bytes: &[u8]) -> bool {
+    parquet_len >= 8
+        && footer_bytes.len() >= 8
+        && footer_offset.checked_add(footer_bytes.len() as u64) == Some(parquet_len)
+        && footer_bytes.ends_with(b"PAR1")
+}
+
+pub(crate) fn encode_routes_sidecar(routes: &RoutesSidecar, zstd_level: i32) -> Result<Vec<u8>> {
+    let payload = bincode::serialize(routes)
+        .map_err(|e| KuraError::Internal(format!("routes bincode: {e}")))?;
+    let mut framed = Vec::with_capacity(ROUTES_V2_MAGIC.len() + payload.len());
+    framed.extend_from_slice(ROUTES_V2_MAGIC);
+    framed.extend_from_slice(&payload);
+    zstd::bulk::compress(&framed, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("routes zstd: {e}")))
+}
+
+pub(crate) fn decode_routes_sidecar(raw_zstd: &[u8]) -> Result<(RoutesSidecar, usize)> {
+    let decompressed = zstd::stream::decode_all(raw_zstd)
+        .map_err(|e| KuraError::CorruptData(format!("routes zstd decode: {e}")))?;
+    let est = decompressed.len() * 2;
+    if let Some(body) = decompressed.strip_prefix(ROUTES_V2_MAGIC) {
+        let mut routes: RoutesSidecar = bincode::deserialize(body)
+            .map_err(|e| KuraError::CorruptData(format!("routes v2 bincode decode: {e}")))?;
+        if !routes_footer_valid(
+            routes.parquet_len,
+            routes.parquet_footer_offset,
+            &routes.parquet_footer_bytes,
+        ) {
+            return Err(KuraError::CorruptData(
+                "routes v2 invalid parquet footer metadata".into(),
+            ));
+        }
+        routes.has_thread_summaries = true;
+        return Ok((routes, est));
+    }
+    // Unprefixed v2 fallback (runs written before magic header was added).
+    if let Ok(mut routes) = bincode::deserialize::<RoutesSidecar>(&decompressed) {
+        if routes_footer_valid(
+            routes.parquet_len,
+            routes.parquet_footer_offset,
+            &routes.parquet_footer_bytes,
+        ) {
+            routes.has_thread_summaries = true;
+            return Ok((routes, est));
+        }
+    }
+    // Legacy v1 fallback (runs written before `thread_summaries` existed).
+    let v1: LegacyRoutesSidecarV1 = bincode::deserialize(&decompressed)
+        .map_err(|e| KuraError::CorruptData(format!("routes legacy v1 bincode decode: {e}")))?;
+    if !routes_footer_valid(v1.parquet_len, v1.parquet_footer_offset, &v1.parquet_footer_bytes) {
+        return Err(KuraError::CorruptData(
+            "routes legacy v1 invalid parquet footer metadata".into(),
+        ));
+    }
+    Ok((
+        RoutesSidecar {
+            traces: v1.traces,
+            threads: v1.threads,
+            thread_summaries: Vec::new(),
+            row_groups: v1.row_groups,
+            parquet_len: v1.parquet_len,
+            parquet_footer_offset: v1.parquet_footer_offset,
+            parquet_footer_bytes: v1.parquet_footer_bytes,
+            has_thread_summaries: false,
+        },
+        est,
+    ))
+}
+
+pub(crate) fn build_thread_summaries_from_spans(spans: &[Span]) -> Vec<ThreadSummary> {
+    let mut by_thread: BTreeMap<&str, Vec<&Span>> = BTreeMap::new();
+    for s in spans {
+        by_thread.entry(s.thread_id.0.as_str()).or_default().push(s);
+    }
+    let mut out = Vec::with_capacity(by_thread.len());
+    for (th_id, list) in by_thread {
+        let mut distinct_traces = BTreeSet::new();
+        let mut error_count = 0u32;
+        let mut first_start_ms = i64::MAX;
+        let mut last_start_ms = i64::MIN;
+        let mut root_trace = list[0].trace_id;
+        let mut first_agent = list[0].agent.clone();
+        for s in &list {
+            distinct_traces.insert(s.trace_id);
+            if s.status != "ok" {
+                error_count += 1;
+            }
+            if s.start_time_ms < first_start_ms
+                || (s.start_time_ms == first_start_ms && s.span_id < list[0].span_id)
+            {
+                first_start_ms = s.start_time_ms;
+                root_trace = s.trace_id;
+                first_agent = s.agent.clone();
+            }
+            if s.start_time_ms > last_start_ms {
+                last_start_ms = s.start_time_ms;
+            }
+        }
+        out.push(ThreadSummary {
+            thread_id: th_id.to_string(),
+            agent: first_agent,
+            root_trace_id: root_trace.to_ulid_string(),
+            trace_count: distinct_traces.len() as u32,
+            span_count: list.len() as u32,
+            error_count,
+            first_start_ms,
+            last_start_ms,
+        });
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -436,41 +565,7 @@ pub(crate) fn build_run(
     }
 
     // Build compact per-thread summaries (0 Parquet reads for `GET /v1/threads`).
-    let mut thread_summaries = Vec::with_capacity(threads.len());
-    for (th_id, lo, hi) in &threads {
-        let slice = &spans[*lo as usize..*hi as usize];
-        if slice.is_empty() {
-            continue;
-        }
-        let mut distinct_traces = BTreeSet::new();
-        let mut error_count = 0u32;
-        let mut first_start_ms = i64::MAX;
-        let mut last_start_ms = i64::MIN;
-        let mut root_trace = slice[0].trace_id;
-        for s in slice {
-            distinct_traces.insert(s.trace_id);
-            if s.status != "ok" {
-                error_count += 1;
-            }
-            if s.start_time_ms < first_start_ms {
-                first_start_ms = s.start_time_ms;
-                root_trace = s.trace_id;
-            }
-            if s.start_time_ms > last_start_ms {
-                last_start_ms = s.start_time_ms;
-            }
-        }
-        thread_summaries.push(ThreadSummary {
-            thread_id: th_id.clone(),
-            agent: slice[0].agent.clone(),
-            root_trace_id: root_trace.to_ulid_string(),
-            trace_count: distinct_traces.len() as u32,
-            span_count: slice.len() as u32,
-            error_count,
-            first_start_ms,
-            last_start_ms,
-        });
-    }
+    let thread_summaries = build_thread_summaries_from_spans(&spans);
 
     let routes = RoutesSidecar {
         traces: trace_map.into_iter().collect(),
@@ -480,11 +575,9 @@ pub(crate) fn build_run(
         parquet_len,
         parquet_footer_offset,
         parquet_footer_bytes,
+        has_thread_summaries: true,
     };
-    let routes_raw = bincode::serialize(&routes)
-        .map_err(|e| KuraError::Internal(format!("routes bincode: {e}")))?;
-    let routes_bytes = zstd::bulk::compress(&routes_raw, zstd_level)
-        .map_err(|e| KuraError::Internal(format!("routes zstd: {e}")))?;
+    let routes_bytes = encode_routes_sidecar(&routes, zstd_level)?;
 
     // 4. Build covering filter sidecar grouped by (agent, status) sorted (start_ms DESC, span_id ASC)
     let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
@@ -651,12 +744,7 @@ impl ChunkReader for SingleRowGroupReader {
 
 pub(crate) async fn load_routes(io: &RunIo, run: &RunRef) -> Result<Arc<RoutesSidecar>> {
     io.get_decoded_cached(&run.object_key, run.routes.offset, run.routes.len, |raw| {
-        let decompressed = zstd::stream::decode_all(raw)
-            .map_err(|e| KuraError::CorruptData(format!("routes zstd decode: {e}")))?;
-        let est = decompressed.len() * 2;
-        let routes: RoutesSidecar = bincode::deserialize(&decompressed)
-            .map_err(|e| KuraError::CorruptData(format!("routes bincode decode: {e}")))?;
-        Ok((routes, est))
+        decode_routes_sidecar(raw)
     })
     .await
 }
@@ -1092,10 +1180,7 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
     let raw_routes = io
         .get_range_uncached(&run.object_key, run.routes.offset, run.routes.len)
         .await?;
-    let routes_dec = zstd::stream::decode_all(raw_routes.as_ref())
-        .map_err(|e| KuraError::CorruptData(format!("routes decode: {e}")))?;
-    let routes: RoutesSidecar = bincode::deserialize(&routes_dec)
-        .map_err(|e| KuraError::CorruptData(format!("routes bincode: {e}")))?;
+    let (routes, _) = decode_routes_sidecar(raw_routes.as_ref())?;
 
     let mut all = Vec::with_capacity(run.row_count as usize);
     for rg in &routes.row_groups {
@@ -1205,20 +1290,18 @@ pub(crate) fn admit_built_run_to_cache(io: &RunIo, built: &BuiltRun) {
         r.fts.offset,
         Bytes::copy_from_slice(&b[r.fts.offset as usize..(r.fts.offset + r.fts.len) as usize]),
     );
-    if let Ok(dec) = zstd::stream::decode_all(
+    if let Ok((routes, _)) = decode_routes_sidecar(
         &b[r.routes.offset as usize..(r.routes.offset + r.routes.len) as usize],
     ) {
-        if let Ok(routes) = bincode::deserialize::<RoutesSidecar>(&dec) {
-            for rg in &routes.row_groups {
-                let start = (r.parquet.offset + rg.byte_offset) as usize;
-                let end = start + rg.byte_len as usize;
-                if end <= b.len() {
-                    io.admit_range(
-                        &r.object_key,
-                        r.parquet.offset + rg.byte_offset,
-                        Bytes::copy_from_slice(&b[start..end]),
-                    );
-                }
+        for rg in &routes.row_groups {
+            let start = (r.parquet.offset + rg.byte_offset) as usize;
+            let end = start + rg.byte_len as usize;
+            if end <= b.len() {
+                io.admit_range(
+                    &r.object_key,
+                    r.parquet.offset + rg.byte_offset,
+                    Bytes::copy_from_slice(&b[start..end]),
+                );
             }
         }
     }
