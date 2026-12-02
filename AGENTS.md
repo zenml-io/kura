@@ -7,13 +7,16 @@ Instructions for coding agents working in `zenml-io/kura`.
 - **Keep `README.md` showcase-ready and easy to understand:** Whenever you land significant architectural changes, new features, or updated benchmark results, update `README.md` and regenerate the SVG charts in `docs/assets/` (`uv run scripts/generate_charts.py`). Lead `README.md` with a plain-English TL;DR ("what problem we're solving, what we tried first, and why Kura is better") so any teammate gets it in 30 seconds — crisp graphs, a compact scorecard, and short summaries rather than dense jargon or walls of statistics.
 - **Never push to remote unless explicitly authorized:** Local commits are fine at verified pause points, but do not run `git push` without explicit user permission.
 - **Keep `experiments.tsv` local:** The append-only decision log is gitignored on purpose. Do not commit it.
-- **Verify every change before claiming done:** After modifying Rust code, run `cargo test` and rebuild the release binary. After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
+- **Verify every change before claiming done:** After modifying Rust code, run `cargo test --locked` and rebuild the release binary (keep `Cargo.lock` synced whenever `Cargo.toml` changes). After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP server (`model`, `store`, `index`, `run`, `catalog`, `query`, `wire`, `engine`, `server`).
-- `src/kura_bench/` — Deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `query`, `wire`, `metrics`, `engine`, `server`).
+  - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly with zero extra bytes.
+  - Supports S3-only mode (default) and single-process local disk mode (`--data-dir ./traces` via `LocalCasStore` + `.kura.lock`, zero Docker required).
+- `src/kura_bench/` — Frozen Phase 1 deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
 - `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
+- `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `docs/ARCHITECTURE.md` — Module map, wire contracts, and design decisions.
 - `deploy/docker-compose.bench.yml` — Local VersityGW (S3 with conditional PUTs) and Postgres 16 (for Zenith baseline comparisons).
@@ -22,11 +25,14 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ```bash
 # Rust tests & release build (cap parallelism to avoid saturating the laptop)
-cd kura-engine && CARGO_BUILD_JOBS=6 cargo test
+cd kura-engine && CARGO_BUILD_JOBS=6 cargo test --locked
 cd kura-engine && CARGO_BUILD_JOBS=6 cargo build --release && cp target/release/kura ../.cache/.bin/kura
 
 # Python harness tests (run serially; never pass -n auto or -n > 4)
 uv run pytest tests/ -v
+
+# Bench v2: realistic-vocabulary complex search + DuckDB parity (local --data-dir, zero Docker)
+uv run scripts/bench_complex_search.py --spans 20000
 
 # Run full 50k benchmark + OTLP + 200 MB stress + fault suite (requires docker compose services up)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait

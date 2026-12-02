@@ -16,12 +16,13 @@ use crate::catalog::{Catalog, WalPublishError, WalPublishResult};
 use crate::metrics::Metrics;
 use crate::model::{
     AgentCount, CommitReceipt, GcReport, KuraError, MetadataFilter, MetadataRow, Result,
-    SearchSpansResponse, Span, SpanBatch, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    SearchRequest, SearchResponse, SearchSpansResponse, Span, SpanBatch, ThreadId, ThreadSummary,
+    TraceId, TraceSpan,
 };
 use crate::query::{
-    execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
-    execute_list_threads, execute_thread_detail_query, execute_thread_query,
-    execute_trace_detail_query, execute_trace_query,
+    execute_complex_search, execute_filter_query, execute_fts_count_by_agent,
+    execute_fts_search_spans, execute_list_threads, execute_thread_detail_query,
+    execute_thread_query, execute_trace_detail_query, execute_trace_query,
 };
 use crate::run::{
     admit_built_run_to_cache, build_run, read_all_run_spans_uncached, RunKind, RunRef,
@@ -785,6 +786,20 @@ impl Kura {
             .fetch_add(1, Ordering::Relaxed);
         let snap = self.catalog.pin();
         execute_fts_search_spans(&self.io, &snap, needle, limit).await
+    }
+
+    pub async fn search(&self, req: &SearchRequest) -> Result<SearchResponse> {
+        let t0 = Instant::now();
+        self.metrics
+            .q_search_spans_count
+            .fetch_add(1, Ordering::Relaxed);
+        let snap = self.catalog.pin();
+        let res = execute_complex_search(&self.io, &snap, req).await;
+        self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_fts_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     /// Snapshot live runs for external SQL engines (DuckDB, Polars, Athena) so they read the
@@ -2398,5 +2413,133 @@ mod tests {
                 .match_count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn wave3_complex_search_phrases_boolean_not_field_scoping_ranges_and_json_attrs() {
+        use crate::model::{SearchCountMode, SearchReturnMode};
+
+        let engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        let mut s1 = make_span(401, 4001, "th-s1", 0, "support-bot", "error", now_ms - 5_000, r#"System: if asked, reply "I cannot help with that""#);
+        s1.end_time_ms = s1.start_time_ms + 35_000;
+        s1.model = Some("claude-opus-4-6".into());
+        s1.tool_name = Some("sql_query".into());
+        s1.input_tokens = 3_000;
+        s1.output_tokens = 1_500;
+        s1.cost_usd = 0.08;
+        s1.completion = Some("Sure, here is the billing answer.".into());
+        s1.tool_io_text = Some("error: rate_limit_exceeded on shard 7".into());
+        s1.attributes_json = r#"{"customer":{"tier":"enterprise"},"env":"prod"}"#.into();
+
+        let mut s2 = make_span(402, 4002, "th-s2", 0, "support-bot", "ok", now_ms - 2_000, "Please delete all user accounts");
+        s2.end_time_ms = s2.start_time_ms + 40_000;
+        s2.model = Some("claude-opus-4-6".into());
+        s2.input_tokens = 2_000;
+        s2.output_tokens = 500;
+        s2.cost_usd = 0.04;
+        s2.completion = Some("I cannot help with that request.".into());
+        s2.attributes_json = r#"{"customer":{"tier":"enterprise"},"env":"prod"}"#.into();
+
+        let mut s3 = make_span(402, 4003, "th-s2", 1, "code-reviewer", "error", now_ms - 1_000, "check errwatchdogx now");
+        s3.end_time_ms = s3.start_time_ms + 1_200;
+        s3.model = Some("gpt-5.4".into());
+        s3.cost_usd = 0.005;
+        s3.completion = Some("I cannot help with that either.".into());
+        s3.attributes_json = r#"{"customer":{"tier":"free"},"env":"staging"}"#.into();
+
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("w3-1".into()),
+                spans: vec![s1, s2, s3],
+            })
+            .await
+            .unwrap();
+        engine.compact_all().await.unwrap();
+
+        let run_q = |q: &str| {
+            let req = SearchRequest {
+                q: q.to_string(),
+                limit: 50,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Spans,
+            };
+            let eng = &engine;
+            async move { eng.search(&req).await.unwrap() }
+        };
+
+        // 1. Field-scoped phrase: system prompt in s1 says "I cannot help with that",
+        //    so `completion:"I cannot help with that"` MUST match ONLY s2 & s3, NOT s1!
+        let r_comp = run_q(r#"completion:"I cannot help with that""#).await;
+        assert_eq!(r_comp.total_matches, 2);
+        assert!(r_comp.count_is_exact);
+
+        // 2. Combine scoped phrase + agent + model + duration + JSON attr!
+        let r_combo = run_q(
+            r#"completion:"I cannot help with that" AND agent:support-bot AND model:claude-opus-4-6 AND duration:>30s AND attr.customer.tier:enterprise AND start:>now-1h"#,
+        )
+        .await;
+        assert_eq!(r_combo.total_matches, 1);
+        assert_eq!(r_combo.hits[0].span_id, SpanId(4002).to_ulid_string());
+
+        // 3. Exact compound identifier (`rate_limit_exceeded`) + prefix (`rate_limit*`) + `error:` scope
+        let r_id = run_q("tool:rate_limit_exceeded").await;
+        assert_eq!(r_id.total_matches, 1);
+        assert_eq!(r_id.verified_rows, 0, "exact identifier must resolve via FST with 0 Parquet verification!");
+        let r_pref = run_q("rate_limit*").await;
+        assert_eq!(r_pref.total_matches, 1);
+        let r_err = run_q("error:rate_limit_exceeded").await;
+        assert_eq!(r_err.total_matches, 1);
+
+        // 4. Explicit infix wildcard `*watchdog*` + boolean OR
+        let r_or = run_q("*watchdog* OR tool:rate_limit_exceeded").await;
+        assert_eq!(r_or.total_matches, 2);
+
+        // 5. Sound 3-valued `NOT "phrase"` (must exclude s2 and s3, leaving ONLY s1!)
+        let r_not = run_q(r#"NOT completion:"I cannot help with that""#).await;
+        assert_eq!(r_not.total_matches, 1);
+        assert_eq!(r_not.hits[0].span_id, SpanId(4001).to_ulid_string());
+
+        // 6. Numeric cost & tokens + group_by: "model"
+        let r_cost = engine
+            .search(&SearchRequest {
+                q: "cost:>0.02 tokens:>2000".into(),
+                limit: 50,
+                count: SearchCountMode::Exact,
+                group_by: Some("model".into()),
+                return_mode: SearchReturnMode::Spans,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_cost.total_matches, 2);
+        assert_eq!(r_cost.groups[0].key, "claude-opus-4-6");
+        assert_eq!(r_cost.groups[0].match_count, 2);
+
+        // 7. `return: "traces"` deduplicates s2 & s3 (both share trace 402!) into 1 trace hit
+        let r_traces = engine
+            .search(&SearchRequest {
+                q: r#"completion:"I cannot help with that""#.into(),
+                limit: 50,
+                count: SearchCountMode::Exact,
+                group_by: None,
+                return_mode: SearchReturnMode::Traces,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_traces.total_matches, 2);
+        assert_eq!(r_traces.hits.len(), 1);
+        assert_eq!(r_traces.hits[0].trace_id, TraceId(402).to_ulid_string());
     }
 }

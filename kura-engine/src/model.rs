@@ -255,6 +255,65 @@ pub struct SearchSpansResponse {
     pub hits: Vec<SearchSpanHit>,
 }
 
+/// Counting strategy for `POST /v1/search`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchCountMode {
+    /// Verify all candidate rows so `total_matches` and `groups` are 100% exact.
+    #[default]
+    Exact,
+    /// Verify only enough newest rows to fill `limit` and return an upper bound for remaining candidates.
+    Bound,
+    /// Stop as soon as `limit` newest verified hits are collected (fastest for interactive queries).
+    None,
+}
+
+/// Return granularity for `POST /v1/search`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchReturnMode {
+    #[default]
+    Spans,
+    Traces,
+}
+
+/// Request payload for `POST /v1/search`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchRequest {
+    pub q: String,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub count: SearchCountMode,
+    #[serde(default)]
+    pub group_by: Option<String>,
+    #[serde(default, rename = "return")]
+    pub return_mode: SearchReturnMode,
+}
+
+fn default_search_limit() -> usize {
+    50
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GroupCount {
+    pub key: String,
+    pub match_count: u64,
+}
+
+/// Response for `POST /v1/search`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub total_matches: u64,
+    pub count_is_exact: bool,
+    pub total_matches_upper_bound: u64,
+    pub verified_rows: u64,
+    pub group_by: String,
+    pub groups: Vec<GroupCount>,
+    pub hits: Vec<SearchSpanHit>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitReceipt {
     pub run_id: String,

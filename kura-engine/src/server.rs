@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::engine::Kura;
-use crate::model::{KuraError, MetadataFilter, Span, SpanId, ThreadId, TraceId, TraceSpan};
+use crate::model::{
+    KuraError, MetadataFilter, SearchRequest, Span, SpanId, ThreadId, TraceId, TraceSpan,
+};
 use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
 };
@@ -222,6 +224,7 @@ pub fn router(engine: Arc<Kura>) -> Router {
         .route("/v1/traces/{trace_id}", get(handle_get_trace))
         .route("/v1/threads/{thread_id}", get(handle_get_thread))
         .route("/v1/spans/filter", post(handle_filter))
+        .route("/v1/search", post(handle_complex_search))
         .route("/v1/search/count-by-agent", get(handle_fts_count))
         .route("/v1/search/spans", get(handle_fts_search_spans))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -486,6 +489,14 @@ async fn handle_fts_count(
         .await
         .map_err(map_err)?;
     Ok(Json(counts))
+}
+
+async fn handle_complex_search(
+    State(state): State<ServerState>,
+    Json(req): Json<SearchRequest>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let resp = state.engine.search(&req).await.map_err(map_err)?;
+    Ok(Json(resp))
 }
 
 async fn handle_fts_search_spans(

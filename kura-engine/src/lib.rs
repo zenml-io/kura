@@ -14,15 +14,16 @@ mod metrics;
 mod model;
 mod query;
 mod run;
+mod search;
 pub mod server;
 mod store;
 mod wire;
 
 pub use engine::{CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse};
 pub use model::{
-    AgentCount, CommitReceipt, GcReport, KuraError, MetadataFilter, MetadataRow, Result,
-    SearchSpanHit, SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId,
-    TraceSpan,
+    AgentCount, CommitReceipt, GcReport, GroupCount, KuraError, MetadataFilter, MetadataRow,
+    Result, SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
+    SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 pub use store::S3Config;
 pub use wire::{

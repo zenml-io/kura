@@ -5,20 +5,30 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
+use roaring::RoaringBitmap;
 
 use crate::catalog::Manifest;
-use crate::index::{can_use_fast_fts, extract_alnum_fragments, lower_like_duckdb};
+use crate::index::{
+    can_use_fast_fts, candidate_rows_for_fragments_async, extract_alnum_fragments,
+    lower_like_duckdb, match_substring_rows_and_counts,
+};
 use crate::model::{
-    AgentCount, KuraError, MetadataFilter, MetadataRow, Result, SearchSpanHit, SearchSpansResponse,
-    Span, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    AgentCount, GroupCount, KuraError, MetadataFilter, MetadataRow, Result, SearchCountMode,
+    SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit, SearchSpansResponse, Span,
+    ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::run::{
-    build_thread_summaries_from_spans, load_filter, load_fts, load_routes,
+    build_thread_summaries_from_spans, load_cols, load_filter, load_fts, load_routes,
     read_all_run_spans_uncached, read_row_groups_full_spans, read_row_groups_trace_spans,
-    read_row_groups_trace_spans_uncached, scan_row_group_fts_fallback_uncached, RowGroupRange,
-    RoutesSidecar, RunRef,
+    read_row_groups_trace_spans_uncached, read_text_columns_for_ordinals_uncached,
+    scan_row_group_fts_fallback_uncached, RowGroupRange, RoutesSidecar, RunRef,
+};
+use crate::search::{
+    eval_expr_in_run, expr_needs_cols, expr_verify_columns, parse_query, primary_snippet_needle,
+    row_group_key, run_may_match_time_bounds, verify_row_resolved,
 };
 use crate::store::RunIo;
 
@@ -81,17 +91,12 @@ async fn query_filter_in_run(
     Ok(sidecar.query_top_k(filter))
 }
 
-async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str, offload_cpu: bool) -> Result<Vec<AgentCount>> {
+async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str) -> Result<Vec<AgentCount>> {
     let fts = load_fts(io, run).await?;
-    if offload_cpu {
-        let needle_owned = needle.to_string();
-        tokio::task::spawn_blocking(move || fts.count_by_agent(&needle_owned))
-            .await
-            .map_err(|e| KuraError::Internal(format!("fts join: {e}")))?
-            .map(|opt| opt.unwrap_or_default())
-    } else {
-        Ok(fts.count_by_agent(needle)?.unwrap_or_default())
-    }
+    Ok(match_substring_rows_and_counts(io, run, &fts, needle)
+        .await?
+        .map(|(_, counts)| counts)
+        .unwrap_or_default())
 }
 
 /// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
@@ -200,10 +205,9 @@ pub(crate) async fn execute_fts_count_by_agent(
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
 
     if can_use_fast_fts(needle) {
-        let offload_cpu = manifest.live_runs.len() >= 4;
         let mut futs = Vec::with_capacity(manifest.live_runs.len());
         for run in &manifest.live_runs {
-            futs.push(query_fts_in_run(io, run, needle, offload_cpu));
+            futs.push(query_fts_in_run(io, run, needle));
         }
         let per_run: Vec<Vec<AgentCount>> = stream::iter(futs)
             .buffer_unordered(MAX_CONCURRENT_RUN_READS)
@@ -218,16 +222,9 @@ pub(crate) async fn execute_fts_count_by_agent(
         let needle_lower = lower_like_duckdb(needle);
         let fragments = extract_alnum_fragments(needle);
         for run in &manifest.live_runs {
-            // Intersect FTS postings for all alphanumeric fragments first to prune 99%+ of rows
-            // before touching Parquet (and verify only candidate intervals uncached on spawn_blocking).
             let candidate_intervals: Option<Vec<(u32, u32)>> = if !fragments.is_empty() {
                 let fts = load_fts(io, run).await?;
-                let frags_owned = fragments.clone();
-                let bm = tokio::task::spawn_blocking(move || {
-                    fts.candidate_rows_for_fragments(&frags_owned)
-                })
-                .await
-                .map_err(|e| KuraError::Internal(format!("fts frag join: {e}")))??;
+                let bm = candidate_rows_for_fragments_async(io, run, &fts, &fragments).await?;
                 if bm.is_empty() {
                     continue;
                 }
@@ -602,27 +599,16 @@ pub(crate) async fn execute_fts_search_spans(
     runs_newest.sort_by(|a, b| b.max_start_ms.cmp(&a.max_start_ms));
 
     if can_use_fast_fts(needle) {
-        // 1. Evaluate FTS bitmaps across runs on spawn_blocking and gather top-K newest `(ts, run_idx, ord)`.
         let mut global_candidates: Vec<(i64, usize, u32)> = Vec::new();
         for (run_idx, run) in runs_newest.iter().enumerate() {
             let fts = load_fts(io, run).await?;
-            let needle_owned = needle.to_string();
-            let res = tokio::task::spawn_blocking(move || {
-                match fts.match_rows_and_counts(&needle_owned)? {
-                    Some((bm, counts)) => {
-                        let top = fts.top_k_newest_ordinals(&bm, limit);
-                        Ok::<_, KuraError>(Some((top, counts)))
-                    }
-                    None => Ok(None),
-                }
-            })
-            .await
-            .map_err(|e| KuraError::Internal(format!("fts search join: {e}")))??;
-            if let Some((top_ords, counts)) = res {
+            if let Some((bm, counts)) =
+                match_substring_rows_and_counts(io, run, &fts, needle).await?
+            {
                 for ac in counts {
                     *totals.entry(ac.agent).or_insert(0) += ac.match_count;
                 }
-                for (ts, ord) in top_ords {
+                for (ts, ord) in fts.top_k_newest_ordinals(&bm, limit) {
                     global_candidates.push((ts, run_idx, ord));
                 }
             }
@@ -655,12 +641,7 @@ pub(crate) async fn execute_fts_search_spans(
         for run in &runs_newest {
             let candidate_intervals: Option<Vec<(u32, u32)>> = if !fragments.is_empty() {
                 let fts = load_fts(io, run).await?;
-                let frags_owned = fragments.clone();
-                let bm = tokio::task::spawn_blocking(move || {
-                    fts.candidate_rows_for_fragments(&frags_owned)
-                })
-                .await
-                .map_err(|e| KuraError::Internal(format!("fts frag join: {e}")))??;
+                let bm = candidate_rows_for_fragments_async(io, run, &fts, &fragments).await?;
                 if bm.is_empty() {
                     continue;
                 }
@@ -723,6 +704,273 @@ pub(crate) async fn execute_fts_search_spans(
         query: needle.to_string(),
         total_matches,
         by_agent,
+        hits,
+    })
+}
+
+fn span_to_complex_hit(s: &TraceSpan, snippet_needle: &str) -> SearchSpanHit {
+    if !snippet_needle.is_empty() {
+        if let Some(hit) = span_to_search_hit(s, snippet_needle) {
+            return hit;
+        }
+    }
+    span_to_search_hit(s, "").unwrap_or_else(|| SearchSpanHit {
+        trace_id: s.trace_id.to_ulid_string(),
+        span_id: s.span_id.to_ulid_string(),
+        thread_id: s.thread_id.0.clone(),
+        turn_index: s.turn_index,
+        agent: s.agent.clone(),
+        name: s.name.clone(),
+        span_type: s.span_type.clone(),
+        status: s.status.clone(),
+        start_time_ms: s.start_time_ms,
+        end_time_ms: s.end_time_ms,
+        matched_field: "metadata".into(),
+        snippet: String::new(),
+    })
+}
+
+/// Complex boolean + phrase + wildcard + field-scoped + metadata + JSON-attribute search (`POST /v1/search`).
+pub(crate) async fn execute_complex_search(
+    io: &RunIo,
+    manifest: &Manifest,
+    req: &SearchRequest,
+) -> Result<SearchResponse> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let expr = parse_query(&req.q, now_ms)?;
+    let limit = req.limit.min(500);
+    let group_by = req
+        .group_by
+        .as_deref()
+        .unwrap_or("agent")
+        .trim()
+        .to_ascii_lowercase();
+    let group_by = if group_by.is_empty() {
+        "agent".to_string()
+    } else {
+        group_by
+    };
+
+    let need_cols = expr_needs_cols(&expr) || group_by != "agent";
+    let (need_p, need_c, need_t) = expr_verify_columns(&expr);
+    let snippet_needle = primary_snippet_needle(&expr);
+
+    // Prune runs by top-level time bounds and visit newest runs first.
+    let mut runs_newest: Vec<&RunRef> = manifest
+        .live_runs
+        .iter()
+        .filter(|r| run_may_match_time_bounds(&expr, r.min_start_ms, r.max_start_ms))
+        .collect();
+    runs_newest.sort_by(|a, b| b.max_start_ms.cmp(&a.max_start_ms));
+
+    let take_per_run = match req.return_mode {
+        SearchReturnMode::Spans => limit,
+        SearchReturnMode::Traces => (limit * 4).min(1_000),
+    };
+
+    let mut total_matches = 0u64;
+    let mut total_matches_upper_bound = 0u64;
+    let mut count_is_exact = true;
+    let mut verified_rows = 0u64;
+    let mut group_totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut global_candidates: Vec<(i64, usize, u32)> = Vec::new();
+
+    for (run_idx, run) in runs_newest.iter().enumerate() {
+        // Early stop for `count == None` once we have `limit` hits strictly newer than remaining runs.
+        if req.count == SearchCountMode::None
+            && req.return_mode == SearchReturnMode::Spans
+            && global_candidates.len() >= limit
+        {
+            global_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if global_candidates[limit - 1].0 > run.max_start_ms {
+                count_is_exact = false;
+                break;
+            }
+        }
+
+        let fts = load_fts(io, run).await?;
+        let cols = if need_cols {
+            load_cols(io, run).await?
+        } else {
+            None
+        };
+        let eval = eval_expr_in_run(io, run, &fts, cols.as_deref(), &expr).await?;
+        if eval.surely.is_empty() && eval.maybe.is_empty() {
+            continue;
+        }
+
+        let mut matched: RoaringBitmap = eval.surely;
+        let mut unverified_in_run = 0u64;
+
+        if !eval.maybe.is_empty() {
+            let routes = load_routes(io, run).await?;
+            match req.count {
+                SearchCountMode::Exact => {
+                    let all_maybe: Vec<u32> = eval.maybe.iter().collect();
+                    verified_rows += all_maybe.len() as u64;
+                    let text_rows = read_text_columns_for_ordinals_uncached(
+                        io, run, &routes, &all_maybe, need_p, need_c, need_t,
+                    )
+                    .await?;
+                    let resolved = eval.resolved;
+                    let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
+                        let mut ok = Vec::new();
+                        for (ord, p, c, t) in text_rows {
+                            let p_lo = p.as_deref().map(lower_like_duckdb);
+                            let c_lo = c.as_deref().map(lower_like_duckdb);
+                            let t_lo = t.as_deref().map(lower_like_duckdb);
+                            if verify_row_resolved(
+                                &resolved,
+                                ord,
+                                p_lo.as_deref(),
+                                c_lo.as_deref(),
+                                t_lo.as_deref(),
+                            ) {
+                                ok.push(ord);
+                            }
+                        }
+                        ok
+                    })
+                    .await
+                    .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
+                    for ord in confirmed {
+                        matched.insert(ord);
+                    }
+                }
+                SearchCountMode::Bound | SearchCountMode::None => {
+                    // Verify newest `maybe` candidates first in batches until `take_per_run` is filled.
+                    let ranked_maybe = fts.top_k_newest_ordinals(&eval.maybe, eval.maybe.len() as usize);
+                    let batch_sz = (take_per_run * 2).clamp(64, 512);
+                    let mut checked = 0usize;
+                    let resolved = Arc::new(eval.resolved);
+                    while checked < ranked_maybe.len() && (matched.len() as usize) < take_per_run {
+                        let end = (checked + batch_sz).min(ranked_maybe.len());
+                        let batch_ords: Vec<u32> =
+                            ranked_maybe[checked..end].iter().map(|&(_, o)| o).collect();
+                        checked = end;
+                        verified_rows += batch_ords.len() as u64;
+                        let text_rows = read_text_columns_for_ordinals_uncached(
+                            io, run, &routes, &batch_ords, need_p, need_c, need_t,
+                        )
+                        .await?;
+                        let res_clone = resolved.clone();
+                        let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
+                            let mut ok = Vec::new();
+                            for (ord, p, c, t) in text_rows {
+                                let p_lo = p.as_deref().map(lower_like_duckdb);
+                                let c_lo = c.as_deref().map(lower_like_duckdb);
+                                let t_lo = t.as_deref().map(lower_like_duckdb);
+                                if verify_row_resolved(
+                                    &res_clone,
+                                    ord,
+                                    p_lo.as_deref(),
+                                    c_lo.as_deref(),
+                                    t_lo.as_deref(),
+                                ) {
+                                    ok.push(ord);
+                                }
+                            }
+                            ok
+                        })
+                        .await
+                        .map_err(|e| KuraError::Internal(format!("search verify join: {e}")))?;
+                        for ord in confirmed {
+                            matched.insert(ord);
+                        }
+                    }
+                    unverified_in_run = (ranked_maybe.len() - checked) as u64;
+                    if unverified_in_run > 0 {
+                        count_is_exact = false;
+                    }
+                }
+            }
+        }
+
+        let matched_count = matched.len();
+        total_matches += matched_count;
+        total_matches_upper_bound += matched_count + unverified_in_run;
+
+        if req.count != SearchCountMode::None && !matched.is_empty() {
+            if group_by == "agent" {
+                for ac in fts.counts_by_agent_for_bitmap(&matched)? {
+                    *group_totals.entry(ac.agent).or_insert(0) += ac.match_count;
+                }
+            } else if let Some(ref c) = cols {
+                for ord in matched.iter() {
+                    if let Some(k) = row_group_key(Some(c), &group_by, ord) {
+                        *group_totals.entry(k).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        for (ts, ord) in fts.top_k_newest_ordinals(&matched, take_per_run) {
+            global_candidates.push((ts, run_idx, ord));
+        }
+    }
+
+    global_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let fetch_cap = match req.return_mode {
+        SearchReturnMode::Spans => limit,
+        SearchReturnMode::Traces => (limit * 4).min(1_000),
+    };
+    global_candidates.truncate(fetch_cap);
+
+    let mut by_run: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (_, run_idx, ord) in global_candidates {
+        by_run.entry(run_idx).or_default().push(ord);
+    }
+
+    let mut hits: Vec<SearchSpanHit> = Vec::with_capacity(limit);
+    for (run_idx, mut ords) in by_run {
+        ords.sort_unstable();
+        let run = runs_newest[run_idx];
+        let intervals = ordinals_to_intervals(&ords);
+        let routes = load_routes(io, run).await?;
+        let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
+        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
+        for s in &spans {
+            hits.push(span_to_complex_hit(s, &snippet_needle));
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.start_time_ms
+            .cmp(&a.start_time_ms)
+            .then_with(|| a.span_id.cmp(&b.span_id))
+    });
+    if req.return_mode == SearchReturnMode::Traces {
+        let mut seen_traces = HashSet::new();
+        hits.retain(|h| seen_traces.insert(h.trace_id.clone()));
+    }
+    hits.truncate(limit);
+
+    let mut groups: Vec<GroupCount> = group_totals
+        .into_iter()
+        .filter(|(_, c)| *c > 0)
+        .map(|(key, match_count)| GroupCount { key, match_count })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.match_count
+            .cmp(&a.match_count)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    Ok(SearchResponse {
+        query: req.q.clone(),
+        total_matches,
+        count_is_exact,
+        total_matches_upper_bound,
+        verified_rows,
+        group_by,
+        groups,
         hits,
     })
 }

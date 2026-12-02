@@ -1025,6 +1025,8 @@ mod tests {
             routes: Extent { offset: 25, len: 25 },
             filter: Extent { offset: 50, len: 25 },
             fts: Extent { offset: 75, len: 25 },
+            fts_dict_len: 0,
+            cols: None,
         }
     }
 

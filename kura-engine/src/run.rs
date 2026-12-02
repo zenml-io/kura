@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::bloom::CompactBloom;
-use crate::index::{build_fts_bytes, decode_fts_bytes, FtsIndex};
+use crate::index::{build_fts_v3, decode_fts_bytes, decode_fts_v3_dict, FtsIndex};
 use crate::model::{
     span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
     ThreadSummary, TraceId, TraceSpan,
@@ -38,6 +38,8 @@ const MAX_ROW_GROUP_ROWS: usize = 2_048;
 const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
+/// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` + format version 1).
+const COLS_V1_MAGIC: &[u8; 8] = b"KRCL\x00\x01\x00\x00";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Extent {
@@ -75,6 +77,12 @@ pub(crate) struct RunRef {
     pub routes: Extent,
     pub filter: Extent,
     pub fts: Extent,
+    /// Compressed dictionary prefix length inside `fts` for split-fetch FTS v3 (`0` = legacy v1/v2).
+    #[serde(default)]
+    pub fts_dict_len: u32,
+    /// Optional row-aligned narrow metadata sidecar (`ColsSidecar`) for combined text+metadata search.
+    #[serde(default)]
+    pub cols: Option<Extent>,
     pub object_bytes: u64,
 }
 
@@ -260,6 +268,193 @@ pub(crate) struct FilterGroup {
 pub(crate) struct FilterSidecar {
     pub name_dict: Vec<String>,
     pub groups: Vec<FilterGroup>,
+}
+
+/// Row-aligned narrow metadata & content-hash sidecar (`KRCL` v1).
+/// Powers fast combined text + metadata queries (`agent:`, `model:`, `duration:>30s`, `cost:>0.05`)
+/// with zero Parquet reads and captures content hashes at ingest for trajectory/loop analysis.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ColsSidecar {
+    pub agent_dict: Vec<String>,
+    pub status_dict: Vec<String>,
+    pub model_dict: Vec<String>,
+    pub provider_dict: Vec<String>,
+    pub tool_dict: Vec<String>,
+    pub span_type_dict: Vec<String>,
+    pub name_dict: Vec<String>,
+    pub agent_ids: Vec<u16>,
+    pub status_ids: Vec<u16>,
+    pub model_ids: Vec<u16>,
+    pub provider_ids: Vec<u16>,
+    pub tool_ids: Vec<u16>,
+    pub span_type_ids: Vec<u16>,
+    pub name_ids: Vec<u32>,
+    pub start_time_ms: Vec<i64>,
+    pub duration_ms: Vec<i64>,
+    pub input_tokens: Vec<i32>,
+    pub output_tokens: Vec<i32>,
+    pub cost_usd: Vec<f64>,
+    /// 64-bit blake3 prefix hash of `tool_io_text` (`0` if None) for loop detection.
+    pub tool_io_hash: Vec<u64>,
+    /// 64-bit blake3 prefix hash of `prompt` (`0` if None) for repeat-question detection.
+    pub prompt_hash: Vec<u64>,
+}
+
+fn hash_opt_text64(opt: Option<&str>) -> u64 {
+    let Some(s) = opt else {
+        return 0;
+    };
+    if s.is_empty() {
+        return 0;
+    }
+    let digest = blake3::hash(s.as_bytes());
+    u64::from_le_bytes(digest.as_bytes()[0..8].try_into().unwrap())
+}
+
+fn intern_u16(map: &mut BTreeMap<String, u16>, dict: &mut Vec<String>, val: &str) -> Result<u16> {
+    if let Some(&id) = map.get(val) {
+        return Ok(id);
+    }
+    let id = u16::try_from(dict.len())
+        .map_err(|_| KuraError::Internal("cols u16 dictionary overflow".into()))?;
+    dict.push(val.to_string());
+    map.insert(val.to_string(), id);
+    Ok(id)
+}
+
+pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+    let n = spans.len();
+    let mut agent_map = BTreeMap::new();
+    let mut agent_dict = Vec::new();
+    let mut status_map = BTreeMap::new();
+    let mut status_dict = Vec::new();
+    let mut model_map = BTreeMap::new();
+    let mut model_dict = vec![String::new()];
+    model_map.insert(String::new(), 0u16);
+    let mut prov_map = BTreeMap::new();
+    let mut prov_dict = vec![String::new()];
+    prov_map.insert(String::new(), 0u16);
+    let mut tool_map = BTreeMap::new();
+    let mut tool_dict = vec![String::new()];
+    tool_map.insert(String::new(), 0u16);
+    let mut stype_map = BTreeMap::new();
+    let mut stype_dict = Vec::new();
+    let mut name_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut name_dict = Vec::new();
+
+    let mut agent_ids = Vec::with_capacity(n);
+    let mut status_ids = Vec::with_capacity(n);
+    let mut model_ids = Vec::with_capacity(n);
+    let mut provider_ids = Vec::with_capacity(n);
+    let mut tool_ids = Vec::with_capacity(n);
+    let mut span_type_ids = Vec::with_capacity(n);
+    let mut name_ids = Vec::with_capacity(n);
+    let mut start_time_ms = Vec::with_capacity(n);
+    let mut duration_ms = Vec::with_capacity(n);
+    let mut input_tokens = Vec::with_capacity(n);
+    let mut output_tokens = Vec::with_capacity(n);
+    let mut cost_usd = Vec::with_capacity(n);
+    let mut tool_io_hash = Vec::with_capacity(n);
+    let mut prompt_hash = Vec::with_capacity(n);
+
+    for s in spans {
+        agent_ids.push(intern_u16(&mut agent_map, &mut agent_dict, &s.agent)?);
+        status_ids.push(intern_u16(&mut status_map, &mut status_dict, &s.status)?);
+        model_ids.push(intern_u16(
+            &mut model_map,
+            &mut model_dict,
+            s.model.as_deref().unwrap_or(""),
+        )?);
+        provider_ids.push(intern_u16(
+            &mut prov_map,
+            &mut prov_dict,
+            s.provider.as_deref().unwrap_or(""),
+        )?);
+        tool_ids.push(intern_u16(
+            &mut tool_map,
+            &mut tool_dict,
+            s.tool_name.as_deref().unwrap_or(""),
+        )?);
+        span_type_ids.push(intern_u16(&mut stype_map, &mut stype_dict, &s.span_type)?);
+        let nid = match name_map.get(&s.name) {
+            Some(&id) => id,
+            None => {
+                let id = u32::try_from(name_dict.len())
+                    .map_err(|_| KuraError::Internal("cols name_dict exceeds u32".into()))?;
+                name_dict.push(s.name.clone());
+                name_map.insert(s.name.clone(), id);
+                id
+            }
+        };
+        name_ids.push(nid);
+        start_time_ms.push(s.start_time_ms);
+        duration_ms.push(s.end_time_ms.saturating_sub(s.start_time_ms));
+        input_tokens.push(s.input_tokens);
+        output_tokens.push(s.output_tokens);
+        cost_usd.push(s.cost_usd);
+        tool_io_hash.push(hash_opt_text64(s.tool_io_text.as_deref()));
+        prompt_hash.push(hash_opt_text64(s.prompt.as_deref()));
+    }
+
+    let cols = ColsSidecar {
+        agent_dict,
+        status_dict,
+        model_dict,
+        provider_dict: prov_dict,
+        tool_dict,
+        span_type_dict: stype_dict,
+        name_dict,
+        agent_ids,
+        status_ids,
+        model_ids,
+        provider_ids,
+        tool_ids,
+        span_type_ids,
+        name_ids,
+        start_time_ms,
+        duration_ms,
+        input_tokens,
+        output_tokens,
+        cost_usd,
+        tool_io_hash,
+        prompt_hash,
+    };
+    let payload = bincode::serialize(&cols)
+        .map_err(|e| KuraError::Internal(format!("cols bincode: {e}")))?;
+    let mut framed = Vec::with_capacity(COLS_V1_MAGIC.len() + payload.len());
+    framed.extend_from_slice(COLS_V1_MAGIC);
+    framed.extend_from_slice(&payload);
+    zstd::bulk::compress(&framed, zstd_level)
+        .map_err(|e| KuraError::Internal(format!("cols zstd: {e}")))
+}
+
+pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
+    let dec = zstd::stream::decode_all(raw_zstd)
+        .map_err(|e| KuraError::CorruptData(format!("cols zstd decode: {e}")))?;
+    let body = dec
+        .strip_prefix(COLS_V1_MAGIC)
+        .ok_or_else(|| KuraError::CorruptData("cols sidecar missing KRCL magic".into()))?;
+    let cols: ColsSidecar = bincode::deserialize(body)
+        .map_err(|e| KuraError::CorruptData(format!("cols bincode decode: {e}")))?;
+    let n = cols.start_time_ms.len();
+    if cols.agent_ids.len() != n
+        || cols.status_ids.len() != n
+        || cols.model_ids.len() != n
+        || cols.provider_ids.len() != n
+        || cols.tool_ids.len() != n
+        || cols.span_type_ids.len() != n
+        || cols.name_ids.len() != n
+        || cols.duration_ms.len() != n
+        || cols.input_tokens.len() != n
+        || cols.output_tokens.len() != n
+        || cols.cost_usd.len() != n
+    {
+        return Err(KuraError::CorruptData(
+            "cols sidecar column length mismatch".into(),
+        ));
+    }
+    let est = dec.len() * 2;
+    Ok((cols, est))
 }
 
 pub(crate) struct BuiltRun {
@@ -640,18 +835,23 @@ pub(crate) fn build_run(
     let filter_bytes = zstd::bulk::compress(&filter_raw, zstd_level)
         .map_err(|e| KuraError::Internal(format!("filter zstd: {e}")))?;
 
-    // 5. Build exact-substring FTS sidecar
-    let fts_bytes = build_fts_bytes(&spans, zstd_level)?;
+    // 5. Build split-fetch FTS v3 sidecar + row-aligned narrow `cols` sidecar
+    let built_fts = build_fts_v3(&spans, zstd_level)?;
+    let cols_bytes = build_cols_sidecar(&spans, zstd_level)?;
 
     // 6. Pack into one immutable Parquet-polyglot object:
-    //    [ parquet_row_groups_and_page_indexes | routes | filter | fts | parquet_footer ]
+    //    [ parquet_row_groups_and_page_indexes | routes | filter | fts_v3 | cols | parquet_footer ]
     // Every Parquet row group stays at its exact original offset from byte 0, while placing the
     // Thrift footer + `PAR1` magic at the end makes every `.krun` directly readable by DuckDB,
     // PyArrow, Polars, and Athena with zero extra bytes!
     let data_end = parquet_footer_offset as usize;
     let footer_slice = &parquet_bytes[data_end..];
-    let total_len =
-        data_end + routes_bytes.len() + filter_bytes.len() + fts_bytes.len() + footer_slice.len();
+    let total_len = data_end
+        + routes_bytes.len()
+        + filter_bytes.len()
+        + built_fts.bytes.len()
+        + cols_bytes.len()
+        + footer_slice.len();
     let mut packed = Vec::with_capacity(total_len);
     let parquet_ext = Extent {
         offset: 0,
@@ -673,9 +873,15 @@ pub(crate) fn build_run(
 
     let fts_ext = Extent {
         offset: packed.len() as u64,
-        len: fts_bytes.len() as u64,
+        len: built_fts.bytes.len() as u64,
     };
-    packed.extend_from_slice(&fts_bytes);
+    packed.extend_from_slice(&built_fts.bytes);
+
+    let cols_ext = Extent {
+        offset: packed.len() as u64,
+        len: cols_bytes.len() as u64,
+    };
+    packed.extend_from_slice(&cols_bytes);
 
     packed.extend_from_slice(footer_slice);
 
@@ -698,6 +904,8 @@ pub(crate) fn build_run(
         routes: routes_ext,
         filter: filter_ext,
         fts: fts_ext,
+        fts_dict_len: built_fts.dict_len,
+        cols: Some(cols_ext),
         object_bytes: object_bytes.len() as u64,
     };
     Ok(BuiltRun {
@@ -799,12 +1007,34 @@ pub(crate) async fn load_filter(io: &RunIo, run: &RunRef) -> Result<Arc<FilterSi
 }
 
 pub(crate) async fn load_fts(io: &RunIo, run: &RunRef) -> Result<Arc<FtsIndex>> {
-    io.get_decoded_cached(&run.object_key, run.fts.offset, run.fts.len, |raw| {
-        let idx = decode_fts_bytes(raw)?;
-        let est = (raw.len() * 4).max(4096);
-        Ok((idx, est))
-    })
-    .await
+    if run.fts_dict_len > 0 {
+        let dict_len = u64::from(run.fts_dict_len);
+        io.get_decoded_cached(&run.object_key, run.fts.offset, dict_len, |raw| {
+            let idx = decode_fts_v3_dict(raw)?;
+            let est = (raw.len() * 4).max(4096);
+            Ok((idx, est))
+        })
+        .await
+    } else {
+        io.get_decoded_cached(&run.object_key, run.fts.offset, run.fts.len, |raw| {
+            let idx = decode_fts_bytes(raw)?;
+            let est = (raw.len() * 4).max(4096);
+            Ok((idx, est))
+        })
+        .await
+    }
+}
+
+pub(crate) async fn load_cols(io: &RunIo, run: &RunRef) -> Result<Option<Arc<ColsSidecar>>> {
+    let Some(ext) = run.cols else {
+        return Ok(None);
+    };
+    let cols = io
+        .get_decoded_cached(&run.object_key, ext.offset, ext.len, |raw| {
+            decode_cols_sidecar(raw)
+        })
+        .await?;
+    Ok(Some(cols))
 }
 
 /// Column indices needed by Query (a) trace load and Query (d) thread reconstruct.
@@ -1370,6 +1600,150 @@ impl FilterSidecar {
     }
 }
 
+/// Targeted single-or-multi-column uncached Parquet reader used to verify `maybe` rows in
+/// complex phrase search (`POST /v1/search`). Projects ONLY the text columns the query needs
+/// (e.g. only `completion` for `completion:"I cannot help with that"`) and decodes only the
+/// exact candidate row ordinals via `RowSelection` on `spawn_blocking`.
+pub(crate) async fn read_text_columns_for_ordinals_uncached(
+    io: &RunIo,
+    run: &RunRef,
+    routes: &RoutesSidecar,
+    ordinals: &[u32],
+    need_prompt: bool,
+    need_completion: bool,
+    need_tool: bool,
+) -> Result<Vec<(u32, Option<String>, Option<String>, Option<String>)>> {
+    if ordinals.is_empty() || (!need_prompt && !need_completion && !need_tool) {
+        return Ok(Vec::new());
+    }
+    let mut sorted_ords = ordinals.to_vec();
+    sorted_ords.sort_unstable();
+    sorted_ords.dedup();
+
+    let mut proj_indices: Vec<usize> = Vec::with_capacity(3);
+    let prompt_slot = if need_prompt {
+        let s = proj_indices.len();
+        proj_indices.push(18);
+        Some(s)
+    } else {
+        None
+    };
+    let comp_slot = if need_completion {
+        let s = proj_indices.len();
+        proj_indices.push(19);
+        Some(s)
+    } else {
+        None
+    };
+    let tool_slot = if need_tool {
+        let s = proj_indices.len();
+        proj_indices.push(20);
+        Some(s)
+    } else {
+        None
+    };
+
+    let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+    let mut out = Vec::with_capacity(sorted_ords.len());
+
+    for rg in &routes.row_groups {
+        let lo_idx = sorted_ords.partition_point(|&o| o < rg.row_start);
+        let hi_idx = sorted_ords.partition_point(|&o| o < rg.row_end);
+        if lo_idx >= hi_idx {
+            continue;
+        }
+        let rg_ords: Vec<u32> = sorted_ords[lo_idx..hi_idx].to_vec();
+        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        for &o in &rg_ords {
+            if let Some(last) = intervals.last_mut() {
+                if last.1 == o {
+                    last.1 = o + 1;
+                    continue;
+                }
+            }
+            intervals.push((o, o + 1));
+        }
+
+        let abs_off = run.parquet.offset + rg.byte_offset;
+        let rg_bytes = io
+            .get_range_uncached(&run.object_key, abs_off, rg.byte_len)
+            .await?;
+        let parquet_len = routes.parquet_len;
+        let footer_offset = routes.parquet_footer_offset;
+        let footer_clone = footer_bytes.clone();
+        let rg_owned = rg.clone();
+        let proj_clone = proj_indices.clone();
+
+        let rg_rows = tokio::task::spawn_blocking(move || {
+            let reader = SingleRowGroupReader {
+                parquet_len,
+                rg_offset: rg_owned.byte_offset,
+                rg_bytes,
+                footer_offset,
+                footer_bytes: footer_clone,
+            };
+            let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
+                KuraError::CorruptData(format!("parquet verify open rg {}: {e}", rg_owned.rg_index))
+            })?;
+            let mask = ProjectionMask::roots(builder.parquet_schema(), proj_clone);
+            let mut builder = builder.with_projection(mask);
+            if let Some(sel) = build_row_selection(&rg_owned, &intervals) {
+                builder = builder.with_row_selection(sel);
+            }
+            let batch_reader = builder
+                .with_row_groups(vec![rg_owned.rg_index])
+                .with_batch_size(2048)
+                .build()
+                .map_err(|e| KuraError::CorruptData(format!("parquet verify reader: {e}")))?;
+
+            let mut decoded = Vec::with_capacity(rg_ords.len());
+            let mut ord_cursor = 0usize;
+            for batch_res in batch_reader {
+                let batch = batch_res
+                    .map_err(|e| KuraError::CorruptData(format!("parquet verify batch: {e}")))?;
+                let c_prompt = prompt_slot.map(|s| {
+                    batch
+                        .column(s)
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .expect("prompt LargeStringArray")
+                });
+                let c_comp = comp_slot.map(|s| {
+                    batch
+                        .column(s)
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .expect("completion LargeStringArray")
+                });
+                let c_tool = tool_slot.map(|s| {
+                    batch
+                        .column(s)
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .expect("tool_io LargeStringArray")
+                });
+                for i in 0..batch.num_rows() {
+                    let ord = *rg_ords.get(ord_cursor).ok_or_else(|| {
+                        KuraError::CorruptData("parquet verify row count mismatch".into())
+                    })?;
+                    ord_cursor += 1;
+                    decoded.push((
+                        ord,
+                        c_prompt.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
+                        c_comp.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
+                        c_tool.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
+                    ));
+                }
+            }
+            Ok::<_, KuraError>(decoded)
+        })
+        .await
+        .map_err(|e| KuraError::Internal(format!("parquet verify join: {e}")))??;
+        out.extend(rg_rows);
+    }
+    Ok(out)
+}
+
 /// Write-through admit freshly written WAL sidecars & row groups into cache for instant freshness!
 /// Copies each slice into a right-sized `Bytes` buffer so small cached sidecars never pin the
 /// entire packed WAL allocation in RAM.
@@ -1390,11 +1764,27 @@ pub(crate) fn admit_built_run_to_cache(io: &RunIo, built: &BuiltRun) {
             &b[r.filter.offset as usize..(r.filter.offset + r.filter.len) as usize],
         ),
     );
-    io.admit_range(
-        &r.object_key,
-        r.fts.offset,
-        Bytes::copy_from_slice(&b[r.fts.offset as usize..(r.fts.offset + r.fts.len) as usize]),
-    );
+    if r.fts_dict_len > 0 {
+        let dl = r.fts_dict_len as usize;
+        io.admit_range(
+            &r.object_key,
+            r.fts.offset,
+            Bytes::copy_from_slice(&b[r.fts.offset as usize..r.fts.offset as usize + dl]),
+        );
+    } else {
+        io.admit_range(
+            &r.object_key,
+            r.fts.offset,
+            Bytes::copy_from_slice(&b[r.fts.offset as usize..(r.fts.offset + r.fts.len) as usize]),
+        );
+    }
+    if let Some(cols) = r.cols {
+        io.admit_range(
+            &r.object_key,
+            cols.offset,
+            Bytes::copy_from_slice(&b[cols.offset as usize..(cols.offset + cols.len) as usize]),
+        );
+    }
     if let Ok((routes, _)) = decode_routes_sidecar(
         &b[r.routes.offset as usize..(r.routes.offset + r.routes.len) as usize],
     ) {

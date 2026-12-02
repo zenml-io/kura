@@ -17,7 +17,8 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 - **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
 - **Zero S3 calls after a container restart** when local NVMe caching is enabled (**6–48 ms** post-restart across all 4 queries at 1M spans).
 - **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
-- **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
+- **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--data-dir` local single-process mode (zero Docker/S3), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
+- **Complex text search + zero-ETL DuckDB analytics:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), and JSON paths (`attr.customer.tier:enterprise`) — verified at **0.38–8.5 ms** with 100% DuckDB parity on a 45k-word vocabulary. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query live runs directly (via `GET /v1/duckdb/view.sql` and Kura's cached HTTP `Range` endpoint) with zero extra bytes and zero ETL.
 
 ---
 
@@ -57,17 +58,18 @@ At 20× the data (1,000,008 spans, 462 MB on S3), DuckDB's linear prompt search 
 ```mermaid
 flowchart LR
     Ingest["OTLP/protobuf · OTLP/JSON · Bulk JSON"] --> Wire["Validate & normalize"]
-    Wire --> Builder["Pack Parquet + 3 Zstd sidecars"]
-    Builder -->|"1. Conditional PUT"| RunObj["S3: runs/{ulid}.krun<br/>[parquet | routes | filter | fts]"]
-    Builder -->|"2. Atomic CAS PUT"| Current["S3: CURRENT manifest<br/>Live runs + Bloom filters"]
+    Wire --> Builder["Pack Parquet + 4 Zstd sidecars"]
+    Builder -->|"1. Conditional PUT"| RunObj["S3 or --data-dir: runs/{ulid}.krun<br/>[row_groups | routes | filter | fts_v3 | cols | parquet_footer]"]
+    Builder -->|"2. Atomic CAS PUT"| Current["CURRENT manifest<br/>Live runs + base64 Bloom filters"]
     Current --> View["Lock-free snapshot<br/>(ArcSwap)"]
-    RunObj --> Cache["RAM + optional NVMe cache<br/>(immutable, 0 S3 HEADs)"]
-    View --> Query["Fast Queries<br/>Trace · Thread · Filter · FTS"]
+    RunObj --> Cache["RAM + optional NVMe cache<br/>(CRC32-verified, 0 S3 HEADs)"]
+    View --> Query["Kura Queries + POST /v1/search<br/>Trace · Thread · Filter · Complex FTS"]
     Cache --> Query
+    RunObj -->|"Zero-ETL Parquet"| DuckDB["DuckDB · PyArrow · Polars<br/>(GET /v1/duckdb/view.sql + Range)"]
 ```
 
-- **One S3 manifest replaces Postgres:** A single `CURRENT` file updated with S3 `If-Match` compare-and-swap decides which runs are live. If S3 drops a response mid-commit, Kura re-reads `CURRENT` before touching any uploaded file. Old files are only deleted after every active query finishes reading them.
-- **Standard Parquet + three tiny sidecars per file:** Every `.krun` object holds thread-sorted Zstd Parquet alongside tiny compressed indexes (`routes` for trace/thread byte offsets, `filter` for top-K metadata without reading prompts, and `fts` for exact substring search).
+- **One S3 manifest replaces Postgres (or run locally with `--data-dir`):** A single `CURRENT` file updated with `If-Match` compare-and-swap decides which runs are live. If S3 drops a response mid-commit, Kura reconciles `CURRENT` before touching any uploaded file. Old files stay alive across multi-generation reader pins and a replica deletion grace window.
+- **Footer-last Parquet-polyglot format + 4 compact sidecars:** Every `.krun` object puts the standard Parquet footer at the very end (`[row_groups | routes | filter | fts_v3 | cols | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly with zero extra bytes. Kura's own fast paths read `routes` (trace/thread offsets), `filter` (top-K metadata), split-fetch `fts_v3` (downloading only matching Roaring bitmaps), and `cols` (row-aligned metadata + content hashes for `POST /v1/search`).
 - **Bounded-RAM background compaction + Bloom pruning:** As traces arrive, a background worker merges WAL files in 55k-span batches without rewriting older compacted files. Compact per-run Bloom filters inside `CURRENT` let trace and thread queries skip non-matching files without making S3 requests.
 - **Two-tier immutable cache (RAM + optional NVMe):** Because every `.krun` file has a unique ULID name and never changes, cached byte ranges never go stale — warm queries and NVMe restarts make **0 S3 GETs and 0 S3 HEADs**.
 
@@ -77,13 +79,20 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, HTTP/Rust A
 
 ## Quick Start
 
-### Run Kura locally
+### Run Kura locally (single process, zero Docker or S3)
 
 ```bash
 cd kura-engine
-cargo test
+cargo test --locked
 cargo build --release
 
+# Local single-process disk mode (no Docker, no S3, no Postgres):
+./target/release/kura --listen 127.0.0.1:8080 --data-dir ./traces
+```
+
+Or run against S3 with a persistent local NVMe cache:
+
+```bash
 ./target/release/kura \
   --listen 127.0.0.1:8080 \
   --s3-endpoint http://127.0.0.1:19000 \
@@ -99,11 +108,27 @@ Send real gzipped OpenTelemetry traces from Python (`opentelemetry-sdk`):
 uv run examples/otel_agent_demo.py --endpoint http://127.0.0.1:8080/v1/traces
 ```
 
-Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI semantic conventions & span events, and both ULID and 32-char hex trace IDs. Query over HTTP (`/v1/threads`, `/v1/traces/{id}`, `/v1/search/spans?q=...`) or open `http://127.0.0.1:8080/` for the built-in zero-dependency debug explorer.
+Run complex text + metadata searches (`POST /v1/search`) or query live runs directly from **DuckDB** with zero ETL:
+
+```bash
+# Complex boolean + field-scoped phrase + metadata + JSON search:
+curl -s http://127.0.0.1:8080/v1/search \
+  -H 'content-type: application/json' \
+  -d '{"q": "completion:\"I cannot help with that\" AND model:claude-opus-4-6 AND duration:>30s AND attr.customer.tier:enterprise"}'
+
+# Ad-hoc SQL analytics (p95 latency, cost/token rollups, dataset COPY) straight in stock DuckDB:
+duckdb -c "$(curl -s http://127.0.0.1:8080/v1/duckdb/view.sql)" \
+       -c "SELECT tool_name, count(*), quantile_cont(end_time_ms - start_time_ms, 0.95) AS p95_ms FROM kura_spans WHERE tool_name IS NOT NULL GROUP BY 1"
+```
+
+Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI semantic conventions & span events, and both ULID and 32-char hex trace IDs. Query over HTTP (`/v1/search`, `/v1/threads`, `/v1/traces/{id}`, `/v1/duckdb/view.sql`) or open `http://127.0.0.1:8080/` for the built-in zero-dependency debug explorer.
 
 ### Reproduce the benchmarks
 
 ```bash
+# Bench v2: realistic 45k-vocabulary complex text search vs DuckDB 2.0.1 (local --data-dir, zero Docker!)
+uv run scripts/bench_complex_search.py --spans 20000
+
 # Start local S3 (VersityGW with conditional PUTs) and Postgres (for Zenith)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait
 

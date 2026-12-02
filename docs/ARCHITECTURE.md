@@ -22,14 +22,20 @@ One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres require
 ```text
 POST /v1/traces                 OTLP/protobuf (gzip/zstd, returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
 POST /v1/ingest                 Canonical JSON span batch (supports gzip/zstd) → 200 only after durable S3 commit
-POST /v1/compact                Compacts live WAL runs in bounded-RAM batches; returns after swap is visible
+POST /v1/compact                Compacts live WAL runs in bounded-RAM batches; returns after swap is visible (optional --admin-token)
+POST /v1/admin/gc               Runs retention expiry + fenced orphan GC (optional --admin-token)
+POST /v1/search                 Complex text + metadata search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y)
 GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
 GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
 GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)
 POST /v1/spans/filter           {"agent","status","window_start_ms","window_end_ms","top_k"} → narrow MetadataRow[]
 GET  /v1/search/count-by-agent?q=errwatchdogx → [{"agent","match_count"}]
 GET  /v1/search/spans?q=...&limit=50          → {"total_matches","by_agent","hits":[...]} with centered text snippets
+GET  /v1/runs                   JSON list of live runs in CURRENT (with http_path, s3_uri, local_path)
+GET  /v1/runs/{id}.parquet      Cached HTTP Range endpoint (206 Partial Content / HEAD) for DuckDB & Polars
+GET  /v1/duckdb/view.sql        Ready-to-run DuckDB CREATE OR REPLACE VIEW SQL over live CURRENT runs (?source=http|s3|local)
 GET  /                          Zero-dependency embedded debug explorer UI
+GET  /metrics                   Prometheus text exposition metrics
 GET  /v1/readyz | /v1/stats     Readiness probe (503 if fenced out) and live storage/cache/manifest stats
 ```
 
@@ -53,12 +59,13 @@ let report = kura.compact_all().await?;                         // atomic CURREN
    - `CURRENT` holds the generation counter, a random fencing nonce, the complete list of live immutable runs (`RunRef`), and a bounded ring of recent idempotency receipts (capped at 1,000).
    - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (verified on VersityGW + `S3Proxy`), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
    - Queries clone one `Arc<Manifest>` at entry and read only the immutable runs in that snapshot. Compaction atomically swaps out exactly the compacted input run IDs while carrying forward any WAL runs appended concurrently. There is no second catalog store and no TTL cache that can hide committed rows.
-2. **Unified packed immutable run format (same reader for WAL and compacted runs):**
-   - Each run is a single immutable S3 object (`runs/{run_id}.krun`) containing four contiguous byte extents whose exact `(offset, len)` ranges live in `RunRef` inside `CURRENT`:
+2. **Unified packed immutable Parquet-polyglot run format (same reader for WAL and compacted runs):**
+   - Each run is a single immutable object (`runs/{run_id}.krun`) laid out **footer-last**: `[parquet_row_groups | routes | filter | fts_v3 | cols | parquet_footer]`. Placing the Parquet footer at the very end makes every `.krun` a 100% valid standard Parquet file readable directly by DuckDB, PyArrow, Polars, and Athena with zero extra bytes, while every row group stays at its exact original byte offset from byte 0:
      - **`parquet`**: Apache Parquet (Zstd compression, sorted by **thread-major `row_order_key = (thread_id, turn_index, trace_id, start_time_ms, span_id)`**, 2,048-row / 32 MiB raw row-group cap). Sorting by thread keeps both an entire trace AND an entire multi-turn thread inside a single contiguous row group (~0.5–1.0 MB cold read) while preserving Parquet's ~21 MB Zstd footprint.
-     - **`routes`** (Zstd-compressed): sorted `trace_id -> row_range`, sorted `thread_id -> row_range`, exact byte range of every Parquet row group in the object, and the raw Parquet footer. A cold trace or thread lookup reads only `routes` (~50 KB) + the 1 matching Parquet row group (~0.5–1.0 MB) = **2 S3 GETs (~45–80 ms)**, with zero hidden startup preloading.
+     - **`routes`** (`KRRT` v2, Zstd-compressed): sorted `trace_id -> row_range`, sorted `thread_id -> row_range`, per-thread summaries, exact byte range of every Parquet row group in the object, and the raw Parquet footer. A cold trace or thread lookup reads only `routes` (~50 KB) + the 1 matching Parquet row group (~0.5–1.0 MB) = **2 S3 GETs (~45–80 ms)**, with zero hidden startup preloading.
      - **`filter`** (Zstd-compressed): covering metadata index grouped by `(agent, status)` sorted by `(start_time_ms DESC, span_id ASC)` with per-group `(min_start_ms, max_start_ms)` summaries. Cold Query (b) reads only the tiny `filter` extent (**1 S3 GET, ~25–45 ms, 0 wide bytes**).
-     - **`fts`** (Zstd-compressed): `fst::Map` over lowercase ASCII alphanumeric tokens (with 128-byte sliding windows / 63-byte overlap for long tokens) -> `roaring::RoaringBitmap` of row ordinals + compact dictionary-encoded `agent_ids` vector. Cold Query (c) reads only `fts` (**1 S3 GET, ~35–80 ms, 0 wide bytes**), matching exact substrings (`term.contains(needle)`) and falling back to bounded projected Parquet scans for needles containing non-alphanumeric characters so 100% DuckDB `contains(lower(x), needle)` parity holds for every string.
+     - **`fts`** (`KRFT` v3 split-fetch): `[dict_zstd | postings_blob]`. One sorted `fst::Map` keyed by `[field_byte][term]` (`p` prompt, `c` completion, `t` tool, `a` JSON `path=value`) storing lowercase alphanumeric tokens + compound identifiers (`rate_limit_exceeded`, `claude-opus-4-6`), pointing to exact `(offset, len)` ranges inside `postings_blob`. Cold queries download only the compact dictionary plus the matching Roaring bitmaps!
+     - **`cols`** (`KRCL` v1, Zstd-compressed): row-aligned narrow metadata (`agent`, `status`, `model`, `provider`, `tool_name`, `span_type`, `name`, `start_time_ms`, `duration_ms`, tokens, `cost_usd`, plus `tool_io_hash` & `prompt_hash`) for fast combined text + metadata queries (`POST /v1/search`) with zero Parquet reads.
 3. **Immutable byte-bounded RAM (+ optional NVMe) range cache:**
    - `RunIo` caches `(object_key, offset, len)` byte slices in a byte-weighted `moka` cache. Because object keys are immutable ULIDs, **warm queries issue 0 S3 GETs and 0 S3 HEADs** (eliminating DuckDB's 48–61 ms `HEAD` floor).
    - Freshly committed WAL objects are admitted write-through into the local cache on commit, so OTLP freshness read-back hits RAM with 0 S3 GETs.
