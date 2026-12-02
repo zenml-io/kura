@@ -140,6 +140,72 @@ def prepare_local_sorted_formats(
     }
 
 
+def prepare_sorted_parquet_windowed(
+    dataset_dir: Path,
+    *,
+    parts_per_shard: int = 5,
+) -> dict[str, Any]:
+    """Build trace-sorted Zstd Parquet shards in bounded-RAM windows for 1M+ scale benchmarks.
+
+    Each output shard merges `parts_per_shard` consecutive arrival-ordered parts (~50k spans)
+    sorted by `(trace_id, start_time_ms, span_id)` with 2,048-row groups — matching Kura's
+    bounded compaction batch size without requiring 25+ GB of external sort spill disk.
+    """
+    parts = sorted((dataset_dir / "ingest_parquet").glob("part-*.parquet"))
+    pq_sorted_dir = dataset_dir / "sorted_parquet"
+    pq_sorted_dir.mkdir(parents=True, exist_ok=True)
+    for p in pq_sorted_dir.glob("*.parquet"):
+        p.unlink()
+
+    t0 = time.perf_counter()
+    con = duckdb.connect()
+    pq_files: list[Path] = []
+    total_rows = 0
+    for shard_idx, start in enumerate(range(0, len(parts), parts_per_shard)):
+        batch_parts = parts[start : start + parts_per_shard]
+        file_list = ", ".join(f"'{p}'" for p in batch_parts)
+        out_path = pq_sorted_dir / f"sorted-{shard_idx:04d}.parquet"
+        con.execute(
+            f"""
+            COPY (
+                SELECT * FROM read_parquet([{file_list}])
+                ORDER BY trace_id ASC, start_time_ms ASC, span_id ASC
+            ) TO '{out_path}'
+            (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 2048)
+            """
+        )
+        total_rows += con.execute(f"SELECT count(*) FROM read_parquet('{out_path}')").fetchone()[0]
+        pq_files.append(out_path)
+    con.close()
+    elapsed = time.perf_counter() - t0
+    return {
+        "total_rows": total_rows,
+        "n_shards": len(pq_files),
+        "parquet_sorted_write_seconds": round(elapsed, 3),
+        "parquet_sorted_bytes": sum(p.stat().st_size for p in pq_files),
+        "parquet_sorted_files": [str(p) for p in pq_files],
+    }
+
+
+def upload_sorted_parquet_to_s3(
+    dataset_dir: Path,
+    *,
+    s3_endpoint: str,
+    bucket: str,
+    prefix: str,
+) -> list[str]:
+    """Upload only `sorted_parquet/*.parquet` shards to S3 and return `s3://` URLs."""
+    ensure_bucket(s3_endpoint, bucket)
+    clear_prefix(s3_endpoint, bucket, prefix)
+    s3 = make_s3_client(s3_endpoint)
+    urls: list[str] = []
+    for fpath in sorted((dataset_dir / "sorted_parquet").glob("*.parquet")):
+        key = f"{prefix}/parquet_sorted/{fpath.name}"
+        s3.upload_file(str(fpath), bucket, key)
+        urls.append(f"s3://{bucket}/{key}")
+    return urls
+
+
 def upload_formats_to_s3(
     dataset_dir: Path,
     *,

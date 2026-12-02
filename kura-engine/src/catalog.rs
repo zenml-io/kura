@@ -438,6 +438,8 @@ mod tests {
             max_trace_id: crate::model::TraceId(1),
             min_thread_id: "t1".into(),
             max_thread_id: "t1".into(),
+            trace_bloom: None,
+            thread_bloom: None,
             parquet: Extent { offset: 0, len: 25 },
             routes: Extent { offset: 25, len: 25 },
             filter: Extent { offset: 50, len: 25 },
@@ -447,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_recovers_after_lost_put_response_and_fences_real_takeover() {
-        let io = Arc::new(RunIo::in_memory("test", 1024 * 1024));
+        let io = Arc::new(RunIo::in_memory("test", 1024 * 1024, None, 0).unwrap());
         let catalog = Catalog::open(io.clone()).await.unwrap();
 
         // Simulate S3 having already applied our CURRENT PUT for run-lost (response lost,

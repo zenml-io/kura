@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -23,10 +24,20 @@ struct Cli {
     s3_prefix: String,
     #[arg(long, default_value_t = 512)]
     cache_mb: u64,
+    #[arg(long, env = "KURA_DISK_CACHE_DIR")]
+    disk_cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 2048)]
+    disk_cache_mb: u64,
     #[arg(long, default_value_t = 3)]
     wal_zstd_level: i32,
     #[arg(long, default_value_t = 6)]
     compact_zstd_level: i32,
+    #[arg(long, default_value_t = 55_000)]
+    compact_batch_max_rows: usize,
+    #[arg(long, default_value_t = 8)]
+    auto_compact_wal_runs: usize,
+    #[arg(long, default_value_t = 25_000)]
+    auto_compact_wal_rows: usize,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
 }
@@ -50,9 +61,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_retries: cli.s3_max_retries,
         },
         cache_max_bytes: cli.cache_mb * 1024 * 1024,
+        disk_cache_dir: cli.disk_cache_dir,
+        disk_cache_max_bytes: cli.disk_cache_mb * 1024 * 1024,
         wal_zstd_level: cli.wal_zstd_level,
         compact_zstd_level: cli.compact_zstd_level,
-        ..Default::default()
+        compact_batch_max_rows: cli.compact_batch_max_rows,
+        max_spans_per_compacted_run: cli.compact_batch_max_rows.max(60_000),
+        auto_compact_wal_runs: cli.auto_compact_wal_runs,
+        auto_compact_wal_rows: cli.auto_compact_wal_rows,
     };
 
     let engine = Arc::new(Kura::open(cfg).await?);

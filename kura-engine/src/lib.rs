@@ -4,7 +4,9 @@
 //! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
 //! or manifest internals.
 
+mod bloom;
 mod catalog;
+mod disk_cache;
 mod engine;
 mod index;
 mod model;

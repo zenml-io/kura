@@ -2,6 +2,8 @@
 //! and a byte-weighted immutable range cache (zero warm S3 GETs or HEADs).
 
 use std::any::Any;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig, UpdateVersion};
 use serde::{Deserialize, Serialize};
 
+use crate::disk_cache::DiskRangeCache;
 use crate::model::{KuraError, Result};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,11 +63,18 @@ pub(crate) struct RunIo {
     prefix: String,
     cache: Cache<RangeKey, Bytes>,
     decoded_cache: Cache<RangeKey, (Arc<dyn Any + Send + Sync>, u32)>,
+    disk_cache: Option<Arc<DiskRangeCache>>,
     max_cache_entry_bytes: u64,
+    s3_range_gets: AtomicU64,
 }
 
 impl RunIo {
-    pub(crate) fn s3(cfg: &S3Config, cache_max_bytes: u64) -> Result<Self> {
+    pub(crate) fn s3(
+        cfg: &S3Config,
+        cache_max_bytes: u64,
+        disk_cache_dir: Option<PathBuf>,
+        disk_cache_max_bytes: u64,
+    ) -> Result<Self> {
         let retry = RetryConfig {
             max_retries: cfg.max_retries,
             retry_timeout: Duration::from_secs(15),
@@ -87,22 +97,63 @@ impl RunIo {
             .build()
             .map_err(|e| KuraError::StorageUnavailable(format!("s3 builder: {e}")))?;
 
+        let disk_cache = match disk_cache_dir {
+            Some(dir) => Some(Arc::new(DiskRangeCache::open(dir, disk_cache_max_bytes)?)),
+            None => None,
+        };
+
         Ok(Self::from_store(
             Arc::new(s3),
             cfg.prefix.trim_matches('/').to_string(),
             cache_max_bytes,
+            disk_cache,
         ))
     }
 
-    pub(crate) fn in_memory(prefix: &str, cache_max_bytes: u64) -> Self {
-        Self::from_store(
+    pub(crate) fn in_memory(
+        prefix: &str,
+        cache_max_bytes: u64,
+        disk_cache_dir: Option<PathBuf>,
+        disk_cache_max_bytes: u64,
+    ) -> Result<Self> {
+        let disk_cache = match disk_cache_dir {
+            Some(dir) => Some(Arc::new(DiskRangeCache::open(dir, disk_cache_max_bytes)?)),
+            None => None,
+        };
+        Ok(Self::from_store(
             Arc::new(InMemory::new()),
             prefix.trim_matches('/').to_string(),
             cache_max_bytes,
-        )
+            disk_cache,
+        ))
     }
 
-    fn from_store(store: Arc<dyn ObjectStore>, prefix: String, cache_max_bytes: u64) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_shared_store(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        cache_max_bytes: u64,
+        disk_cache_dir: Option<PathBuf>,
+        disk_cache_max_bytes: u64,
+    ) -> Result<Self> {
+        let disk_cache = match disk_cache_dir {
+            Some(dir) => Some(Arc::new(DiskRangeCache::open(dir, disk_cache_max_bytes)?)),
+            None => None,
+        };
+        Ok(Self::from_store(
+            store,
+            prefix.trim_matches('/').to_string(),
+            cache_max_bytes,
+            disk_cache,
+        ))
+    }
+
+    fn from_store(
+        store: Arc<dyn ObjectStore>,
+        prefix: String,
+        cache_max_bytes: u64,
+        disk_cache: Option<Arc<DiskRangeCache>>,
+    ) -> Self {
         let max_bytes = cache_max_bytes.max(1024 * 1024);
         let cache = Cache::builder()
             .max_capacity(max_bytes)
@@ -117,9 +168,25 @@ impl RunIo {
             prefix,
             cache,
             decoded_cache,
+            disk_cache,
             // Avoid letting a single 200 MB stress trace evict all cached sidecars
             max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
+            s3_range_gets: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn disk_cache_stats(&self) -> (u64, u64) {
+        self.disk_cache.as_ref().map_or((0, 0), |d| d.stats())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn s3_range_gets(&self) -> u64 {
+        self.s3_range_gets.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_store(&self) -> Arc<dyn ObjectStore> {
+        self.store.clone()
     }
 
     pub(crate) fn prefixed_key(&self, rel: &str) -> String {
@@ -279,7 +346,7 @@ impl RunIo {
         }
     }
 
-    /// Fetch an exact immutable byte range `[start..start+len)` through the byte-bounded cache.
+    /// Fetch an exact immutable byte range `[start..start+len)` through L1 RAM -> L2 NVMe -> S3.
     /// Zero S3 HEAD requests; immutable keys never require revalidation.
     pub(crate) async fn get_range_cached(&self, key: &str, start: u64, len: u64) -> Result<Bytes> {
         if len == 0 {
@@ -293,10 +360,19 @@ impl RunIo {
         if let Some(hit) = self.cache.get(&rk) {
             return Ok(hit);
         }
+        if let Some(ref disk) = self.disk_cache {
+            if let Some(hit) = disk.get(key, start, len).await {
+                if len <= self.max_cache_entry_bytes {
+                    self.cache.insert(rk, hit.clone());
+                }
+                return Ok(hit);
+            }
+        }
         let path = ObjPath::from(key);
         let end = start.checked_add(len).ok_or_else(|| {
             KuraError::CorruptData(format!("range overflow for {key}: {start}+{len}"))
         })?;
+        self.s3_range_gets.fetch_add(1, Ordering::Relaxed);
         let bytes = self
             .store
             .get_range(&path, start..end)
@@ -312,6 +388,9 @@ impl RunIo {
         }
         if len <= self.max_cache_entry_bytes {
             self.cache.insert(rk, bytes.clone());
+        }
+        if let Some(ref disk) = self.disk_cache {
+            disk.put(key, start, bytes.clone()).await;
         }
         Ok(bytes)
     }

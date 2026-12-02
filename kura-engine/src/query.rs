@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::try_join_all;
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 use crate::catalog::Manifest;
 use crate::index::{can_use_fast_fts, lower_like_duckdb};
@@ -33,35 +33,80 @@ fn select_overlapping_row_groups<'a>(
     chosen_indices.into_iter().map(|i| &row_groups[i]).collect()
 }
 
+const MAX_CONCURRENT_RUN_READS: usize = 16;
+
+async fn query_trace_in_run(io: &RunIo, run: &RunRef, trace_id: TraceId) -> Result<Vec<TraceSpan>> {
+    let routes = load_routes(io, run).await?;
+    let Ok(pos) = routes.traces.binary_search_by_key(&trace_id, |(tid, _)| *tid) else {
+        return Ok(Vec::new());
+    };
+    let intervals = &routes.traces[pos].1;
+    let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
+    let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, intervals).await?;
+    Ok(spans.into_iter().filter(|s| s.trace_id == trace_id).collect())
+}
+
+async fn query_thread_in_run(
+    io: &RunIo,
+    run: &RunRef,
+    thread_id: &ThreadId,
+) -> Result<Vec<TraceSpan>> {
+    let routes = load_routes(io, run).await?;
+    let Ok(pos) = routes
+        .threads
+        .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id.0.as_str()))
+    else {
+        return Ok(Vec::new());
+    };
+    let (_, lo, hi) = &routes.threads[pos];
+    let intervals = [(*lo, *hi)];
+    let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
+    let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
+    Ok(spans
+        .into_iter()
+        .filter(|s| s.thread_id == *thread_id)
+        .collect())
+}
+
+async fn query_filter_in_run(
+    io: &RunIo,
+    run: &RunRef,
+    filter: &MetadataFilter,
+) -> Result<Vec<MetadataRow>> {
+    let sidecar = load_filter(io, run).await?;
+    Ok(sidecar.query_top_k(filter))
+}
+
+async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str) -> Result<Vec<AgentCount>> {
+    let fts = load_fts(io, run).await?;
+    Ok(fts.count_by_agent(needle).unwrap_or_default())
+}
+
 /// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
 pub(crate) async fn execute_trace_query(
     io: &RunIo,
     manifest: &Manifest,
     trace_id: TraceId,
 ) -> Result<Vec<TraceSpan>> {
-    let candidates: Vec<&RunRef> = manifest
-        .live_runs
-        .iter()
-        .filter(|r| r.min_trace_id <= trace_id && trace_id <= r.max_trace_id)
-        .collect();
+    let tid_bytes = trace_id.0.to_be_bytes();
+    let mut futs = Vec::new();
+    for run in &manifest.live_runs {
+        if run.min_trace_id <= trace_id
+            && trace_id <= run.max_trace_id
+            && run
+                .trace_bloom
+                .as_ref()
+                .is_none_or(|b| b.might_contain_bytes(&tid_bytes))
+        {
+            futs.push(query_trace_in_run(io, run, trace_id));
+        }
+    }
+    let results: Vec<Vec<TraceSpan>> = stream::iter(futs)
+        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
+        .try_collect()
+        .await?;
 
-    let per_run_futs = candidates.into_iter().map(|run| async move {
-        let routes = load_routes(io, run).await?;
-        let Ok(pos) = routes.traces.binary_search_by_key(&trace_id, |(tid, _)| *tid) else {
-            return Ok::<Vec<TraceSpan>, crate::model::KuraError>(Vec::new());
-        };
-        let intervals = &routes.traces[pos].1;
-        let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
-        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, intervals).await?;
-        let matched: Vec<TraceSpan> = spans.into_iter().filter(|s| s.trace_id == trace_id).collect();
-        Ok(matched)
-    });
-
-    let mut all: Vec<TraceSpan> = try_join_all(per_run_futs)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut all: Vec<TraceSpan> = results.into_iter().flatten().collect();
     all.sort_by(|a, b| {
         a.start_time_ms
             .cmp(&b.start_time_ms)
@@ -77,39 +122,25 @@ pub(crate) async fn execute_thread_query(
     manifest: &Manifest,
     thread_id: &ThreadId,
 ) -> Result<Vec<TraceSpan>> {
-    let candidates: Vec<&RunRef> = manifest
-        .live_runs
-        .iter()
-        .filter(|r| {
-            r.min_thread_id.as_str() <= thread_id.0.as_str()
-                && thread_id.0.as_str() <= r.max_thread_id.as_str()
-        })
-        .collect();
+    let th_bytes = thread_id.0.as_bytes();
+    let mut futs = Vec::new();
+    for run in &manifest.live_runs {
+        if run.min_thread_id.as_str() <= thread_id.0.as_str()
+            && thread_id.0.as_str() <= run.max_thread_id.as_str()
+            && run
+                .thread_bloom
+                .as_ref()
+                .is_none_or(|b| b.might_contain_bytes(th_bytes))
+        {
+            futs.push(query_thread_in_run(io, run, thread_id));
+        }
+    }
+    let results: Vec<Vec<TraceSpan>> = stream::iter(futs)
+        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
+        .try_collect()
+        .await?;
 
-    let per_run_futs = candidates.into_iter().map(|run| async move {
-        let routes = load_routes(io, run).await?;
-        let Ok(pos) = routes
-            .threads
-            .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id.0.as_str()))
-        else {
-            return Ok::<Vec<TraceSpan>, crate::model::KuraError>(Vec::new());
-        };
-        let (_, lo, hi) = &routes.threads[pos];
-        let intervals = [(*lo, *hi)];
-        let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
-        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
-        let matched: Vec<TraceSpan> = spans
-            .into_iter()
-            .filter(|s| s.thread_id == *thread_id)
-            .collect();
-        Ok(matched)
-    });
-
-    let mut all: Vec<TraceSpan> = try_join_all(per_run_futs)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut all: Vec<TraceSpan> = results.into_iter().flatten().collect();
     all.sort_by(|a, b| {
         a.turn_index
             .cmp(&b.turn_index)
@@ -125,24 +156,18 @@ pub(crate) async fn execute_filter_query(
     manifest: &Manifest,
     filter: &MetadataFilter,
 ) -> Result<Vec<MetadataRow>> {
-    let candidates: Vec<&RunRef> = manifest
-        .live_runs
-        .iter()
-        .filter(|r| {
-            r.max_start_ms >= filter.window_start_ms && r.min_start_ms <= filter.window_end_ms
-        })
-        .collect();
+    let mut futs = Vec::new();
+    for run in &manifest.live_runs {
+        if run.max_start_ms >= filter.window_start_ms && run.min_start_ms <= filter.window_end_ms {
+            futs.push(query_filter_in_run(io, run, filter));
+        }
+    }
+    let results: Vec<Vec<MetadataRow>> = stream::iter(futs)
+        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
+        .try_collect()
+        .await?;
 
-    let per_run_futs = candidates.into_iter().map(|run| async move {
-        let sidecar = load_filter(io, run).await?;
-        Ok::<Vec<MetadataRow>, crate::model::KuraError>(sidecar.query_top_k(filter))
-    });
-
-    let mut merged: Vec<MetadataRow> = try_join_all(per_run_futs)
-        .await?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut merged: Vec<MetadataRow> = results.into_iter().flatten().collect();
     merged.sort_by(|a, b| {
         b.start_time_ms
             .cmp(&a.start_time_ms)
@@ -163,13 +188,15 @@ pub(crate) async fn execute_fts_count_by_agent(
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
 
     if can_use_fast_fts(needle) {
-        let per_run_futs = manifest.live_runs.iter().map(|run| async move {
-            let fts = load_fts(io, run).await?;
-            Ok::<Vec<AgentCount>, crate::model::KuraError>(
-                fts.count_by_agent(needle).unwrap_or_default(),
-            )
-        });
-        for run_counts in try_join_all(per_run_futs).await? {
+        let mut futs = Vec::with_capacity(manifest.live_runs.len());
+        for run in &manifest.live_runs {
+            futs.push(query_fts_in_run(io, run, needle));
+        }
+        let per_run: Vec<Vec<AgentCount>> = stream::iter(futs)
+            .buffer_unordered(MAX_CONCURRENT_RUN_READS)
+            .try_collect()
+            .await?;
+        for run_counts in per_run {
             for ac in run_counts {
                 *totals.entry(ac.agent).or_insert(0) += ac.match_count;
             }

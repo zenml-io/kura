@@ -1,10 +1,12 @@
 //! `Kura` engine handle coordinating ingest, compaction, recovery, and pinned queries.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::catalog::{Catalog, WalPublishError, WalPublishResult};
 use crate::model::{
@@ -24,12 +26,22 @@ pub struct Config {
     pub s3: S3Config,
     /// Byte-weighted RAM cache ceiling for immutable object ranges (default 512 MiB).
     pub cache_max_bytes: u64,
+    /// Optional local NVMe directory for persistent immutable range caching across restarts.
+    pub disk_cache_dir: Option<PathBuf>,
+    /// Byte ceiling for the local NVMe disk cache when enabled (default 2 GiB).
+    pub disk_cache_max_bytes: u64,
     /// Zstd compression level for WAL runs (default 3 — fast ingest freshness).
     pub wal_zstd_level: i32,
     /// Zstd compression level for compacted runs (default 6 — tight S3 footprint).
     pub compact_zstd_level: i32,
-    /// Max spans per compacted run before splitting on thread boundaries (default 100,000).
+    /// Max spans merged in one bounded-RAM compaction step (default 55,000 ~= 1.3 GB raw).
+    pub compact_batch_max_rows: usize,
+    /// Max spans per compacted output run before splitting on thread boundaries (default 60,000).
     pub max_spans_per_compacted_run: usize,
+    /// Automatic background compaction WAL run count trigger (0 disables background task).
+    pub auto_compact_wal_runs: usize,
+    /// Automatic background compaction uncompacted WAL row count trigger.
+    pub auto_compact_wal_rows: usize,
 }
 
 impl Default for Config {
@@ -37,9 +49,14 @@ impl Default for Config {
         Self {
             s3: S3Config::default(),
             cache_max_bytes: 512 * 1024 * 1024,
+            disk_cache_dir: None,
+            disk_cache_max_bytes: 2 * 1024 * 1024 * 1024,
             wal_zstd_level: 3,
             compact_zstd_level: 6,
-            max_spans_per_compacted_run: 100_000,
+            compact_batch_max_rows: 55_000,
+            max_spans_per_compacted_run: 60_000,
+            auto_compact_wal_runs: 8,
+            auto_compact_wal_rows: 25_000,
         }
     }
 }
@@ -62,6 +79,8 @@ pub struct CompactReport {
 pub struct EngineStats {
     pub generation: u64,
     pub live_runs: usize,
+    pub wal_runs: usize,
+    pub compacted_runs: usize,
     pub total_rows: u64,
     pub total_object_bytes: u64,
     pub parquet_bytes: u64,
@@ -70,38 +89,97 @@ pub struct EngineStats {
     pub fts_bytes: u64,
     pub cache_weighted_bytes: u64,
     pub cache_entries: u64,
+    pub disk_cache_bytes: u64,
+    pub disk_cache_entries: u64,
 }
 
 pub struct Kura {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
     compact_lock: Arc<Mutex<()>>,
+    compact_notify: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
     cfg: Config,
+}
+
+impl Drop for Kura {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.compact_notify.notify_one();
+    }
 }
 
 impl Kura {
     /// Open Kura against S3, recovering and fencing `CURRENT` without preloading sidecars.
     pub async fn open(cfg: Config) -> Result<Self> {
-        let io = Arc::new(RunIo::s3(&cfg.s3, cfg.cache_max_bytes)?);
+        let io = Arc::new(RunIo::s3(
+            &cfg.s3,
+            cfg.cache_max_bytes,
+            cfg.disk_cache_dir.clone(),
+            cfg.disk_cache_max_bytes,
+        )?);
         let catalog = Arc::new(Catalog::open(io.clone()).await?);
-        Ok(Self {
-            io,
-            catalog,
-            compact_lock: Arc::new(Mutex::new(())),
-            cfg,
-        })
+        Ok(Self::from_parts(io, catalog, cfg))
     }
 
     /// In-memory constructor for fast deterministic unit tests.
     pub async fn open_in_memory(cfg: Config) -> Result<Self> {
-        let io = Arc::new(RunIo::in_memory(&cfg.s3.prefix, cfg.cache_max_bytes));
+        let io = Arc::new(RunIo::in_memory(
+            &cfg.s3.prefix,
+            cfg.cache_max_bytes,
+            cfg.disk_cache_dir.clone(),
+            cfg.disk_cache_max_bytes,
+        )?);
         let catalog = Arc::new(Catalog::open(io.clone()).await?);
-        Ok(Self {
+        Ok(Self::from_parts(io, catalog, cfg))
+    }
+
+    fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, cfg: Config) -> Self {
+        let compact_lock = Arc::new(Mutex::new(()));
+        let compact_notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        if cfg.auto_compact_wal_runs > 0 {
+            let bg_io = io.clone();
+            let bg_cat = catalog.clone();
+            let bg_lock = compact_lock.clone();
+            let bg_notify = compact_notify.clone();
+            let bg_stop = shutdown.clone();
+            let bg_cfg = cfg.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = bg_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                    if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                        break;
+                    }
+                    loop {
+                        if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                            break;
+                        }
+                        match compact_one_batch(&bg_io, &bg_cat, &bg_lock, &bg_cfg, false).await {
+                            Ok(Some(_)) => continue,
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "background compaction batch failed; will retry");
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Self {
             io,
             catalog,
-            compact_lock: Arc::new(Mutex::new(())),
+            compact_lock,
+            compact_notify,
+            shutdown,
             cfg,
-        })
+        }
     }
 
     /// True if another writer has fenced this process out on S3 `CURRENT`.
@@ -132,6 +210,9 @@ impl Kura {
 
         let io = self.io.clone();
         let catalog = self.catalog.clone();
+        let compact_notify = self.compact_notify.clone();
+        let auto_wal_runs = self.cfg.auto_compact_wal_runs;
+        let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
         let spans = batch.spans;
         let batch_id = batch.batch_id;
@@ -171,6 +252,19 @@ impl Kura {
                 }) => {
                     if used_uploaded_run {
                         admit_built_run_to_cache(&io, &built);
+                        if auto_wal_runs > 0 {
+                            let snap = catalog.pin();
+                            let (mut w_cnt, mut w_rows) = (0usize, 0usize);
+                            for r in &snap.live_runs {
+                                if r.kind == RunKind::Wal {
+                                    w_cnt += 1;
+                                    w_rows += r.row_count as usize;
+                                }
+                            }
+                            if w_cnt >= auto_wal_runs || w_rows >= auto_wal_rows {
+                                compact_notify.notify_one();
+                            }
+                        }
                     } else {
                         io.delete_best_effort(&built.run_ref.object_key).await;
                     }
@@ -189,126 +283,39 @@ impl Kura {
         .map_err(|e| KuraError::Internal(format!("ingest task join: {e}")))?
     }
 
-    /// Compact all live runs into thread-sorted Zstd Parquet + split sidecar run(s),
-    /// atomically swapping `CURRENT` and the in-process `ArcSwap` view BEFORE returning.
-    /// Runs inside `tokio::spawn` so client disconnects cannot abort an in-flight compaction.
+    /// Drain all uncompacted WAL runs (and coalesce fragmented small compacted runs) in bounded-RAM
+    /// batches of at most `compact_batch_max_rows` spans per step.
+    /// Already-full compacted runs are never rewritten, keeping RSS bounded even at 1M+ spans.
     pub async fn compact_all(&self) -> Result<CompactReport> {
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let compact_lock = self.compact_lock.clone();
-        let max_per_run = self.cfg.max_spans_per_compacted_run.max(1_000);
-        let zstd_level = self.cfg.compact_zstd_level;
+        let cfg = self.cfg.clone();
 
         tokio::spawn(async move {
-            let _guard = compact_lock.lock().await;
             let started = Instant::now();
+            let mut total_runs_compacted = 0usize;
+            let mut total_rows_compacted = 0usize;
+
+            while let Some((runs_in, rows_in)) =
+                compact_one_batch(&io, &catalog, &compact_lock, &cfg, true).await?
+            {
+                total_runs_compacted += runs_in;
+                total_rows_compacted += rows_in;
+            }
+
             let snap = catalog.pin();
-            if snap.live_runs.is_empty() {
-                return Ok(CompactReport {
-                    generation: snap.generation,
-                    runs_compacted: 0,
-                    rows_compacted: 0,
-                    output_runs: 0,
-                    total_object_bytes: 0,
-                    parquet_bytes: 0,
-                    routes_bytes: 0,
-                    filter_bytes: 0,
-                    fts_bytes: 0,
-                    elapsed_ms: 0,
-                });
-            }
-            if snap.live_runs.len() == 1 && snap.live_runs[0].kind == RunKind::Compacted {
-                let r = &snap.live_runs[0];
-                return Ok(CompactReport {
-                    generation: snap.generation,
-                    runs_compacted: 0,
-                    rows_compacted: r.row_count as usize,
-                    output_runs: 1,
-                    total_object_bytes: r.object_bytes,
-                    parquet_bytes: r.parquet.len,
-                    routes_bytes: r.routes.len,
-                    filter_bytes: r.filter.len,
-                    fts_bytes: r.fts.len,
-                    elapsed_ms: 0,
-                });
-            }
-
-            let input_runs: Vec<RunRef> = snap.live_runs.clone();
-            drop(snap);
-            let input_ids: Vec<String> = input_runs.iter().map(|r| r.id.clone()).collect();
-            let mut all_spans: Vec<Span> =
-                Vec::with_capacity(input_runs.iter().map(|r| r.row_count as usize).sum());
-            for run in &input_runs {
-                let mut spans = read_all_run_spans_uncached(&io, run).await?;
-                all_spans.append(&mut spans);
-            }
-            let total_rows = all_spans.len();
-
-            // Sort thread-major and split into bounded runs on thread boundaries without cloning spans.
-            let io_for_key = io.clone();
-            let built_runs = tokio::task::spawn_blocking(move || {
-                all_spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
-                let mut outputs = Vec::new();
-                let mut remaining = all_spans;
-                while !remaining.is_empty() {
-                    let mut split_at = max_per_run.min(remaining.len());
-                    // Never split a thread across compacted runs so Q(d) stays single-run!
-                    while split_at < remaining.len()
-                        && remaining[split_at].thread_id == remaining[split_at - 1].thread_id
-                    {
-                        split_at += 1;
-                    }
-                    let tail = remaining.split_off(split_at);
-                    let built = build_run(
-                        remaining,
-                        RunKind::Compacted,
-                        |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
-                        zstd_level,
-                    )?;
-                    outputs.push(built);
-                    remaining = tail;
-                }
-                Ok::<_, KuraError>(outputs)
-            })
-            .await
-            .map_err(|e| KuraError::Internal(format!("compact build join: {e}")))??;
-
-            // Upload every new compacted run BEFORE touching CURRENT.
-            let mut uploaded_refs = Vec::with_capacity(built_runs.len());
-            for built in &built_runs {
-                match io
-                    .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
-                    .await
-                {
-                    Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {
-                        uploaded_refs.push(built.run_ref.clone());
-                    }
-                    Err(e) => {
-                        for r in &uploaded_refs {
-                            io.delete_best_effort(&r.object_key).await;
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-
-            let total_object_bytes = uploaded_refs.iter().map(|r| r.object_bytes).sum();
-            let parquet_bytes = uploaded_refs.iter().map(|r| r.parquet.len).sum();
-            let routes_bytes = uploaded_refs.iter().map(|r| r.routes.len).sum();
-            let filter_bytes = uploaded_refs.iter().map(|r| r.filter.len).sum();
-            let fts_bytes = uploaded_refs.iter().map(|r| r.fts.len).sum();
-            let output_runs = uploaded_refs.len();
-
-            let generation = catalog.publish_compaction(&input_ids, uploaded_refs).await?;
-
-            // Reclaim retired objects ONLY once every pinned reader holding the previous
-            // manifest snapshot has finished.
-            catalog.reclaim_drained_retired().await;
+            let total_object_bytes = snap.live_runs.iter().map(|r| r.object_bytes).sum();
+            let parquet_bytes = snap.live_runs.iter().map(|r| r.parquet.len).sum();
+            let routes_bytes = snap.live_runs.iter().map(|r| r.routes.len).sum();
+            let filter_bytes = snap.live_runs.iter().map(|r| r.filter.len).sum();
+            let fts_bytes = snap.live_runs.iter().map(|r| r.fts.len).sum();
+            let output_runs = snap.live_runs.len();
 
             Ok(CompactReport {
-                generation,
-                runs_compacted: input_ids.len(),
-                rows_compacted: total_rows,
+                generation: snap.generation,
+                runs_compacted: total_runs_compacted,
+                rows_compacted: total_rows_compacted,
                 output_runs,
                 total_object_bytes,
                 parquet_bytes,
@@ -344,9 +351,18 @@ impl Kura {
 
     pub fn stats(&self) -> EngineStats {
         let snap = self.catalog.pin();
+        let wal_runs = snap
+            .live_runs
+            .iter()
+            .filter(|r| r.kind == RunKind::Wal)
+            .count();
+        let compacted_runs = snap.live_runs.len() - wal_runs;
+        let (disk_cache_bytes, disk_cache_entries) = self.io.disk_cache_stats();
         EngineStats {
             generation: snap.generation,
             live_runs: snap.live_runs.len(),
+            wal_runs,
+            compacted_runs,
             total_rows: snap.live_runs.iter().map(|r| r.row_count as u64).sum(),
             total_object_bytes: snap.live_runs.iter().map(|r| r.object_bytes).sum(),
             parquet_bytes: snap.live_runs.iter().map(|r| r.parquet.len).sum(),
@@ -355,8 +371,157 @@ impl Kura {
             fts_bytes: snap.live_runs.iter().map(|r| r.fts.len).sum(),
             cache_weighted_bytes: self.io.cache_weighted_bytes(),
             cache_entries: self.io.cache_entry_count(),
+            disk_cache_bytes,
+            disk_cache_entries,
         }
     }
+}
+
+/// Execute one bounded-RAM leveled compaction batch (at most `cfg.compact_batch_max_rows` spans).
+/// Never rewrites already-full compacted runs so peak RSS stays O(batch) even at 1M+ spans.
+async fn compact_one_batch(
+    io: &Arc<RunIo>,
+    catalog: &Arc<Catalog>,
+    compact_lock: &Arc<Mutex<()>>,
+    cfg: &Config,
+    force_drain: bool,
+) -> Result<Option<(usize, usize)>> {
+    let _guard = compact_lock.lock().await;
+    let snap = catalog.pin();
+    let max_batch_rows = cfg.compact_batch_max_rows.max(1);
+    let max_per_run = cfg.max_spans_per_compacted_run.max(max_batch_rows);
+
+    let wal_runs: Vec<RunRef> = snap
+        .live_runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Wal)
+        .cloned()
+        .collect();
+    let compacted_runs: Vec<RunRef> = snap
+        .live_runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Compacted)
+        .cloned()
+        .collect();
+    drop(snap);
+
+    let mut input_runs: Vec<RunRef> = Vec::new();
+    let mut acc_rows = 0usize;
+
+    if !wal_runs.is_empty() {
+        let wal_total_rows: usize = wal_runs.iter().map(|r| r.row_count as usize).sum();
+        if !force_drain
+            && wal_runs.len() < cfg.auto_compact_wal_runs
+            && wal_total_rows < cfg.auto_compact_wal_rows
+        {
+            return Ok(None);
+        }
+        for r in wal_runs {
+            let rc = r.row_count as usize;
+            if !input_runs.is_empty() && acc_rows + rc > max_batch_rows {
+                break;
+            }
+            acc_rows += rc;
+            input_runs.push(r);
+        }
+        // When draining small tail WALs, fold into an under-full compacted run if it fits cleanly.
+        if force_drain && acc_rows < max_batch_rows / 2 {
+            let mut small: Vec<RunRef> = compacted_runs
+                .into_iter()
+                .filter(|r| (r.row_count as usize) + acc_rows <= max_batch_rows)
+                .collect();
+            small.sort_by_key(|r| r.row_count);
+            for r in small {
+                let rc = r.row_count as usize;
+                if acc_rows + rc <= max_batch_rows {
+                    acc_rows += rc;
+                    input_runs.push(r);
+                }
+            }
+        }
+    } else if force_drain {
+        // Coalesce fragmented small compacted runs whose sum fits within one bounded batch.
+        let mut small: Vec<RunRef> = compacted_runs
+            .into_iter()
+            .filter(|r| (r.row_count as usize) < (max_batch_rows * 3) / 4)
+            .collect();
+        small.sort_by_key(|r| r.row_count);
+        if small.len() >= 2
+            && (small[0].row_count as usize) + (small[1].row_count as usize) <= max_batch_rows
+        {
+            for r in small {
+                let rc = r.row_count as usize;
+                if acc_rows + rc <= max_batch_rows {
+                    acc_rows += rc;
+                    input_runs.push(r);
+                }
+            }
+        }
+    }
+
+    if input_runs.is_empty()
+        || (input_runs.len() == 1 && input_runs[0].kind == RunKind::Compacted)
+    {
+        return Ok(None);
+    }
+
+    let input_ids: Vec<String> = input_runs.iter().map(|r| r.id.clone()).collect();
+    let mut all_spans: Vec<Span> = Vec::with_capacity(acc_rows);
+    for run in &input_runs {
+        let mut spans = read_all_run_spans_uncached(io, run).await?;
+        all_spans.append(&mut spans);
+    }
+    let total_rows = all_spans.len();
+
+    let io_for_key = io.clone();
+    let zstd_level = cfg.compact_zstd_level;
+    let built_runs = tokio::task::spawn_blocking(move || {
+        all_spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
+        let mut outputs = Vec::new();
+        let mut remaining = all_spans;
+        while !remaining.is_empty() {
+            let mut split_at = max_per_run.min(remaining.len());
+            while split_at < remaining.len()
+                && remaining[split_at].thread_id == remaining[split_at - 1].thread_id
+            {
+                split_at += 1;
+            }
+            let tail = remaining.split_off(split_at);
+            let built = build_run(
+                remaining,
+                RunKind::Compacted,
+                |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
+                zstd_level,
+            )?;
+            outputs.push(built);
+            remaining = tail;
+        }
+        Ok::<_, KuraError>(outputs)
+    })
+    .await
+    .map_err(|e| KuraError::Internal(format!("compact build join: {e}")))??;
+
+    let mut uploaded_refs = Vec::with_capacity(built_runs.len());
+    for built in &built_runs {
+        match io
+            .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
+            .await
+        {
+            Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {
+                uploaded_refs.push(built.run_ref.clone());
+            }
+            Err(e) => {
+                for r in &uploaded_refs {
+                    io.delete_best_effort(&r.object_key).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    catalog.publish_compaction(&input_ids, uploaded_refs).await?;
+    catalog.reclaim_drained_retired().await;
+    Ok(Some((input_ids.len(), total_rows)))
 }
 
 fn batch_digest_hex(spans: &[Span]) -> Result<String> {
@@ -585,5 +750,144 @@ mod tests {
             serde_json::from_str(&parsed.spans[0].attributes_json).unwrap();
         assert_eq!(attrs["tags"], serde_json::json!(["a", 2]));
         assert_eq!(attrs["meta"], serde_json::json!({"k": true}));
+    }
+
+    #[tokio::test]
+    async fn nvme_disk_cache_serves_restarted_engine_with_zero_s3_gets() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            disk_cache_dir: Some(cache_dir.path().to_path_buf()),
+            disk_cache_max_bytes: 64 * 1024 * 1024,
+            auto_compact_wal_runs: 0,
+            ..Default::default()
+        };
+        let engine1 = Kura::open_in_memory(cfg.clone()).await.unwrap();
+        let shared_store = engine1.io.shared_store();
+        engine1
+            .ingest(SpanBatch {
+                batch_id: Some("nvme-b1".into()),
+                spans: vec![
+                    make_span(50, 500, "thread-nvme", 0, "agent-nvme", "error", 5_000, "nvme needle alpha"),
+                ],
+            })
+            .await
+            .unwrap();
+        engine1.compact_all().await.unwrap();
+
+        // Populate NVMe cache by running all 4 queries once on engine1.
+        assert_eq!(engine1.query_trace(TraceId(50)).await.unwrap().len(), 1);
+        assert_eq!(engine1.query_thread(&ThreadId("thread-nvme".into())).await.unwrap().len(), 1);
+        assert_eq!(
+            engine1
+                .query_filter(&MetadataFilter {
+                    agent: "agent-nvme".into(),
+                    status: "error".into(),
+                    window_start_ms: 0,
+                    window_end_ms: 10_000,
+                    top_k: 5,
+                })
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(engine1.query_fts_count_by_agent("needle").await.unwrap().len(), 1);
+        assert!(engine1.stats().disk_cache_entries > 0);
+        drop(engine1);
+
+        // Reopen a brand-new engine (empty RAM cache!) against the same S3 store + NVMe directory.
+        let io2 = Arc::new(
+            RunIo::with_shared_store(
+                shared_store,
+                &cfg.s3.prefix,
+                cfg.cache_max_bytes,
+                cfg.disk_cache_dir.clone(),
+                cfg.disk_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let cat2 = Arc::new(Catalog::open(io2.clone()).await.unwrap());
+        let engine2 = Kura::from_parts(io2, cat2, cfg);
+
+        assert_eq!(engine2.query_trace(TraceId(50)).await.unwrap().len(), 1);
+        assert_eq!(engine2.query_thread(&ThreadId("thread-nvme".into())).await.unwrap().len(), 1);
+        assert_eq!(engine2.query_fts_count_by_agent("needle").await.unwrap().len(), 1);
+        assert_eq!(
+            engine2.io.s3_range_gets(),
+            0,
+            "restarted engine with warm NVMe cache should issue 0 S3 range GETs"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_leveled_compaction_respects_batch_cap_and_bloom_prunes_runs() {
+        let cfg = Config {
+            compact_batch_max_rows: 10,
+            max_spans_per_compacted_run: 10,
+            auto_compact_wal_runs: 3,
+            auto_compact_wal_rows: 9,
+            ..Default::default()
+        };
+        let engine = Kura::open_in_memory(cfg).await.unwrap();
+
+        // Ingest 9 WAL batches of 3 spans (27 spans total -> should produce 3 compacted runs <= 10 rows).
+        for b in 0u128..9 {
+            let mut spans = Vec::new();
+            for j in 0u128..3 {
+                let id = b * 10 + j + 1;
+                // Deliberately interleave thread IDs across batches so min/max ranges overlap!
+                let th = if b == 0 && j == 0 {
+                    "thread-000000".to_string()
+                } else if b == 0 && j == 1 {
+                    "thread-999999".to_string()
+                } else {
+                    format!("thread-{:06}", b * 10 + j + 1)
+                };
+                spans.push(make_span(
+                    100 + id,
+                    1000 + id,
+                    &th,
+                    0,
+                    "agent-bg",
+                    "ok",
+                    1_000 + id as i64,
+                    &format!("bg payload {id}"),
+                ));
+            }
+            engine
+                .ingest(SpanBatch {
+                    batch_id: Some(format!("bg-{b}")),
+                    spans,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Wait briefly for background compactor to automatically compact WALs without calling compact_all!
+        let mut saw_compacted = false;
+        for _ in 0..40 {
+            if engine.stats().compacted_runs > 0 {
+                saw_compacted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_compacted, "background compactor never ran automatically");
+
+        // Drain any tail WALs via compact_all; verify bounded run sizes (~3 compacted runs).
+        engine.compact_all().await.unwrap();
+        let st = engine.stats();
+        assert_eq!(st.wal_runs, 0);
+        assert!(st.compacted_runs >= 3, "expected multiple bounded runs, got {}", st.compacted_runs);
+        assert_eq!(st.total_rows, 27);
+
+        // Query a thread in a later run whose thread_id lies strictly inside run 0's min..max
+        // ("thread-000000".."thread-999999"): Bloom filter should prune non-matching runs!
+        let before_gets = engine.io.s3_range_gets();
+        let rows = engine.query_thread(&ThreadId("thread-000051".into())).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let gets_used = engine.io.s3_range_gets() - before_gets;
+        // 1 GET for routes + 1 GET for row group in the 1 matching run = 2 GETs (not 4+!)
+        assert_eq!(gets_used, 2, "bloom filter should prune overlapping non-matching runs");
     }
 }

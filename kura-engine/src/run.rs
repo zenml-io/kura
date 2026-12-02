@@ -25,6 +25,7 @@ use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+use crate::bloom::CompactBloom;
 use crate::index::{build_fts_bytes, decode_fts_bytes, FtsIndex};
 use crate::model::{
     span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
@@ -59,6 +60,10 @@ pub(crate) struct RunRef {
     pub max_trace_id: TraceId,
     pub min_thread_id: String,
     pub max_thread_id: String,
+    #[serde(default)]
+    pub trace_bloom: Option<CompactBloom>,
+    #[serde(default)]
+    pub thread_bloom: Option<CompactBloom>,
     pub parquet: Extent,
     pub routes: Extent,
     pub filter: Extent,
@@ -417,6 +422,17 @@ pub(crate) fn build_run(
             threads.push((s.thread_id.0.clone(), ord, ord + 1));
         }
     }
+    // Build compact per-run Bloom filters from the distinct traces & threads so multi-run
+    // lookups at 1M+ spans skip non-matching compacted runs with zero S3 GETs.
+    let mut trace_bloom = CompactBloom::with_capacity(trace_map.len(), 10, 8_192);
+    for tid in trace_map.keys() {
+        trace_bloom.insert_bytes(&tid.0.to_be_bytes());
+    }
+    let mut thread_bloom = CompactBloom::with_capacity(threads.len(), 10, 4_096);
+    for (th, _, _) in &threads {
+        thread_bloom.insert_bytes(th.as_bytes());
+    }
+
     let routes = RoutesSidecar {
         traces: trace_map.into_iter().collect(),
         threads,
@@ -517,6 +533,8 @@ pub(crate) fn build_run(
         max_trace_id,
         min_thread_id,
         max_thread_id,
+        trace_bloom: Some(trace_bloom),
+        thread_bloom: Some(thread_bloom),
         parquet: parquet_ext,
         routes: routes_ext,
         filter: filter_ext,

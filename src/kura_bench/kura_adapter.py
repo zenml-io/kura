@@ -62,6 +62,11 @@ class KuraServerProcess:
         prefix: str,
         log_path: Path,
         cache_mb: int = 512,
+        disk_cache_dir: Path | None = None,
+        disk_cache_mb: int = 2048,
+        compact_batch_max_rows: int = 55_000,
+        auto_compact_wal_runs: int = 8,
+        auto_compact_wal_rows: int = 25_000,
         s3_max_retries: int = 2,
     ) -> None:
         self.kura_bin = kura_bin
@@ -72,6 +77,11 @@ class KuraServerProcess:
         self.prefix = prefix
         self.log_path = log_path
         self.cache_mb = cache_mb
+        self.disk_cache_dir = disk_cache_dir
+        self.disk_cache_mb = disk_cache_mb
+        self.compact_batch_max_rows = compact_batch_max_rows
+        self.auto_compact_wal_runs = auto_compact_wal_runs
+        self.auto_compact_wal_rows = auto_compact_wal_rows
         self.s3_max_retries = s3_max_retries
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any = None
@@ -99,9 +109,19 @@ class KuraServerProcess:
             self.prefix,
             "--cache-mb",
             str(self.cache_mb),
+            "--disk-cache-mb",
+            str(self.disk_cache_mb),
+            "--compact-batch-max-rows",
+            str(self.compact_batch_max_rows),
+            "--auto-compact-wal-runs",
+            str(self.auto_compact_wal_runs),
+            "--auto-compact-wal-rows",
+            str(self.auto_compact_wal_rows),
             "--s3-max-retries",
             str(self.s3_max_retries),
         ]
+        if self.disk_cache_dir is not None:
+            cmd.extend(["--disk-cache-dir", str(self.disk_cache_dir)])
         self.proc = subprocess.Popen(
             cmd,
             stdout=self._log_fh,
@@ -177,6 +197,12 @@ class KuraBaseline:
         bucket: str = "kura-engine",
         prefix: str = "bench",
         http_port: int = 18095,
+        cache_mb: int = 512,
+        disk_cache_dir: Path | None = None,
+        disk_cache_mb: int = 2048,
+        compact_batch_max_rows: int = 55_000,
+        auto_compact_wal_runs: int = 8,
+        auto_compact_wal_rows: int = 25_000,
         s3_max_retries: int = 2,
     ) -> None:
         self.kura_bin = kura_bin
@@ -193,9 +219,15 @@ class KuraBaseline:
             bucket=bucket,
             prefix=prefix,
             log_path=work_dir / "kura.log",
+            cache_mb=cache_mb,
+            disk_cache_dir=disk_cache_dir,
+            disk_cache_mb=disk_cache_mb,
+            compact_batch_max_rows=compact_batch_max_rows,
+            auto_compact_wal_runs=auto_compact_wal_runs,
+            auto_compact_wal_rows=auto_compact_wal_rows,
             s3_max_retries=s3_max_retries,
         )
-        self._client = httpx.Client(base_url=self.server.base_url, timeout=180.0)
+        self._client = httpx.Client(base_url=self.server.base_url, timeout=600.0)
         self._control = httpx.Client(base_url=self.proxy_endpoint, timeout=30.0)
 
     @property
