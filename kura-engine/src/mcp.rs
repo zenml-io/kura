@@ -121,6 +121,14 @@ fn tool_definitions() -> Value {
                         }
                     },
                     "min_total_cost_usd": { "type": "number" },
+                    "open": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Match in-flight traces that have child spans but no root span yet. Optional idle_for_ms restricts to traces idle at least that long (stuck agents).",
+                        "properties": {
+                            "idle_for_ms": { "type": "integer" }
+                        }
+                    },
                     "limit": { "type": "integer", "default": 25 }
                 }
             }

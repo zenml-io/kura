@@ -379,12 +379,13 @@ fn max_growing_token_streak(runs: &[LoadedRun], sorted_spans: &[CompactSpanRef])
     best
 }
 
-/// Execute tree-aware, sequence, loop, stuck-agent, cost, and score trace queries (`POST /v1/traces/query`).
+/// Execute tree-aware, sequence, loop, stuck-agent, open-trace, cost, and score trace queries (`POST /v1/traces/query`).
 pub(crate) async fn execute_trace_pattern_query(
     io: &RunIo,
     manifest: &Manifest,
     annotations: &[Annotation],
     req: &TracePatternQuery,
+    now_ms: i64,
 ) -> Result<TracePatternResponse> {
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
@@ -396,11 +397,21 @@ pub(crate) async fn execute_trace_pattern_query(
             ));
         }
     }
+    if let Some(ref open_rule) = req.open {
+        if let Some(idle) = open_rule.idle_for_ms {
+            if idle < 0 {
+                return Err(KuraError::InvalidInput(
+                    "open.idle_for_ms must be >= 0".into(),
+                ));
+            }
+        }
+    }
     let limit = req.limit.clamp(1, 500);
     let need_tree = req.root.is_some()
         || req.any_child.is_some()
         || req.min_depth.is_some()
-        || req.min_handoff_depth.is_some();
+        || req.min_handoff_depth.is_some()
+        || req.open.is_some();
 
     let eff_anns = effective_annotations(annotations);
     let mut ann_by_trace: HashMap<String, Vec<Annotation>> = HashMap::new();
@@ -586,6 +597,7 @@ pub(crate) async fn execute_trace_pattern_query(
         }
 
         let (depths, parent_idx, is_root) = compute_tree_depths(&loaded_runs, &spans);
+        let has_root = is_root.iter().any(|&r| r);
         let max_depth = depths.iter().copied().max().unwrap_or(0);
         let mut max_handoff_depth: Option<usize> = None;
         for (i, &s) in spans.iter().enumerate() {
@@ -599,6 +611,22 @@ pub(crate) async fn execute_trace_pattern_query(
         }
 
         let mut reasons = Vec::new();
+
+        // 0. Open / in-flight trace predicate (child spans arrived, root span has not ended yet)
+        if let Some(ref open_rule) = req.open {
+            if has_root {
+                continue;
+            }
+            if let Some(idle_ms) = open_rule.idle_for_ms {
+                let idle_actual = now_ms.saturating_sub(trace_end);
+                if idle_actual < idle_ms {
+                    continue;
+                }
+                reasons.push(format!("open_idle_ms={idle_actual}"));
+            } else {
+                reasons.push("open_trace".into());
+            }
+        }
 
         // 1. Root predicate (true root spans with parent_hash == 0; never matches orphans)
         if let Some(ref root_pred) = req.root {
@@ -784,6 +812,7 @@ pub(crate) async fn execute_trace_pattern_query(
             start_time_ms: trace_start,
             end_time_ms: trace_end,
             span_count: spans.len(),
+            has_root,
             max_depth,
             max_handoff_depth,
             max_repeat_tool_loop: repeat_loop,

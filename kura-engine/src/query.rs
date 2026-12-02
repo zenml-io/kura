@@ -18,7 +18,7 @@ use crate::index::{
 use crate::model::{
     AgentCount, GroupCount, KuraError, MetadataFilter, MetadataRow, Result, SearchCountMode,
     SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit, SearchSpansResponse, Span,
-    ThreadId, ThreadSummary, TraceId, TraceSpan,
+    TailSpanEvent, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::run::{
     build_thread_summaries_from_spans, load_cols, load_filter, load_fts, load_routes,
@@ -29,7 +29,7 @@ use crate::run::{
 use crate::search::{
     eval_expr_in_run, expr_needs_annotations, expr_needs_cols, expr_requires_v3_fts,
     expr_verify_columns, parse_annotations_once, parse_query, primary_snippet_needle,
-    row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved,
+    row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved, Expr,
 };
 use crate::store::RunIo;
 
@@ -1144,4 +1144,189 @@ pub(crate) async fn execute_complex_search_with_max_limit(
         groups,
         hits,
     })
+}
+
+/// Evaluate a live-tail SSE filter (`GET /v1/tail?q=...`) against ONE newly committed run.
+/// Reuses `eval_expr_in_run` + `verify_row_resolved` for exact `POST /v1/search` parity while
+/// emitting narrow metadata from `ColsSidecar` + `RoutesSidecar` (0 Parquet reads unless `q`
+/// contains a quoted phrase producing `maybe` rows).
+pub(crate) async fn eval_tail_run(
+    io: &RunIo,
+    manifest: &Manifest,
+    run: &RunRef,
+    generation: u64,
+    expr: &Expr,
+) -> Result<Vec<TailSpanEvent>> {
+    if !run_may_match_time_bounds(expr, run.min_start_ms, run.max_start_ms) {
+        return Ok(Vec::new());
+    }
+    let fts = load_fts(io, run).await?;
+    let Some(cols) = load_cols(io, run).await? else {
+        return Ok(Vec::new());
+    };
+    let routes = load_routes(io, run).await?;
+    let annotations = if expr_needs_annotations(expr) {
+        let raw = load_all_annotations(io, manifest).await?;
+        parse_annotations_once(&effective_annotations(&raw))
+    } else {
+        Vec::new()
+    };
+
+    let eval = eval_expr_in_run(
+        io,
+        run,
+        &fts,
+        Some(&cols),
+        Some(&routes),
+        &annotations,
+        expr,
+    )
+    .await?;
+    if eval.surely.is_empty() && eval.maybe.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut matched = eval.surely;
+    if !eval.maybe.is_empty() {
+        let (need_p, need_c, need_t) = expr_verify_columns(expr);
+        let resolved = Arc::new(eval.resolved);
+        let mut maybe_iter = eval.maybe.iter().peekable();
+        for rg in &routes.row_groups {
+            while let Some(&ord) = maybe_iter.peek() {
+                if ord < rg.row_start {
+                    maybe_iter.next();
+                } else {
+                    break;
+                }
+            }
+            let mut rg_ords = Vec::new();
+            while let Some(&ord) = maybe_iter.peek() {
+                if ord < rg.row_end {
+                    rg_ords.push(ord);
+                    maybe_iter.next();
+                } else {
+                    break;
+                }
+            }
+            if rg_ords.is_empty() {
+                continue;
+            }
+            let text_rows = read_text_columns_for_ordinals_uncached(
+                io, run, &routes, &rg_ords, need_p, need_c, need_t,
+            )
+            .await?;
+            let res_clone = resolved.clone();
+            let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
+                let mut ok = Vec::new();
+                for (ord, p, c, t) in text_rows {
+                    let p_lo = p.as_deref().map(lower_like_duckdb);
+                    let c_lo = c.as_deref().map(lower_like_duckdb);
+                    let t_lo = t.as_deref().map(lower_like_duckdb);
+                    if verify_row_resolved(
+                        &res_clone,
+                        ord,
+                        p_lo.as_deref(),
+                        c_lo.as_deref(),
+                        t_lo.as_deref(),
+                    ) {
+                        ok.push(ord);
+                    }
+                }
+                ok
+            })
+            .await
+            .map_err(|e| KuraError::Internal(format!("tail verify join: {e}")))?;
+            for ord in confirmed {
+                matched.insert(ord);
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n_rows = cols.start_time_ms.len();
+    let trace_map = OrdinalTraceMap::from_routes(&routes);
+    let mut ord_threads = vec![""; n_rows];
+    for (th, lo, hi) in &routes.threads {
+        let start = (*lo as usize).min(n_rows);
+        let end = (*hi as usize).min(n_rows);
+        for slot in &mut ord_threads[start..end] {
+            *slot = th.as_str();
+        }
+    }
+
+    let mut out = Vec::with_capacity(matched.len() as usize);
+    for ord in matched.iter() {
+        let idx = ord as usize;
+        if idx >= n_rows {
+            continue;
+        }
+        let trace_id = trace_map
+            .trace_for_ordinal(ord)
+            .map(TraceId::to_ulid_string)
+            .unwrap_or_default();
+        let agent = cols
+            .agent_dict
+            .get(cols.agent_ids[idx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let status = cols
+            .status_dict
+            .get(cols.status_ids[idx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let span_type = cols
+            .span_type_dict
+            .get(cols.span_type_ids[idx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let name = cols
+            .name_dict
+            .get(cols.name_ids[idx] as usize)
+            .cloned()
+            .unwrap_or_default();
+        let model = cols
+            .model_dict
+            .get(cols.model_ids[idx] as usize)
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let provider = cols
+            .provider_dict
+            .get(cols.provider_ids[idx] as usize)
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let tool_name = cols
+            .tool_dict
+            .get(cols.tool_ids[idx] as usize)
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let turn_index = cols.turn_index.get(idx).copied().unwrap_or(0);
+        out.push(TailSpanEvent {
+            generation,
+            run_id: run.id.clone(),
+            trace_id,
+            thread_id: ord_threads[idx].to_string(),
+            turn_index,
+            agent,
+            name,
+            span_type,
+            status,
+            model,
+            provider,
+            tool_name,
+            start_time_ms: cols.start_time_ms[idx],
+            duration_ms: cols.duration_ms[idx],
+            input_tokens: cols.input_tokens[idx],
+            output_tokens: cols.output_tokens[idx],
+            cost_usd: cols.cost_usd[idx],
+        });
+    }
+    out.sort_by(|a, b| {
+        a.start_time_ms
+            .cmp(&b.start_time_ms)
+            .then_with(|| a.trace_id.cmp(&b.trace_id))
+    });
+    Ok(out)
 }

@@ -23,16 +23,19 @@ mod wire;
 #[cfg(test)]
 mod dst;
 
-pub use engine::{CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse};
+pub use engine::{
+    CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
+    TailSubscription,
+};
 pub use model::{
     AgentCount, Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport,
     DeleteRequest, ExportFormat, ExportRequest, GcReport, GroupCount, KuraError, MetadataFilter,
-    MetadataRow, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp, ScoreFilter,
-    SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
-    SearchSpansResponse, Span, SpanBatch, SpanId, SpanPredicate, StuckAgentRule, ThreadId,
-    ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse, ThreadSummary, ToolCountRule,
-    TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit, TracePatternQuery,
-    TracePatternResponse, TraceSpan, TraceStepSummary,
+    MetadataRow, OpenTraceRule, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp,
+    ScoreFilter, SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit,
+    SearchSpansResponse, Span, SpanBatch, SpanId, SpanPredicate, StuckAgentRule, TailGapEvent,
+    TailSpanEvent, ThreadId, ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse,
+    ThreadSummary, ToolCountRule, TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit,
+    TracePatternQuery, TracePatternResponse, TraceSpan, TraceStepSummary,
 };
 pub use store::S3Config;
 pub use wire::{

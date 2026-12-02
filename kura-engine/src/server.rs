@@ -2,11 +2,15 @@
 //! Streams trace and thread responses as NDJSON so 200 MB traces never buffer a second
 //! giant JSON string copy in RAM.
 
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -14,9 +18,9 @@ use futures::stream;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::engine::Kura;
+use crate::engine::{Kura, TailItem, TailSubscription};
 use crate::mcp::handle_rpc_value_with_auth;
 use crate::model::{
     AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter, RetentionRequest,
@@ -28,12 +32,14 @@ use crate::wire::{
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CONCURRENT_TAIL_SUBSCRIBERS: usize = 64;
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
 struct ServerState {
     engine: Arc<Kura>,
     ingest_sem: Arc<Semaphore>,
+    tail_sem: Arc<Semaphore>,
     is_loopback: bool,
 }
 
@@ -127,9 +133,11 @@ pub fn router(engine: Arc<Kura>) -> Router {
 
 pub fn router_with_loopback(engine: Arc<Kura>, is_loopback: bool) -> Router {
     let ingest_sem = Arc::new(Semaphore::new(engine.max_concurrent_ingests()));
+    let tail_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TAIL_SUBSCRIBERS));
     let state = ServerState {
         engine,
         ingest_sem,
+        tail_sem,
         is_loopback,
     };
     Router::new()
@@ -164,6 +172,7 @@ pub fn router_with_loopback(engine: Arc<Kura>, is_loopback: bool) -> Router {
         .route("/v1/threads/{thread_id}", get(handle_get_thread))
         .route("/v1/spans/filter", post(handle_filter))
         .route("/v1/search", post(handle_complex_search))
+        .route("/v1/tail", get(handle_tail_sse))
         .route("/v1/search/count-by-agent", get(handle_fts_count))
         .route("/v1/search/spans", get(handle_fts_search_spans))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -225,9 +234,13 @@ pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> 
         loopback = is_loopback,
         "kura http server listening"
     );
+    let eng_for_sig = engine.clone();
     let eng_for_shutdown = engine.clone();
     axum::serve(listener, router_with_loopback(engine, is_loopback))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            eng_for_sig.begin_shutdown();
+        })
         .await?;
     eng_for_shutdown.shutdown().await;
     Ok(())
@@ -771,4 +784,61 @@ async fn handle_mcp_rpc(
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct TailParams {
+    #[serde(default)]
+    q: String,
+}
+
+struct TailStreamState {
+    sub: TailSubscription,
+    pending: VecDeque<Event>,
+    _permit: OwnedSemaphorePermit,
+}
+
+async fn handle_tail_sse(
+    State(state): State<ServerState>,
+    Query(params): Query<TailParams>,
+) -> std::result::Result<Response, (StatusCode, String)> {
+    let permit = state.tail_sem.clone().try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("too many concurrent /v1/tail subscribers (limit {MAX_CONCURRENT_TAIL_SUBSCRIBERS})"),
+        )
+    })?;
+    let sub = state.engine.subscribe_tail(&params.q).map_err(map_err)?;
+    let init = TailStreamState {
+        sub,
+        pending: VecDeque::new(),
+        _permit: permit,
+    };
+    let event_stream = stream::unfold(init, |mut st| async move {
+        loop {
+            if let Some(evt) = st.pending.pop_front() {
+                return Some((Ok::<Event, Infallible>(evt), st));
+            }
+            match st.sub.next_item().await {
+                None => return None,
+                Some(TailItem::Gap(gap)) => {
+                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                    return Some((Ok(Event::default().event("gap").data(data)), st));
+                }
+                Some(TailItem::Spans(spans)) => {
+                    for sp in spans {
+                        if let Ok(data) = serde_json::to_string(&sp) {
+                            st.pending.push_back(Event::default().event("span").data(data));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let sse = Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    );
+    Ok(sse.into_response())
 }

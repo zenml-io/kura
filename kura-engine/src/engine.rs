@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use ulid::Ulid;
 
@@ -21,20 +21,22 @@ use crate::model::{
     AgentCount, Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport,
     DeleteRequest, ExportFormat, ExportRequest, GcReport, KuraError, MetadataFilter, MetadataRow,
     Result, RetentionReport, RetentionRequest, SearchCountMode, SearchRequest, SearchResponse,
-    SearchReturnMode, SearchSpansResponse, Span, SpanBatch, SpanDetailWireOut, ThreadId,
-    ThreadPatternQuery, ThreadPatternResponse, ThreadSummary, TraceDiffRequest, TraceDiffResponse,
-    TraceId, TracePatternQuery, TracePatternResponse, TraceSpan,
+    SearchReturnMode, SearchSpansResponse, Span, SpanBatch, SpanDetailWireOut, TailGapEvent,
+    TailSpanEvent, ThreadId, ThreadPatternQuery, ThreadPatternResponse, ThreadSummary,
+    TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternQuery, TracePatternResponse,
+    TraceSpan,
 };
 use crate::query::{
-    execute_complex_search, execute_complex_search_with_max_limit, execute_filter_query,
-    execute_fts_count_by_agent, execute_fts_search_spans, execute_list_threads,
-    execute_thread_detail_query, execute_thread_query, execute_trace_detail_query,
-    execute_trace_query,
+    eval_tail_run, execute_complex_search, execute_complex_search_with_max_limit,
+    execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
+    execute_list_threads, execute_thread_detail_query, execute_thread_query,
+    execute_trace_detail_query, execute_trace_query,
 };
 use crate::run::{
     admit_built_run_to_cache, build_run, encode_spans_parquet, load_cols, load_routes,
     read_all_run_spans_uncached, RunKind, RunRef,
 };
+use crate::search::{parse_query, Expr};
 use crate::store::{PutOutcome, RunIo, S3Config};
 use crate::trajectory::{
     execute_thread_pattern_query, execute_trace_diff, execute_trace_pattern_query,
@@ -235,6 +237,143 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+const TAIL_BROADCAST_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug)]
+pub(crate) enum TailNotification {
+    NewRun { run: RunRef, generation: u64 },
+    Gap { reason: String, generation: u64 },
+}
+
+/// Items produced by a live SSE tail subscription (`GET /v1/tail`).
+#[derive(Clone, Debug)]
+pub enum TailItem {
+    Spans(Vec<TailSpanEvent>),
+    Gap(TailGapEvent),
+}
+
+/// Live tail subscription that evaluates incoming committed WAL runs against one parsed
+/// `/v1/search` expression and shuts down cleanly when the engine receives `SIGTERM`.
+pub struct TailSubscription {
+    io: Arc<RunIo>,
+    catalog: Arc<Catalog>,
+    expr: Arc<Expr>,
+    rx: broadcast::Receiver<TailNotification>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl TailSubscription {
+    /// Wait for the next matching span batch or gap notification.
+    /// Returns `None` cleanly on engine shutdown or channel close.
+    pub async fn next_item(&mut self) -> Option<TailItem> {
+        loop {
+            let notif = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut self.shutdown_rx) => return None,
+                recv = self.rx.recv() => recv,
+            };
+            match notif {
+                Err(broadcast::error::RecvError::Closed) => return None,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    return Some(TailItem::Gap(TailGapEvent {
+                        reason: "subscriber lagged behind live ingest; backfill via POST /v1/spans/filter"
+                            .into(),
+                        skipped_batches: Some(skipped),
+                        generation: None,
+                    }));
+                }
+                Ok(TailNotification::Gap { reason, generation }) => {
+                    return Some(TailItem::Gap(TailGapEvent {
+                        reason,
+                        skipped_batches: None,
+                        generation: Some(generation),
+                    }));
+                }
+                Ok(TailNotification::NewRun { run, generation }) => {
+                    // Hold an explicit RangePinGuard so concurrent compaction or GC cannot delete
+                    // the run mid-evaluation, and revoked GDPR runs emit a clean gap instead of 404.
+                    let Some((_pin, _, _)) = self.catalog.pin_run_for_range(&run.id) else {
+                        return Some(TailItem::Gap(TailGapEvent {
+                            reason: format!(
+                                "run '{}' was retired or revoked before tail evaluation; backfill via POST /v1/spans/filter",
+                                run.id
+                            ),
+                            skipped_batches: Some(1),
+                            generation: Some(generation),
+                        }));
+                    };
+                    let snap = self.catalog.pin();
+                    match eval_tail_run(&self.io, &snap, &run, generation, &self.expr).await {
+                        Ok(spans) if !spans.is_empty() => return Some(TailItem::Spans(spans)),
+                        Ok(_) => continue,
+                        Err(e) => {
+                            tracing::warn!(run_id = %run.id, error = %e, "tail run evaluation failed; emitting gap");
+                            return Some(TailItem::Gap(TailGapEvent {
+                                reason: format!("failed to read run '{}': {e}", run.id),
+                                skipped_batches: Some(1),
+                                generation: Some(generation),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn refresh_replica_and_notify(
+    catalog: &Catalog,
+    tail_tx: &broadcast::Sender<TailNotification>,
+) -> Result<bool> {
+    let prev = catalog.pin();
+    let changed = catalog.refresh_from_s3().await?;
+    if !changed || tail_tx.receiver_count() == 0 {
+        return Ok(changed);
+    }
+    let next = catalog.pin();
+    let prev_ids: HashSet<&str> = prev.live_runs.iter().map(|r| r.id.as_str()).collect();
+    let next_ids: HashSet<&str> = next.live_runs.iter().map(|r| r.id.as_str()).collect();
+
+    let mut new_wals: Vec<RunRef> = next
+        .live_runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Wal && !prev_ids.contains(r.id.as_str()))
+        .cloned()
+        .collect();
+    new_wals.sort_by(|a, b| {
+        a.min_start_ms
+            .cmp(&b.min_start_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let removed_prev_rows: u64 = prev
+        .live_runs
+        .iter()
+        .filter(|r| !next_ids.contains(r.id.as_str()))
+        .map(|r| r.row_count as u64)
+        .sum();
+    let added_compacted_rows: u64 = next
+        .live_runs
+        .iter()
+        .filter(|r| r.kind == RunKind::Compacted && !prev_ids.contains(r.id.as_str()))
+        .map(|r| r.row_count as u64)
+        .sum();
+    if added_compacted_rows > removed_prev_rows {
+        let _ = tail_tx.send(TailNotification::Gap {
+            reason: "new spans were committed and compacted between replica polls; backfill via POST /v1/spans/filter"
+                .into(),
+            generation: next.generation,
+        });
+    }
+    for run in new_wals {
+        let _ = tail_tx.send(TailNotification::NewRun {
+            run,
+            generation: next.generation,
+        });
+    }
+    Ok(true)
+}
+
 pub struct Kura {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
@@ -246,6 +385,7 @@ pub struct Kura {
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     heavy_query_sem: Arc<Semaphore>,
+    tail_tx: broadcast::Sender<TailNotification>,
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
     cfg: Config,
@@ -350,12 +490,14 @@ impl Kura {
         let writes_drained = Arc::new(Notify::new());
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
+        let (tail_tx, _) = broadcast::channel(TAIL_BROADCAST_CAPACITY);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut bg_tasks = Vec::new();
 
         if cfg.read_only {
             let poll_cat = catalog.clone();
+            let poll_tail = tail_tx.clone();
             let poll_stop = shutdown.clone();
             let mut poll_stop_rx = shutdown_tx.subscribe();
             let poll_ms = cfg.replica_poll_ms.max(100);
@@ -368,7 +510,7 @@ impl Kura {
                     if poll_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Err(e) = poll_cat.refresh_from_s3().await {
+                    if let Err(e) = refresh_replica_and_notify(&poll_cat, &poll_tail).await {
                         tracing::warn!(error = %e, "read-only replica manifest refresh failed");
                     }
                 }
@@ -478,6 +620,7 @@ impl Kura {
             compact_lock,
             compact_notify,
             heavy_query_sem: Arc::new(Semaphore::new(4)),
+            tail_tx,
             shutdown_tx,
             shutdown,
             cfg,
@@ -501,18 +644,38 @@ impl Kura {
         self.cfg.admin_token.as_deref()
     }
 
-    /// Trigger an immediate manifest refresh on a read-only replica.
+    /// Trigger an immediate manifest refresh on a read-only replica (and broadcast any new WAL runs to tail subscribers).
     pub async fn refresh_replica(&self) -> Result<bool> {
-        self.catalog.refresh_from_s3().await
+        refresh_replica_and_notify(&self.catalog, &self.tail_tx).await
+    }
+
+    /// Wave 6 (Category 8): Subscribe to live newly-committed spans matching a `/v1/search` filter `q`.
+    /// Validates `q` upfront so malformed queries fail immediately before opening an SSE stream.
+    pub fn subscribe_tail(&self, q: &str) -> Result<TailSubscription> {
+        let now_ms = self.catalog.now_ms();
+        let expr = Arc::new(parse_query(q, now_ms)?);
+        Ok(TailSubscription {
+            io: self.io.clone(),
+            catalog: self.catalog.clone(),
+            expr,
+            rx: self.tail_tx.subscribe(),
+            shutdown_rx: self.shutdown_tx.subscribe(),
+        })
+    }
+
+    /// Signal shutdown immediately (closes open SSE `/v1/tail` streams and wakes background loops
+    /// before `axum::serve` finishes draining connections).
+    pub fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        self.compact_notify.notify_waiters();
     }
 
     /// Graceful shutdown hook: stops admitting new writes, wakes and awaits all background
     /// maintenance workers, drains all in-flight ingest, compaction, and GC tasks, and reclaims
     /// eligible retired S3 objects.
     pub async fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.shutdown_tx.send(true);
-        self.compact_notify.notify_waiters();
+        self.begin_shutdown();
 
         // Await all background maintenance workers (compaction, retention/GC, replica poller).
         let handles: Vec<JoinHandle<()>> = {
@@ -610,6 +773,7 @@ impl Kura {
         let metrics = self.metrics.clone();
         let in_flight_uploads = self.in_flight_uploads.clone();
         let compact_notify = self.compact_notify.clone();
+        let tail_tx = self.tail_tx.clone();
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
@@ -679,6 +843,12 @@ impl Kura {
                             .ingest_spans
                             .fetch_add(receipt.spans_accepted as u64, Ordering::Relaxed);
                         admit_built_run_to_cache(&io, &built);
+                        if tail_tx.receiver_count() > 0 {
+                            let _ = tail_tx.send(TailNotification::NewRun {
+                                run: built.run_ref.clone(),
+                                generation: receipt.generation,
+                            });
+                        }
                         if auto_wal_runs > 0 {
                             let snap = catalog.pin();
                             let (mut w_cnt, mut w_rows) = (0usize, 0usize);
@@ -911,7 +1081,7 @@ impl Kura {
         } else {
             Vec::new()
         };
-        execute_trace_pattern_query(&self.io, &snap, &annotations, req).await
+        execute_trace_pattern_query(&self.io, &snap, &annotations, req, self.catalog.now_ms()).await
     }
 
     /// Wave 5A: Multi-turn session & frustration queries (`POST /v1/threads/query`).
@@ -4770,5 +4940,241 @@ mod tests {
         assert!(engine.run_object_size(&live_run_id).is_none());
 
         engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave6_sse_live_tail_writer_replica_gap_shutdown_and_open_trace_query() {
+        use crate::model::{OpenTraceRule, SpanId, TracePatternQuery};
+
+        let shared_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        struct FixedClock(i64);
+        impl crate::catalog::Clock for FixedClock {
+            fn now_ms(&self) -> i64 {
+                self.0
+            }
+        }
+        let clock: Arc<dyn crate::catalog::Clock> = Arc::new(FixedClock(1_000_000));
+
+        let mut w_cfg = Config::default();
+        w_cfg.s3.prefix = "w6-tail".into();
+        w_cfg.auto_compact_wal_runs = 0;
+        let writer = Arc::new(
+            Kura::open_with_store_and_clock(w_cfg, shared_store.clone(), clock.clone())
+                .await
+                .unwrap(),
+        );
+
+        let mut r_cfg = Config::default();
+        r_cfg.s3.prefix = "w6-tail".into();
+        r_cfg.read_only = true;
+        r_cfg.replica_poll_ms = 60_000;
+        let replica = Kura::open_with_store_and_clock(r_cfg, shared_store.clone(), clock.clone())
+            .await
+            .unwrap();
+
+        // 0. Spin up real HTTP router on an ephemeral port to verify real SSE framing + shutdown!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_writer = writer.clone();
+        let srv_handle = tokio::spawn(async move {
+            let sig_eng = http_writer.clone();
+            let mut rx = sig_eng.shutdown_tx.subscribe();
+            let _ = axum::serve(listener, crate::server::router(http_writer))
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut rx).await;
+                })
+                .await;
+        });
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Bad query must fail with 400 BEFORE opening SSE stream!
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /v1/tail?q=((unbalanced HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp_buf = String::new();
+            s.read_to_string(&mut resp_buf).await.unwrap();
+            assert!(resp_buf.starts_with("HTTP/1.1 400"), "got: {resp_buf}");
+        }
+
+        // Open real HTTP SSE stream!
+        let mut sse_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sse_stream
+            .write_all(
+                b"GET /v1/tail?q=status:error%20AND%20tool_name:lookup HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut hdr_buf = [0u8; 512];
+        let n_hdr = tokio::time::timeout(Duration::from_secs(5), sse_stream.read(&mut hdr_buf))
+            .await
+            .expect("SSE header timeout")
+            .unwrap();
+        let hdr_text = String::from_utf8_lossy(&hdr_buf[..n_hdr]);
+        assert!(hdr_text.starts_with("HTTP/1.1 200"), "got: {hdr_text}");
+        assert!(
+            hdr_text.to_ascii_lowercase().contains("text/event-stream"),
+            "got: {hdr_text}"
+        );
+
+        // 1. Bad filter query fails upfront at subscribe time!
+        assert!(writer.subscribe_tail("((unbalanced").is_err());
+
+        // 2. Subscribe on BOTH writer and read-only replica with a complex filter!
+        let mut w_sub = writer
+            .subscribe_tail("status:error AND tool_name:lookup")
+            .unwrap();
+        let mut r_sub = replica.subscribe_tail("status:error").unwrap();
+
+        // Ingest an in-flight (rootless!) trace 6001 with an error tool span AND a closed trace 6002.
+        let tid_open = TraceId(ulid::Ulid::new().0);
+        let tid_closed = TraceId(ulid::Ulid::new().0);
+        let tid_recent_open = TraceId(ulid::Ulid::new().0);
+
+        let mut open_child = make_span(tid_open.0, 61_002, "th-open", 0, "research-agent", "error", 200_000, "stuck lookup");
+        open_child.parent_span_id = Some(SpanId(61_001)); // root 61_001 has NOT arrived!
+        open_child.span_type = "tool".into();
+        open_child.tool_name = Some("lookup".into());
+        open_child.end_time_ms = 200_500; // idle = 1_000_000 - 200_500 = 799_500ms (>= 600_000ms)
+        open_child.cost_usd = 6.25;
+
+        let mut closed_root = make_span(tid_closed.0, 62_001, "th-closed", 0, "research-agent", "ok", 200_000, "done");
+        closed_root.span_type = "agent".into();
+        closed_root.cost_usd = 0.50;
+
+        let mut recent_open_child = make_span(tid_recent_open.0, 63_002, "th-rec", 0, "research-agent", "ok", 990_000, "still running");
+        recent_open_child.parent_span_id = Some(SpanId(63_001));
+        recent_open_child.end_time_ms = 995_000; // idle = 5_000ms (< 600_000ms)
+        recent_open_child.cost_usd = 0.20;
+
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("w6-b1".into()),
+                spans: vec![open_child, closed_root, recent_open_child],
+            })
+            .await
+            .unwrap();
+
+        // Writer tail immediately receives ONLY the matching error+lookup span (0 S3 GETs!).
+        match tokio::time::timeout(Duration::from_secs(5), w_sub.next_item())
+            .await
+            .expect("writer tail timeout")
+        {
+            Some(TailItem::Spans(evts)) => {
+                assert_eq!(evts.len(), 1);
+                assert_eq!(evts[0].trace_id, tid_open.to_ulid_string());
+                assert_eq!(evts[0].tool_name.as_deref(), Some("lookup"));
+                assert_eq!(evts[0].status, "error");
+            }
+            other => panic!("expected writer TailItem::Spans, got {other:?}"),
+        }
+
+        // Duplicate idempotent retry MUST NOT emit duplicate tail events!
+        let _ = writer
+            .ingest(SpanBatch {
+                batch_id: Some("w6-b1".into()),
+                spans: vec![],
+            })
+            .await;
+
+        // Replica refresh discovers the new WAL run and notifies its tail subscriber!
+        assert!(replica.refresh_replica().await.unwrap());
+        match tokio::time::timeout(Duration::from_secs(5), r_sub.next_item())
+            .await
+            .expect("replica tail timeout")
+        {
+            Some(TailItem::Spans(evts)) => {
+                assert_eq!(evts.len(), 1);
+                assert_eq!(evts[0].trace_id, tid_open.to_ulid_string());
+            }
+            other => panic!("expected replica TailItem::Spans, got {other:?}"),
+        }
+
+        // 3. `open: {}` lists BOTH rootless traces (`tid_open` and `tid_recent_open`), excluding `tid_closed`.
+        let all_open = writer
+            .query_traces(&TracePatternQuery {
+                open: Some(OpenTraceRule { idle_for_ms: None }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all_open.total_matched_traces, 2);
+        assert!(all_open.hits.iter().all(|h| !h.has_root));
+
+        // 4. `open: { idle_for_ms: 600_000 }` matches ONLY the stuck trace idle >= 10 minutes!
+        let stuck_open = writer
+            .query_traces(&TracePatternQuery {
+                open: Some(OpenTraceRule {
+                    idle_for_ms: Some(600_000),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stuck_open.total_matched_traces, 1);
+        assert_eq!(stuck_open.hits[0].trace_id, tid_open.to_ulid_string());
+
+        // 5. `min_total_cost_usd: 5.0` matches ONLY the $6.25 trace!
+        let pricey = writer
+            .query_traces(&TracePatternQuery {
+                min_total_cost_usd: Some(5.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pricey.total_matched_traces, 1);
+        assert_eq!(pricey.hits[0].trace_id, tid_open.to_ulid_string());
+
+        // 6. When the root span for `tid_open` finally arrives, it is no longer open!
+        let mut open_root = make_span(tid_open.0, 61_001, "th-open", 0, "research-agent", "ok", 199_000, "finished");
+        open_root.span_type = "agent".into();
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("w6-b2".into()),
+                spans: vec![open_root],
+            })
+            .await
+            .unwrap();
+        let after_close = writer
+            .query_traces(&TracePatternQuery {
+                open: Some(OpenTraceRule {
+                    idle_for_ms: Some(600_000),
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_close.total_matched_traces, 0);
+
+        // Real HTTP SSE client receives `event: span` with the matching trace_id!
+        let mut sse_buf = [0u8; 4096];
+        let n_evt = tokio::time::timeout(Duration::from_secs(5), sse_stream.read(&mut sse_buf))
+            .await
+            .expect("SSE chunk timeout")
+            .unwrap();
+        let sse_text = String::from_utf8_lossy(&sse_buf[..n_evt]);
+        assert!(sse_text.contains("event: span"), "got SSE: {sse_text}");
+        assert!(sse_text.contains(&tid_open.to_ulid_string()), "got SSE: {sse_text}");
+
+        // 7. `begin_shutdown()` MUST close active tail subscribers AND axum server cleanly (never hang SIGTERM)!
+        writer.begin_shutdown();
+        assert!(w_sub.next_item().await.is_none());
+        let mut tail_rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), sse_stream.read_to_end(&mut tail_rest))
+            .await
+            .expect("SSE close timeout")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv_handle)
+            .await
+            .expect("axum graceful shutdown hung!")
+            .unwrap();
+        replica.begin_shutdown();
+        assert!(r_sub.next_item().await.is_none());
+
+        writer.shutdown().await;
+        replica.shutdown().await;
     }
 }

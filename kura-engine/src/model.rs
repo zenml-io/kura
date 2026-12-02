@@ -416,7 +416,16 @@ pub struct ScoreFilter {
     pub label: Option<String>,
 }
 
-/// Request for `POST /v1/traces/query` (tree-aware + sequence + loop + stuck-agent + score queries).
+/// Matches in-flight / stuck traces that have child spans but NO root span yet (`parent_span_id == None`).
+/// Optional `idle_for_ms` restricts to traces whose newest span is at least that old (stuck agents).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTraceRule {
+    #[serde(default)]
+    pub idle_for_ms: Option<i64>,
+}
+
+/// Request for `POST /v1/traces/query` (tree-aware + sequence + loop + stuck-agent + open + score queries).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TracePatternQuery {
@@ -452,6 +461,8 @@ pub struct TracePatternQuery {
     pub score_filter: Option<ScoreFilter>,
     #[serde(default)]
     pub min_total_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub open: Option<OpenTraceRule>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }
@@ -465,6 +476,7 @@ pub struct TracePatternHit {
     pub start_time_ms: i64,
     pub end_time_ms: i64,
     pub span_count: usize,
+    pub has_root: bool,
     pub max_depth: usize,
     pub max_handoff_depth: Option<usize>,
     pub max_repeat_tool_loop: usize,
@@ -787,6 +799,39 @@ impl From<TraceSpan> for TraceSpanWireOut {
 
 fn default_export_limit() -> usize {
     500
+}
+
+/// Narrow span metadata emitted on `GET /v1/tail` SSE `event: span` (no wide prompt/completion bodies).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TailSpanEvent {
+    pub generation: u64,
+    pub run_id: String,
+    pub trace_id: String,
+    pub thread_id: String,
+    pub turn_index: i32,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub status: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub tool_name: Option<String>,
+    pub start_time_ms: i64,
+    pub duration_ms: i64,
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub cost_usd: f64,
+}
+
+/// Gap notification emitted on `GET /v1/tail` SSE `event: gap` when a slow subscriber lags
+/// or a replica misses a WAL run compacted between polls.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TailGapEvent {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_batches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.
