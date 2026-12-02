@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -287,6 +287,41 @@ impl Kura {
             Arc::new(Catalog::open(io.clone(), grace).await?)
         };
         Ok(Self::from_parts(io, catalog, metrics, cfg))
+    }
+
+    /// Test constructor injecting a shared `ObjectStore` (e.g. `FaultyCasStore`) and deterministic `Clock`.
+    #[cfg(test)]
+    pub(crate) async fn open_with_store_and_clock(
+        cfg: Config,
+        store: Arc<dyn object_store::ObjectStore>,
+        clock: Arc<dyn crate::catalog::Clock>,
+    ) -> Result<Self> {
+        let metrics = Arc::new(Metrics::default());
+        let io = Arc::new(RunIo::with_shared_store(
+            store,
+            &cfg.s3.prefix,
+            cfg.cache_max_bytes,
+            cfg.disk_cache_dir.clone(),
+            cfg.disk_cache_max_bytes,
+            metrics.clone(),
+        )?);
+        let grace = Duration::from_secs(cfg.retired_deletion_grace_secs);
+        let catalog = if cfg.read_only {
+            Arc::new(Catalog::open_read_only_with_clock(io.clone(), grace, clock).await?)
+        } else {
+            Arc::new(Catalog::open_with_clock(io.clone(), grace, clock).await?)
+        };
+        Ok(Self::from_parts(io, catalog, metrics, cfg))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_manifest(&self) -> Arc<crate::catalog::Manifest> {
+        self.catalog.pin()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reclaim_retired_now(&self) {
+        self.catalog.reclaim_drained_retired().await;
     }
 
     fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, metrics: Arc<Metrics>, cfg: Config) -> Self {
@@ -1205,10 +1240,7 @@ async fn run_gc_and_retention(
     //    If another writer took over, this fences us out immediately and aborts.
     let mut protected_keys = catalog.verify_ownership_for_gc().await?;
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
+    let now_ms = catalog.now_ms();
 
     let mut runs_expired = 0usize;
     if let Some(days) = retention_days {
@@ -1366,6 +1398,7 @@ fn batch_digest_hex(spans: &[Span]) -> Result<String> {
 mod tests {
     use super::*;
     use crate::model::SpanId;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_span(tid: u128, sid: u128, thread: &str, turn: i32, agent: &str, status: &str, start_ms: i64, prompt: &str) -> Span {
         Span {

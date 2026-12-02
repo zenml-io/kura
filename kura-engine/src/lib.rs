@@ -18,6 +18,8 @@ mod search;
 pub mod server;
 mod store;
 mod wire;
+#[cfg(test)]
+mod dst;
 
 pub use engine::{CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse};
 pub use model::{

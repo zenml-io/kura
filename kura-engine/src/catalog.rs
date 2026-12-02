@@ -775,6 +775,10 @@ impl Catalog {
         self.fenced_out.load(Ordering::Acquire)
     }
 
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
     /// Pin the current immutable snapshot (lock-free, O(1)).
     pub(crate) fn pin(&self) -> Arc<Manifest> {
         self.view.load_full()

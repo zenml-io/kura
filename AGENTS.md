@@ -7,6 +7,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - **Keep `README.md` showcase-ready and easy to understand:** Whenever you land significant architectural changes, new features, or updated benchmark results, update `README.md` and regenerate the SVG charts in `docs/assets/` (`uv run scripts/generate_charts.py`). Lead `README.md` with a plain-English TL;DR ("what problem we're solving, what we tried first, and why Kura is better") so any teammate gets it in 30 seconds — crisp graphs, a compact scorecard, and short summaries rather than dense jargon or walls of statistics.
 - **Never push to remote unless explicitly authorized:** Local commits are fine at verified pause points, but do not run `git push` without explicit user permission.
 - **Keep `experiments.tsv` local:** The append-only decision log is gitignored on purpose. Do not commit it.
+- **Verify manifest/fencing changes formally:** Whenever modifying `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` on `CURRENT` CAS, fencing, retirement, or orphan GC paths, follow `.agents/skills/verify-kura-manifest-protocol/SKILL.md` and run `everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla` (pinned to `everystate 0.4.2`).
 - **Verify every change before claiming done:** After modifying Rust code, run `cargo test --locked` and rebuild the release binary (keep `Cargo.lock` synced whenever `Cargo.toml` changes). After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
 
 ## Repository Structure
@@ -18,6 +19,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
+- `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
 - `docs/ARCHITECTURE.md` — Module map, wire contracts, and design decisions.
 - `deploy/docker-compose.bench.yml` — Local VersityGW (S3 with conditional PUTs) and Postgres 16 (for Zenith baseline comparisons).
 
