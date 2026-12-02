@@ -20,13 +20,16 @@ Phase 1 baselines (50,016 spans, 1.27 GB raw payloads, 20 ms simulated S3 RTT) s
 One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required):
 
 ```text
-POST /v1/traces                 OTLP/protobuf (returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
-POST /v1/ingest                 Canonical JSON span batch  → 200 only after durable S3 commit
-POST /v1/compact                Compacts all live runs atomically; returns after swap is visible
-GET  /v1/traces/{trace_id}      NDJSON stream of spans ordered (start_time_ms, span_id) with full payloads
-GET  /v1/threads/{thread_id}    NDJSON stream of spans ordered (turn_index, start_time_ms, span_id)
+POST /v1/traces                 OTLP/protobuf (gzip/zstd, returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
+POST /v1/ingest                 Canonical JSON span batch (supports gzip/zstd) → 200 only after durable S3 commit
+POST /v1/compact                Compacts live WAL runs in bounded-RAM batches; returns after swap is visible
+GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
+GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
+GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)
 POST /v1/spans/filter           {"agent","status","window_start_ms","window_end_ms","top_k"} → narrow MetadataRow[]
 GET  /v1/search/count-by-agent?q=errwatchdogx → [{"agent","match_count"}]
+GET  /v1/search/spans?q=...&limit=50          → {"total_matches","by_agent","hits":[...]} with centered text snippets
+GET  /                          Zero-dependency embedded debug explorer UI
 GET  /v1/readyz | /v1/stats     Readiness probe (503 if fenced out) and live storage/cache/manifest stats
 ```
 

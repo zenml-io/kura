@@ -1,0 +1,1336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kura — Agent Trace Explorer</title>
+<style>
+  :root {
+    --bg-canvas: #F8F7F4;
+    --bg-panel: #FFFFFF;
+    --bg-subtle: #F3F2EE;
+    --bg-hover: #F5F4F0;
+    --bg-selected: #F0FDFA;
+    --border: #E6E3DC;
+    --border-strong: #D4CFC5;
+    --ink: #18181B;
+    --ink-secondary: #52525B;
+    --ink-muted: #71717A;
+    --accent: #0F766E;
+    --accent-hover: #115E59;
+    --accent-border: #99F6E4;
+    --accent-tint: #CCFBF1;
+    --err: #BE123C;
+    --err-bg: #FFF1F2;
+    --err-border: #FECDD3;
+    --warn: #B45309;
+    --warn-bg: #FFFBEB;
+    --warn-border: #FDE68A;
+    --llm: #1D4ED8;
+    --llm-bg: #EFF6FF;
+    --tool: #6D28D9;
+    --tool-bg: #F5F3FF;
+    --note: #0F766E;
+    --note-bg: #F0FDFA;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --radius: 6px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg-canvas);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: var(--accent-tint);
+    color: var(--ink);
+  }
+
+  *:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: #D6D3CD;
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #A8A29E; background-clip: content-box; }
+
+  .app {
+    display: grid;
+    grid-template-rows: 52px 1fr;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  /* Top command bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    min-width: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+  }
+
+  .stats-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+    padding-left: 10px;
+    border-left: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .stats-strip b { color: var(--ink); font-weight: 600; }
+
+  .search-wrap {
+    flex: 1;
+    max-width: 480px;
+    margin-left: auto;
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    color: var(--ink-muted);
+    pointer-events: none;
+    display: flex;
+  }
+
+  .search-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 60px 0 32px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--bg-canvas);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 13px;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .search-input::placeholder { color: var(--ink-muted); }
+  .search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; display: none; }
+  .search-input:focus {
+    background: var(--bg-panel);
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .search-kbd {
+    position: absolute;
+    right: 8px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .kbd-chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--ink-muted);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 5px;
+    line-height: 18px;
+  }
+
+  .clear-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    cursor: pointer;
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 12px;
+    display: none;
+  }
+  .clear-btn:hover { background: var(--bg-subtle); color: var(--ink); }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  select.ctrl-select, button.ctrl-btn {
+    height: 32px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 12px;
+    padding: 0 10px;
+    cursor: pointer;
+  }
+
+  button.ctrl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+  button.ctrl-btn:hover { background: var(--bg-hover); }
+  button.ctrl-btn:disabled { opacity: 0.55; cursor: default; }
+
+  button.ctrl-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.ctrl-btn.primary:hover { background: var(--accent-hover); }
+
+  /* 3-pane workbench */
+  .workbench {
+    display: grid;
+    grid-template-columns: 310px minmax(360px, 1.05fr) minmax(380px, 1.15fr);
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border);
+  }
+  .pane:last-child { border-right: none; }
+
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-canvas);
+    min-height: 41px;
+  }
+
+  .pane-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pane-meta {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .pane-body {
+    flex: 1;
+    overflow-y: auto;
+    min-height: 0;
+  }
+
+  /* Left rail: Thread list & Search hits */
+  .list-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
+    padding: 10px 14px;
+    cursor: pointer;
+    color: inherit;
+    font-family: inherit;
+    transition: background 90ms ease;
+  }
+  .list-item:hover { background: var(--bg-hover); }
+  .list-item.active {
+    background: var(--bg-selected);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .item-id {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .item-time {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .item-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+  .pill-agent { background: var(--bg-subtle); color: var(--ink-secondary); border: 1px solid var(--border); }
+  .pill-err { background: var(--err-bg); color: var(--err); border: 1px solid var(--err-border); }
+  .pill-warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
+  .pill-ok { background: var(--bg-selected); color: var(--accent); border: 1px solid var(--accent-border); }
+  .pill-llm { background: var(--llm-bg); color: var(--llm); }
+  .pill-tool { background: var(--tool-bg); color: var(--tool); }
+  .pill-note { background: var(--note-bg); color: var(--note); }
+
+  .agent-tally-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+
+  .tally-chip {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .tally-chip b { color: var(--accent); }
+
+  .hit-snippet {
+    margin-top: 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--ink-secondary);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px 7px;
+    word-break: break-word;
+  }
+
+  mark {
+    background: #FEF08A;
+    color: var(--ink);
+    padding: 0 2px;
+    border-radius: 2px;
+  }
+
+  /* Center pane: Span tree + timeline waterfall */
+  .thread-summary {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
+  }
+  .thread-summary-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .thread-heading {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    margin: 0;
+  }
+  .thread-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .thread-metrics b { color: var(--ink); font-weight: 600; }
+
+  .turn-divider {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 14px;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .turn-trace-id {
+    font-family: var(--mono);
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .span-row {
+    display: grid;
+    grid-template-columns: minmax(190px, 1.35fr) minmax(110px, 0.85fr) 64px;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    border: none;
+    border-bottom: 1px solid #F1EFEA;
+    background: var(--bg-panel);
+    padding: 7px 14px;
+    cursor: pointer;
+    text-align: left;
+    color: inherit;
+    font-family: inherit;
+    transition: background 80ms ease;
+  }
+  .span-row:hover { background: var(--bg-hover); }
+  .span-row.active {
+    background: var(--bg-selected);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .span-tree-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .tree-indent {
+    display: inline-flex;
+    flex-shrink: 0;
+    height: 18px;
+  }
+  .tree-guide {
+    width: 14px;
+    border-left: 1px solid var(--border-strong);
+    margin-left: 4px;
+  }
+
+  .span-name {
+    font-weight: 500;
+    font-size: 12.5px;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .span-name.err { color: var(--err); }
+
+  .waterfall-track {
+    position: relative;
+    height: 10px;
+    background: var(--bg-subtle);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .waterfall-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 3px;
+    border-radius: 3px;
+    background: var(--accent);
+  }
+  .waterfall-bar.llm { background: #2563EB; }
+  .waterfall-bar.tool { background: #7C3AED; }
+  .waterfall-bar.err { background: var(--err); }
+  .waterfall-bar.warn { background: var(--warn); }
+
+  .span-dur {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Right pane: Span Inspector */
+  .inspector-head {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .inspector-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .inspector-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 14px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .meta-k { color: var(--ink-muted); margin-right: 5px; }
+  .meta-v { font-family: var(--mono); font-size: 11.5px; color: var(--ink); word-break: break-all; }
+
+  .tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-canvas);
+  }
+  .tab-list { display: flex; gap: 2px; }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    padding: 9px 11px;
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .tab-btn:hover { color: var(--ink); }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+  .tab-size {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 0 4px;
+  }
+
+  .payload-wrap {
+    padding: 14px 16px;
+    flex: 1;
+    overflow-y: auto;
+  }
+  .payload-pre {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+
+  .empty-state {
+    padding: 36px 24px;
+    max-width: 560px;
+    margin: 0 auto;
+    color: var(--ink-secondary);
+  }
+  .empty-state h2 {
+    margin: 0 0 8px 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .empty-state p { margin: 0 0 14px 0; line-height: 1.55; }
+  .code-snippet {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    overflow-x: auto;
+    color: var(--ink);
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    background: var(--ink);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: var(--radius);
+    font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+    transition: opacity 140ms ease, transform 140ms ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 1120px) {
+    .workbench { grid-template-columns: 270px 1fr; }
+    .pane-inspector { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+      </span>
+      Kura
+    </div>
+    <div class="stats-strip" id="statsStrip">
+      <span>Loading storage stats…</span>
+    </div>
+
+    <div class="search-wrap">
+      <span class="search-icon" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      </span>
+      <input
+        id="searchInput"
+        class="search-input"
+        type="search"
+        placeholder="Search prompts, completions, tool outputs…"
+        aria-label="Full-text search across spans"
+        autocomplete="off"
+      />
+      <div class="search-kbd">
+        <button id="clearSearchBtn" class="clear-btn" type="button" title="Clear search (Esc)">Clear</button>
+        <span id="slashHint" class="kbd-chip">/</span>
+      </div>
+    </div>
+
+    <div class="controls">
+      <select id="agentFilter" class="ctrl-select" aria-label="Filter by agent">
+        <option value="">All agents</option>
+      </select>
+      <select id="statusFilter" class="ctrl-select" aria-label="Filter by status">
+        <option value="">All statuses</option>
+        <option value="error">Errors only</option>
+        <option value="ok">Healthy only</option>
+      </select>
+      <button id="compactBtn" class="ctrl-btn" type="button" title="Compact live WAL runs on S3">Compact</button>
+      <button id="refreshBtn" class="ctrl-btn primary" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- Left Rail: Threads OR Search Hits -->
+    <section class="pane" aria-label="Threads and search results">
+      <div class="pane-header">
+        <span class="pane-title" id="leftTitle">Recent Threads</span>
+        <span class="pane-meta" id="leftMeta">0</span>
+      </div>
+      <div id="agentTally" class="agent-tally-bar" style="display:none;"></div>
+      <div class="pane-body" id="leftList"></div>
+    </section>
+
+    <!-- Center Pane: Thread Waterfall & Span Tree -->
+    <section class="pane" aria-label="Span timeline">
+      <div class="pane-header">
+        <span class="pane-title" id="centerTitle">Span Timeline</span>
+        <span class="pane-meta" id="centerMeta">j / k to step</span>
+      </div>
+      <div id="threadSummary"></div>
+      <div class="pane-body" id="spanTree"></div>
+    </section>
+
+    <!-- Right Pane: Span Payload & Attributes Inspector -->
+    <section class="pane pane-inspector" aria-label="Span details">
+      <div class="pane-header">
+        <span class="pane-title" id="rightTitle">Span Inspector</span>
+        <button id="copyPayloadBtn" class="ctrl-btn" type="button" style="height:24px;padding:0 8px;font-size:11px;display:none;">Copy text</button>
+      </div>
+      <div id="inspectorHead"></div>
+      <div id="inspectorTabs" class="tabs" style="display:none;">
+        <div class="tab-list" role="tablist">
+          <button class="tab-btn active" data-tab="prompt" role="tab">Prompt <span class="tab-size" id="szPrompt">0</span></button>
+          <button class="tab-btn" data-tab="completion" role="tab">Completion <span class="tab-size" id="szCompletion">0</span></button>
+          <button class="tab-btn" data-tab="tool_io_text" role="tab">Tool I/O <span class="tab-size" id="szTool">0</span></button>
+          <button class="tab-btn" data-tab="attributes_json" role="tab">Attributes <span class="tab-size" id="szAttrs">0</span></button>
+        </div>
+      </div>
+      <div class="payload-wrap" id="payloadWrap"></div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+const state = {
+  stats: null,
+  threads: [],
+  searchQuery: "",
+  searchResp: null,
+  selectedThreadId: null,
+  spans: [],
+  orderedSpans: [],
+  selectedSpanId: null,
+  activeTab: "prompt",
+  knownAgents: new Set(),
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function highlightHtml(text, needle) {
+  const safe = escHtml(text ?? "");
+  if (!needle) return safe;
+  const escapedNeedle = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(${escapedNeedle})`, "gi");
+  return safe.replace(re, "<mark>$1</mark>");
+}
+
+function plural(n, word) {
+  return `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function fmtBytes(n) {
+  if (!n || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fmtMs(ms) {
+  if (ms < 0) return "0 ms";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${(ms / 60_000).toFixed(1)} m`;
+}
+
+function fmtTimestamp(ms) {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  return d.toISOString().replace("T", " ").slice(5, 19);
+}
+
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => t.classList.remove("show"), 2200);
+}
+
+function parseNdjson(text) {
+  const rows = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed) rows.push(JSON.parse(trimmed));
+  }
+  return rows;
+}
+
+async function fetchStats() {
+  const r = await fetch("/v1/stats");
+  if (!r.ok) throw new Error(`stats HTTP ${r.status}`);
+  state.stats = await r.json();
+  const s = state.stats;
+  const nvme = s.disk_cache_bytes > 0 ? ` · NVMe <b>${fmtBytes(s.disk_cache_bytes)}</b>` : "";
+  $("statsStrip").innerHTML = `
+    <span><b>${s.total_rows.toLocaleString()}</b> spans</span>
+    <span><b>${s.compacted_runs}</b> compacted / <b>${s.wal_runs}</b> WAL</span>
+    <span>S3 <b>${fmtBytes(s.total_object_bytes)}</b></span>
+    <span>RAM <b>${fmtBytes(s.cache_weighted_bytes)}</b>${nvme}</span>
+  `;
+}
+
+async function fetchThreads() {
+  const agent = $("agentFilter").value;
+  const status = $("statusFilter").value;
+  const params = new URLSearchParams({ limit: "100" });
+  if (agent) params.set("agent", agent);
+  if (status) params.set("status", status);
+  const r = await fetch(`/v1/threads?${params}`);
+  if (!r.ok) throw new Error(`threads HTTP ${r.status}`);
+  state.threads = await r.json();
+  for (const t of state.threads) state.knownAgents.add(t.agent);
+  syncAgentDropdown();
+  if (!state.searchQuery) {
+    renderThreadList();
+  }
+  if (!state.selectedThreadId && state.threads.length > 0) {
+    await selectThread(state.threads[0].thread_id);
+  } else if (state.threads.length === 0 && !state.searchQuery) {
+    renderEmptyOnboarding();
+  }
+}
+
+function syncAgentDropdown() {
+  const sel = $("agentFilter");
+  const cur = sel.value;
+  const sorted = Array.from(state.knownAgents).sort();
+  sel.innerHTML = `<option value="">All agents</option>` + sorted
+    .map((a) => `<option value="${escHtml(a)}"${a === cur ? " selected" : ""}>${escHtml(a)}</option>`)
+    .join("");
+}
+
+function renderEmptyOnboarding() {
+  const endpoint = `${window.location.origin}/v1/traces`;
+  $("leftList").innerHTML = `<div class="empty-state"><p>No traces ingested yet.</p></div>`;
+  $("threadSummary").innerHTML = "";
+  $("spanTree").innerHTML = `
+    <div class="empty-state">
+      <h2>Point any OpenTelemetry agent at Kura</h2>
+      <p>Kura accepts standard OTLP/protobuf (with gzip) and OTLP/JSON on <code>${escHtml(endpoint)}</code>. No Postgres or extra database required.</p>
+      <pre class="code-snippet">from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+    OTLPSpanExporter, Compression,
+)
+
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(
+    OTLPSpanExporter(endpoint="${escHtml(endpoint)}", compression=Compression.Gzip)
+))
+trace.set_tracer_provider(provider)
+tracer = trace.get_tracer("my-agent")
+
+with tracer.start_as_current_span("agent.run") as span:
+    span.set_attribute("gen_ai.conversation.id", "thread-demo-1")
+    span.set_attribute("gen_ai.agent.name", "research-agent")
+    span.set_attribute("gen_ai.prompt", "Summarize quarterly latency")</pre>
+    </div>
+  `;
+  $("inspectorHead").innerHTML = "";
+  $("inspectorTabs").style.display = "none";
+  $("copyPayloadBtn").style.display = "none";
+  $("payloadWrap").innerHTML = `<div class="empty-state"><p>Select a span to inspect its prompt, completion, tool output, and attributes.</p></div>`;
+}
+
+function renderThreadList() {
+  $("leftTitle").textContent = "Recent Threads";
+  $("leftMeta").textContent = `${state.threads.length}`;
+  $("agentTally").style.display = "none";
+
+  if (state.threads.length === 0) {
+    $("leftList").innerHTML = `<div class="empty-state"><p>No threads match the current filters.</p></div>`;
+    return;
+  }
+
+  $("leftList").innerHTML = state.threads.map((t) => {
+    const active = t.thread_id === state.selectedThreadId ? " active" : "";
+    const errPill = t.error_count > 0
+      ? `<span class="pill pill-err">${t.error_count} err</span>`
+      : `<span class="pill pill-ok">ok</span>`;
+    return `
+      <button class="list-item${active}" data-thread="${escHtml(t.thread_id)}" type="button">
+        <div class="item-top">
+          <span class="item-id">${escHtml(t.thread_id)}</span>
+          <span class="item-time">${fmtTimestamp(t.last_start_ms)}</span>
+        </div>
+        <div class="item-sub">
+          <span class="pill pill-agent">${escHtml(t.agent)}</span>
+          ${errPill}
+          <span>${plural(t.trace_count, "turn")} · ${plural(t.span_count, "span")}</span>
+        </div>
+      </button>
+    `;
+  }).join("");
+}
+
+async function runSearch(query) {
+  state.searchQuery = query.trim();
+  $("clearSearchBtn").style.display = state.searchQuery ? "inline-block" : "none";
+  $("slashHint").style.display = state.searchQuery ? "none" : "inline-block";
+
+  if (!state.searchQuery) {
+    state.searchResp = null;
+    renderThreadList();
+    renderInspector();
+    return;
+  }
+
+  $("leftTitle").textContent = "Search Hits";
+  $("leftMeta").textContent = "Searching…";
+  const t0 = performance.now();
+  const r = await fetch(`/v1/search/spans?q=${encodeURIComponent(state.searchQuery)}&limit=60`);
+  if (!r.ok) {
+    $("leftList").innerHTML = `<div class="empty-state"><p>Search failed (HTTP ${r.status}).</p></div>`;
+    return;
+  }
+  const resp = await r.json();
+  const dt = (performance.now() - t0).toFixed(1);
+  state.searchResp = resp;
+  $("leftMeta").textContent = `${resp.total_matches.toLocaleString()} match${resp.total_matches === 1 ? "" : "es"} · ${dt} ms`;
+
+  if (resp.by_agent.length > 0) {
+    $("agentTally").style.display = "flex";
+    $("agentTally").innerHTML = resp.by_agent
+      .map((a) => `<span class="tally-chip">${escHtml(a.agent)} <b>${a.match_count.toLocaleString()}</b></span>`)
+      .join("");
+  } else {
+    $("agentTally").style.display = "none";
+  }
+
+  if (resp.hits.length === 0) {
+    $("leftList").innerHTML = `<div class="empty-state"><p>No spans contain <code>${escHtml(state.searchQuery)}</code>.</p></div>`;
+    return;
+  }
+
+  $("leftList").innerHTML = resp.hits.map((h) => {
+    const active = h.span_id === state.selectedSpanId ? " active" : "";
+    const statusPill = h.status !== "ok"
+      ? `<span class="pill pill-err">${escHtml(h.status)}</span>`
+      : "";
+    return `
+      <button class="list-item${active}" data-hit-thread="${escHtml(h.thread_id)}" data-hit-span="${escHtml(h.span_id)}" data-hit-field="${escHtml(h.matched_field)}" type="button">
+        <div class="item-top">
+          <span class="item-id">${escHtml(h.name)}</span>
+          <span class="item-time">${fmtTimestamp(h.start_time_ms)}</span>
+        </div>
+        <div class="item-sub">
+          <span class="pill pill-agent">${escHtml(h.agent)}</span>
+          ${statusPill}
+          <span>${escHtml(h.thread_id)} · turn ${h.turn_index} · ${escHtml(h.matched_field)}</span>
+        </div>
+        <div class="hit-snippet">${highlightHtml(h.snippet, state.searchQuery)}</div>
+      </button>
+    `;
+  }).join("");
+}
+
+async function selectThread(threadId, targetSpanId = null, targetField = null) {
+  state.selectedThreadId = threadId;
+  if (!state.searchQuery) renderThreadList();
+
+  $("centerTitle").textContent = threadId;
+  $("spanTree").innerHTML = `<div class="empty-state"><p>Loading thread spans…</p></div>`;
+  const t0 = performance.now();
+  const r = await fetch(`/v1/threads/${encodeURIComponent(threadId)}?detail=true`);
+  if (!r.ok) {
+    $("spanTree").innerHTML = `<div class="empty-state"><p>Could not load thread (HTTP ${r.status}).</p></div>`;
+    return;
+  }
+  const spans = parseNdjson(await r.text());
+  const dt = (performance.now() - t0).toFixed(1);
+  state.spans = spans;
+  $("centerMeta").textContent = `${spans.length} spans · ${dt} ms`;
+
+  buildSpanTreeAndRender();
+
+  if (targetSpanId && spans.some((s) => s.span_id === targetSpanId)) {
+    if (targetField) state.activeTab = targetField;
+    selectSpan(targetSpanId, true);
+  } else if (state.orderedSpans.length > 0) {
+    selectSpan(state.orderedSpans[0].span.span_id, false);
+  }
+}
+
+function buildSpanTreeAndRender() {
+  const spans = state.spans;
+  if (spans.length === 0) {
+    $("threadSummary").innerHTML = "";
+    $("spanTree").innerHTML = `<div class="empty-state"><p>No spans in this thread.</p></div>`;
+    state.orderedSpans = [];
+    return;
+  }
+
+  // Group spans by (turn_index, trace_id) in chronological order
+  const groups = new Map();
+  let totalIn = 0, totalOut = 0, totalCost = 0, errCount = 0;
+  let minStart = Infinity, maxEnd = 0;
+  for (const s of spans) {
+    totalIn += s.input_tokens || 0;
+    totalOut += s.output_tokens || 0;
+    totalCost += s.cost_usd || 0;
+    if (s.status !== "ok") errCount++;
+    if (s.start_time_ms < minStart) minStart = s.start_time_ms;
+    if (s.end_time_ms > maxEnd) maxEnd = s.end_time_ms;
+
+    const gKey = `${s.turn_index}:${s.trace_id}`;
+    if (!groups.has(gKey)) {
+      groups.set(gKey, { turn: s.turn_index, traceId: s.trace_id, spans: [] });
+    }
+    groups.get(gKey).spans.push(s);
+  }
+
+  const firstAgent = spans[0].agent;
+  $("threadSummary").innerHTML = `
+    <div class="thread-summary">
+      <div class="thread-summary-head">
+        <h1 class="thread-heading">${escHtml(state.selectedThreadId)}</h1>
+        <span class="pill ${errCount > 0 ? "pill-err" : "pill-ok"}">${errCount > 0 ? `${errCount} error span${errCount > 1 ? "s" : ""}` : "all ok"}</span>
+      </div>
+      <div class="thread-metrics">
+        <span>Agent <b>${escHtml(firstAgent)}</b></span>
+        <span>Turns <b>${groups.size}</b></span>
+        <span>Spans <b>${spans.length}</b></span>
+        <span>Tokens <b>${totalIn.toLocaleString()} → ${totalOut.toLocaleString()}</b></span>
+        <span>Cost <b>$${totalCost.toFixed(4)}</b></span>
+        <span>Span window <b>${fmtMs(Math.max(0, maxEnd - minStart))}</b></span>
+      </div>
+    </div>
+  `;
+
+  const ordered = [];
+  let html = "";
+  for (const grp of groups.values()) {
+    const byId = new Map(grp.spans.map((s) => [s.span_id, s]));
+    const children = new Map();
+    const roots = [];
+    for (const s of grp.spans) {
+      if (s.parent_span_id && byId.has(s.parent_span_id)) {
+        if (!children.has(s.parent_span_id)) children.set(s.parent_span_id, []);
+        children.get(s.parent_span_id).push(s);
+      } else {
+        roots.push(s);
+      }
+    }
+    const sortByTime = (arr) => arr.sort((a, b) => a.start_time_ms - b.start_time_ms || a.span_id.localeCompare(b.span_id));
+    sortByTime(roots);
+    for (const arr of children.values()) sortByTime(arr);
+
+    // Compute core trace window (exclude 1h+ late annotations from crushing the waterfall bars)
+    const rootStart = roots.length > 0 ? roots[0].start_time_ms : grp.spans[0].start_time_ms;
+    let coreMaxEnd = rootStart + 1;
+    for (const s of grp.spans) {
+      if (s.start_time_ms - rootStart < 3_600_000 && s.end_time_ms > coreMaxEnd) {
+        coreMaxEnd = s.end_time_ms;
+      }
+    }
+    const coreDur = Math.max(1, coreMaxEnd - rootStart);
+
+    html += `
+      <div class="turn-divider">
+        <span>Turn ${grp.turn} · ${grp.spans.length} spans</span>
+        <span class="turn-trace-id">${escHtml(grp.traceId)}</span>
+      </div>
+    `;
+
+    const walk = (span, depth) => {
+      ordered.push({ span, depth });
+      const dur = Math.max(0, span.end_time_ms - span.start_time_ms);
+      const offsetMs = span.start_time_ms - rootStart;
+      const isLate = offsetMs >= 3_600_000;
+      const leftPct = isLate ? 94 : Math.min(96, Math.max(0, (offsetMs / coreDur) * 100));
+      const widthPct = isLate ? 6 : Math.min(100 - leftPct, Math.max(1.5, (dur / coreDur) * 100));
+
+      const typePillCls =
+        span.span_type === "llm" ? "pill-llm"
+        : span.span_type === "tool" ? "pill-tool"
+        : span.span_type === "annotation" ? "pill-note"
+        : "pill-agent";
+
+      const barCls =
+        span.status === "error" ? "err"
+        : span.status === "timeout" ? "warn"
+        : span.span_type === "llm" ? "llm"
+        : span.span_type === "tool" ? "tool"
+        : "";
+
+      const guides = `<span class="tree-guide"></span>`.repeat(Math.min(depth, 6));
+      const lateBadge = isLate
+        ? `<span class="pill pill-warn">+${(offsetMs / 3_600_000).toFixed(1)}h late</span>`
+        : "";
+
+      html += `
+        <button class="span-row" data-span="${escHtml(span.span_id)}" type="button">
+          <div class="span-tree-cell">
+            ${depth > 0 ? `<span class="tree-indent">${guides}</span>` : ""}
+            <span class="pill ${typePillCls}">${escHtml(span.span_type)}</span>
+            <span class="span-name${span.status !== "ok" ? " err" : ""}">${escHtml(span.name)}</span>
+            ${lateBadge}
+          </div>
+          <div class="waterfall-track" title="${fmtMs(dur)}">
+            <div class="waterfall-bar ${barCls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%"></div>
+          </div>
+          <span class="span-dur">${fmtMs(dur)}</span>
+        </button>
+      `;
+
+      for (const ch of children.get(span.span_id) || []) {
+        walk(ch, depth + 1);
+      }
+    };
+
+    for (const r of roots) walk(r, 0);
+  }
+
+  state.orderedSpans = ordered;
+  $("spanTree").innerHTML = html;
+}
+
+function selectSpan(spanId, scrollIntoView = false) {
+  state.selectedSpanId = spanId;
+  for (const el of $("spanTree").querySelectorAll(".span-row")) {
+    const isSel = el.dataset.span === spanId;
+    el.classList.toggle("active", isSel);
+    if (isSel && scrollIntoView) {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }
+  const span = state.spans.find((s) => s.span_id === spanId);
+  if (span && (!span[state.activeTab] || state.activeTab === "attributes_json")) {
+    // Prefer the span's primary content tab when stepping from an agent span into an LLM/tool span
+    if (span.prompt) state.activeTab = "prompt";
+    else if (span.completion) state.activeTab = "completion";
+    else if (span.tool_io_text) state.activeTab = "tool_io_text";
+    else state.activeTab = "attributes_json";
+  }
+  renderInspector();
+}
+
+function renderInspector() {
+  const span = state.spans.find((s) => s.span_id === state.selectedSpanId);
+  if (!span) {
+    $("inspectorHead").innerHTML = "";
+    $("inspectorTabs").style.display = "none";
+    $("copyPayloadBtn").style.display = "none";
+    $("payloadWrap").innerHTML = `<div class="empty-state"><p>Select a span from the timeline to inspect its payloads and attributes.</p></div>`;
+    return;
+  }
+
+  const dur = Math.max(0, span.end_time_ms - span.start_time_ms);
+  const statusPill = span.status === "ok"
+    ? `<span class="pill pill-ok">ok</span>`
+    : `<span class="pill pill-err">${escHtml(span.status)}</span>`;
+
+  $("rightTitle").textContent = `Span · ${span.span_type}`;
+  $("inspectorHead").innerHTML = `
+    <div class="inspector-head">
+      <div class="inspector-title-row">
+        <h2 class="inspector-title">${escHtml(span.name)}</h2>
+        ${statusPill}
+      </div>
+      <div class="meta-grid">
+        <div><span class="meta-k">Duration</span><span class="meta-v">${fmtMs(dur)}</span></div>
+        <div><span class="meta-k">Started</span><span class="meta-v">${fmtTimestamp(span.start_time_ms)}</span></div>
+        <div><span class="meta-k">Model</span><span class="meta-v">${escHtml(span.model || "—")}</span></div>
+        <div><span class="meta-k">Tool</span><span class="meta-v">${escHtml(span.tool_name || "—")}</span></div>
+        <div><span class="meta-k">Tokens</span><span class="meta-v">${(span.input_tokens || 0).toLocaleString()} → ${(span.output_tokens || 0).toLocaleString()}</span></div>
+        <div><span class="meta-k">Cost</span><span class="meta-v">$${(span.cost_usd || 0).toFixed(5)}</span></div>
+        <div><span class="meta-k">Trace ID</span><span class="meta-v">${escHtml(span.trace_id)}</span></div>
+        <div><span class="meta-k">Span ID</span><span class="meta-v">${escHtml(span.span_id)}</span></div>
+      </div>
+    </div>
+  `;
+
+  $("inspectorTabs").style.display = "flex";
+  $("copyPayloadBtn").style.display = "inline-flex";
+  $("szPrompt").textContent = fmtBytes((span.prompt || "").length);
+  $("szCompletion").textContent = fmtBytes((span.completion || "").length);
+  $("szTool").textContent = fmtBytes((span.tool_io_text || "").length);
+  $("szAttrs").textContent = fmtBytes((span.attributes_json || "").length);
+
+  for (const btn of $("inspectorTabs").querySelectorAll(".tab-btn")) {
+    btn.classList.toggle("active", btn.dataset.tab === state.activeTab);
+  }
+
+  let rawText = span[state.activeTab] || "";
+  if (state.activeTab === "attributes_json" && rawText) {
+    try {
+      rawText = JSON.stringify(JSON.parse(rawText), null, 2);
+    } catch {}
+  }
+
+  if (!rawText) {
+    $("payloadWrap").innerHTML = `<div class="empty-state"><p>No ${escHtml(state.activeTab.replace(/_/g, " "))} recorded on this span.</p></div>`;
+  } else {
+    const displayText = rawText.length > 200_000
+      ? rawText.slice(0, 200_000) + `\n\n… truncated in browser (${fmtBytes(rawText.length)} total; use Copy text for full content)`
+      : rawText;
+    $("payloadWrap").innerHTML = `<pre class="payload-pre">${highlightHtml(displayText, state.searchQuery)}</pre>`;
+  }
+}
+
+// Event bindings
+$("leftList").addEventListener("click", (e) => {
+  const item = e.target.closest(".list-item");
+  if (!item) return;
+  if (item.dataset.thread) {
+    selectThread(item.dataset.thread);
+  } else if (item.dataset.hitThread) {
+    selectThread(item.dataset.hitThread, item.dataset.hitSpan, item.dataset.hitField);
+  }
+});
+
+$("spanTree").addEventListener("click", (e) => {
+  const row = e.target.closest(".span-row");
+  if (!row) return;
+  selectSpan(row.dataset.span, false);
+});
+
+$("inspectorTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tab-btn");
+  if (!btn) return;
+  state.activeTab = btn.dataset.tab;
+  renderInspector();
+});
+
+$("copyPayloadBtn").addEventListener("click", async () => {
+  const span = state.spans.find((s) => s.span_id === state.selectedSpanId);
+  if (!span) return;
+  let text = span[state.activeTab] || "";
+  if (state.activeTab === "attributes_json" && text) {
+    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+  }
+  await navigator.clipboard.writeText(text);
+  showToast(`Copied ${fmtBytes(text.length)} to clipboard`);
+});
+
+let searchTimer = null;
+$("searchInput").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  const q = e.target.value;
+  searchTimer = setTimeout(() => runSearch(q), 180);
+});
+
+$("clearSearchBtn").addEventListener("click", () => {
+  $("searchInput").value = "";
+  runSearch("");
+});
+
+$("agentFilter").addEventListener("change", () => fetchThreads());
+$("statusFilter").addEventListener("change", () => fetchThreads());
+
+$("refreshBtn").addEventListener("click", async () => {
+  await Promise.all([fetchStats(), fetchThreads()]);
+  if (state.selectedThreadId) await selectThread(state.selectedThreadId, state.selectedSpanId);
+  showToast("Refreshed from S3 snapshot");
+});
+
+$("compactBtn").addEventListener("click", async () => {
+  const btn = $("compactBtn");
+  btn.disabled = true;
+  btn.textContent = "Compacting…";
+  try {
+    const r = await fetch("/v1/compact", { method: "POST" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const rep = await r.json();
+    await Promise.all([fetchStats(), fetchThreads()]);
+    showToast(`Compacted ${rep.rows_compacted.toLocaleString()} spans into ${rep.output_runs} run(s) in ${rep.elapsed_ms} ms`);
+  } catch (err) {
+    showToast(`Compaction failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Compact";
+  }
+});
+
+// Keyboard navigation: `/` to search, `Esc` to clear, `j`/`k` or arrows to step spans
+document.addEventListener("keydown", (e) => {
+  const inInput = document.activeElement && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (e.key === "/" && !inInput) {
+    e.preventDefault();
+    $("searchInput").focus();
+    return;
+  }
+  if (e.key === "Escape" && state.searchQuery) {
+    $("searchInput").value = "";
+    $("searchInput").blur();
+    runSearch("");
+    return;
+  }
+  if (!inInput && state.orderedSpans.length > 0 && (e.key === "j" || e.key === "ArrowDown" || e.key === "k" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    const idx = state.orderedSpans.findIndex((o) => o.span.span_id === state.selectedSpanId);
+    const delta = (e.key === "j" || e.key === "ArrowDown") ? 1 : -1;
+    const next = Math.max(0, Math.min(state.orderedSpans.length - 1, (idx < 0 ? 0 : idx) + delta));
+    selectSpan(state.orderedSpans[next].span.span_id, true);
+  }
+});
+
+// Boot
+Promise.all([fetchStats(), fetchThreads()]).catch((err) => {
+  $("statsStrip").textContent = `Error connecting to Kura: ${err.message}`;
+});
+</script>
+</body>
+</html>

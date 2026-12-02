@@ -92,6 +92,14 @@ cargo build --release
   --disk-cache-mb 2048
 ```
 
+Send real gzipped OpenTelemetry traces from Python (`opentelemetry-sdk`):
+
+```bash
+uv run examples/otel_agent_demo.py --endpoint http://127.0.0.1:8080/v1/traces
+```
+
+Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI semantic conventions & span events, and both ULID and 32-char hex trace IDs. Query over HTTP (`/v1/threads`, `/v1/traces/{id}`, `/v1/search/spans?q=...`) or open `http://127.0.0.1:8080/` for the built-in zero-dependency debug explorer.
+
 ### Reproduce the benchmarks
 
 ```bash

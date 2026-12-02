@@ -2,7 +2,9 @@
 //! Wire structs never leave this module; everything parses into validated `SpanBatch`.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 
+use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoAnyVal;
 use prost::Message;
@@ -10,6 +12,44 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::model::{KuraError, Result, Span, SpanBatch, SpanId, ThreadId, TraceId};
+
+/// Safely decompress an optional HTTP `Content-Encoding` (`gzip`, `zstd`, or `identity`)
+/// with a strict output byte ceiling to defend against decompression bombs.
+pub fn decompress_http_body(body: &[u8], content_encoding: Option<&str>, max_bytes: usize) -> Result<Vec<u8>> {
+    let enc = content_encoding
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if enc.is_empty() || enc == "identity" {
+        return Ok(body.to_vec());
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    match enc.as_str() {
+        "gzip" | "x-gzip" => {
+            let mut dec = GzDecoder::new(body).take(limit);
+            dec.read_to_end(&mut out)
+                .map_err(|e| KuraError::InvalidInput(format!("gzip decode failed: {e}")))?;
+        }
+        "zstd" => {
+            let dec = zstd::stream::read::Decoder::new(body)
+                .map_err(|e| KuraError::InvalidInput(format!("zstd decoder init failed: {e}")))?;
+            dec.take(limit)
+                .read_to_end(&mut out)
+                .map_err(|e| KuraError::InvalidInput(format!("zstd decode failed: {e}")))?;
+        }
+        other => {
+            return Err(KuraError::InvalidInput(format!(
+                "unsupported Content-Encoding '{other}'"
+            )));
+        }
+    }
+    if out.len() > max_bytes {
+        return Err(KuraError::InvalidInput(format!(
+            "decompressed body exceeds {max_bytes} byte limit"
+        )));
+    }
+    Ok(out)
+}
 
 /// Shared extracted GenAI & agent attributes from a single canonical mapping table.
 #[derive(Default)]
@@ -31,6 +71,27 @@ struct MappedAttrs {
     raw_map: Map<String, Value>,
 }
 
+fn value_as_text(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(_) | Value::Object(_) => serde_json::to_string(val).ok(),
+        _ => None,
+    }
+}
+
+fn append_text(slot: &mut Option<String>, piece: String) {
+    if piece.is_empty() {
+        return;
+    }
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push('\n');
+            existing.push_str(&piece);
+        }
+        _ => *slot = Some(piece),
+    }
+}
+
 impl MappedAttrs {
     fn insert_kv(&mut self, key: &str, val: Value) -> Result<()> {
         let as_str = || val.as_str().map(str::to_string);
@@ -38,45 +99,68 @@ impl MappedAttrs {
             val.as_i64()
                 .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
         };
-        let as_f64 = || val.as_f64();
+        let as_f64 = || {
+            val.as_f64()
+                .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
+        };
 
         match key {
-            "gen_ai.system" | "provider" => {
+            "gen_ai.provider.name" | "gen_ai.system" | "llm.provider" | "provider" => {
                 if let Some(s) = as_str() {
                     self.provider = Some(s);
                 }
             }
-            "gen_ai.request.model" | "gen_ai.response.model" | "model" => {
+            "gen_ai.request.model" | "gen_ai.response.model" | "llm.model_name" | "model" => {
                 if let Some(s) = as_str() {
                     self.model = Some(s);
                 }
             }
-            "gen_ai.tool.name" | "tool_name" | "tool.name" => {
+            "gen_ai.tool.name" | "tool_name" | "tool.name" | "openinference.tool.name" => {
                 if let Some(s) = as_str() {
                     self.tool_name = Some(s);
                 }
             }
-            "gen_ai.prompt" | "prompt" => {
-                if let Some(s) = as_str() {
+            "gen_ai.prompt"
+            | "gen_ai.input.messages"
+            | "input.value"
+            | "traceloop.entity.input"
+            | "prompt" => {
+                if let Some(s) = value_as_text(&val) {
                     self.prompt = Some(s);
                 }
             }
-            "gen_ai.completion" | "completion" => {
-                if let Some(s) = as_str() {
+            "gen_ai.completion"
+            | "gen_ai.output.messages"
+            | "output.value"
+            | "traceloop.entity.output"
+            | "completion" => {
+                if let Some(s) = value_as_text(&val) {
                     self.completion = Some(s);
                 }
             }
-            "tool_io_text" | "gen_ai.tool.io" | "gen_ai.tool.output" => {
-                if let Some(s) = as_str() {
-                    self.tool_io_text = Some(s);
+            "tool_io_text"
+            | "gen_ai.tool.io"
+            | "gen_ai.tool.output"
+            | "gen_ai.tool.call.arguments"
+            | "gen_ai.tool.call.result" => {
+                if let Some(s) = value_as_text(&val) {
+                    if key == "gen_ai.tool.call.arguments" || key == "gen_ai.tool.call.result" {
+                        let label = if key.ends_with("arguments") { "args" } else { "result" };
+                        append_text(&mut self.tool_io_text, format!("{label}: {s}"));
+                    } else {
+                        self.tool_io_text = Some(s);
+                    }
                 }
             }
-            "user.id" | "agent" | "gen_ai.agent.name" => {
+            "user.id" | "agent" | "agent.name" | "gen_ai.agent.name" => {
                 if let Some(s) = as_str() {
                     self.agent = Some(s);
                 }
             }
-            "session.id" | "thread_id" | "gen_ai.conversation.id" => {
+            "session.id"
+            | "thread_id"
+            | "gen_ai.conversation.id"
+            | "openinference.session.id" => {
                 if let Some(s) = as_str() {
                     self.thread_id = Some(s);
                 }
@@ -89,9 +173,9 @@ impl MappedAttrs {
                     self.turn_index = Some(v32);
                 }
             }
-            "span_type" => {
+            "span_type" | "openinference.span.kind" => {
                 if let Some(s) = as_str() {
-                    self.span_type = Some(s);
+                    self.span_type = Some(s.to_ascii_lowercase());
                 }
             }
             "status" => {
@@ -99,21 +183,25 @@ impl MappedAttrs {
                     self.status = Some(s);
                 }
             }
-            "gen_ai.usage.prompt_tokens" | "gen_ai.usage.input_tokens" => {
+            "gen_ai.usage.prompt_tokens"
+            | "gen_ai.usage.input_tokens"
+            | "llm.token_count.prompt" => {
                 if let Some(v) = as_i64() {
                     self.input_tokens = i32::try_from(v).map_err(|_| {
                         KuraError::InvalidInput(format!("input_tokens out of i32 range: {v}"))
                     })?;
                 }
             }
-            "gen_ai.usage.completion_tokens" | "gen_ai.usage.output_tokens" => {
+            "gen_ai.usage.completion_tokens"
+            | "gen_ai.usage.output_tokens"
+            | "llm.token_count.completion" => {
                 if let Some(v) = as_i64() {
                     self.output_tokens = i32::try_from(v).map_err(|_| {
                         KuraError::InvalidInput(format!("output_tokens out of i32 range: {v}"))
                     })?;
                 }
             }
-            "gen_ai.usage.cost_usd" | "cost_usd" => {
+            "gen_ai.usage.cost_usd" | "gen_ai.cost.usd" | "cost_usd" => {
                 if let Some(v) = as_f64() {
                     self.cost_usd = v;
                 }
@@ -122,6 +210,33 @@ impl MappedAttrs {
         }
         self.raw_map.insert(key.to_string(), val);
         Ok(())
+    }
+
+    /// Extract OpenTelemetry GenAI span events (`gen_ai.user.message`, `gen_ai.choice`, etc.)
+    /// into `prompt`/`completion`/`tool_io_text` when top-level attributes were not supplied.
+    fn ingest_event(&mut self, event_name: &str, attrs: &[(String, Value)]) {
+        let mut content: Option<String> = None;
+        for (k, v) in attrs {
+            if k == "content" || k == "message" || k == "gen_ai.prompt" || k == "gen_ai.completion" {
+                content = value_as_text(v);
+                break;
+            }
+        }
+        let Some(text) = content else {
+            return;
+        };
+        match event_name {
+            "gen_ai.system.message" | "gen_ai.user.message" | "gen_ai.content.prompt" => {
+                append_text(&mut self.prompt, text);
+            }
+            "gen_ai.assistant.message" | "gen_ai.choice" | "gen_ai.content.completion" => {
+                append_text(&mut self.completion, text);
+            }
+            "gen_ai.tool.message" => {
+                append_text(&mut self.tool_io_text, text);
+            }
+            _ => {}
+        }
     }
 
     fn finish_span(
@@ -279,6 +394,14 @@ pub fn decode_otlp_protobuf(body: &[u8]) -> Result<SpanBatch> {
                 for kv in sp.attributes {
                     mapped.insert_kv(&kv.key, proto_any_to_json(kv.value.and_then(|v| v.value)))?;
                 }
+                for ev in sp.events {
+                    let ev_attrs: Vec<(String, Value)> = ev
+                        .attributes
+                        .into_iter()
+                        .map(|kv| (kv.key, proto_any_to_json(kv.value.and_then(|v| v.value))))
+                        .collect();
+                    mapped.ingest_event(&ev.name, &ev_attrs);
+                }
                 spans.push(mapped.finish_span(
                     trace_id,
                     span_id,
@@ -341,7 +464,17 @@ struct OtlpJsonSpan {
     #[serde(default)]
     attributes: Vec<OtlpJsonKv>,
     #[serde(default)]
+    events: Vec<OtlpJsonEvent>,
+    #[serde(default)]
     status: Option<OtlpJsonStatus>,
+}
+
+#[derive(Deserialize)]
+struct OtlpJsonEvent {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    attributes: Vec<OtlpJsonKv>,
 }
 
 #[derive(Deserialize)]
@@ -490,6 +623,14 @@ pub fn decode_otlp_json(body: &[u8]) -> Result<SpanBatch> {
                 let mut mapped = MappedAttrs::default();
                 for kv in sp.attributes {
                     mapped.insert_kv(&kv.key, otlp_json_val(&kv.value))?;
+                }
+                for ev in sp.events {
+                    let ev_attrs: Vec<(String, Value)> = ev
+                        .attributes
+                        .into_iter()
+                        .map(|kv| (kv.key, otlp_json_val(&kv.value)))
+                        .collect();
+                    mapped.ingest_event(&ev.name, &ev_attrs);
                 }
                 spans.push(mapped.finish_span(
                     trace_id,

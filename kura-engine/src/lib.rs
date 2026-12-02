@@ -18,8 +18,10 @@ mod wire;
 
 pub use engine::{CompactReport, Config, EngineStats, Kura};
 pub use model::{
-    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanBatch,
-    SpanId, ThreadId, TraceId, TraceSpan,
+    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, SearchSpanHit,
+    SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 pub use store::S3Config;
-pub use wire::{decode_json_batch, decode_otlp_json, decode_otlp_protobuf};
+pub use wire::{
+    decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
+};

@@ -204,11 +204,16 @@ impl FtsIndex {
             .collect()
     }
 
-    /// Exact substring match count grouped by agent for empty or ASCII alphanumeric needle <= 64 B.
+    /// Exact substring match returning both the matched row bitmap and per-agent counts.
     /// Returns `None` if the needle requires fallback projected scanning.
-    pub(crate) fn count_by_agent(&self, needle: &str) -> Option<Vec<AgentCount>> {
+    pub(crate) fn match_rows_and_counts(
+        &self,
+        needle: &str,
+    ) -> Option<(RoaringBitmap, Vec<AgentCount>)> {
         if needle.is_empty() {
-            return Some(self.count_all_by_agent());
+            let mut all = RoaringBitmap::new();
+            all.insert_range(0..(self.row_agents.len() as u32));
+            return Some((all, self.count_all_by_agent()));
         }
         if !can_use_fast_fts(needle) {
             return None;
@@ -242,7 +247,13 @@ impl FtsIndex {
                 });
             }
         }
-        Some(out)
+        Some((matched, out))
+    }
+
+    /// Exact substring match count grouped by agent for empty or ASCII alphanumeric needle <= 64 B.
+    /// Returns `None` if the needle requires fallback projected scanning.
+    pub(crate) fn count_by_agent(&self, needle: &str) -> Option<Vec<AgentCount>> {
+        self.match_rows_and_counts(needle).map(|(_, counts)| counts)
     }
 }
 

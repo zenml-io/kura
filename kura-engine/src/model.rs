@@ -27,11 +27,38 @@ pub enum KuraError {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct TraceId(pub u128);
 
+fn parse_hex_u128(s: &str, expected_bytes: usize) -> Option<u128> {
+    if s.len() != expected_bytes * 2 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut val = 0u128;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u128,
+            b'a'..=b'f' => (b - b'a' + 10) as u128,
+            b'A'..=b'F' => (b - b'A' + 10) as u128,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
 impl TraceId {
+    /// Accepts either a 26-char Crockford Base32 ULID or a standard 32-char OTel hex trace ID.
     pub fn parse(s: &str) -> Result<Self> {
-        let u = Ulid::from_string(s)
-            .map_err(|e| KuraError::InvalidInput(format!("invalid trace_id ULID '{s}': {e}")))?;
-        Ok(Self(u.0))
+        if let Ok(u) = Ulid::from_string(s) {
+            return Ok(Self(u.0));
+        }
+        if let Some(val) = parse_hex_u128(s, 16) {
+            if val != 0 {
+                return Ok(Self(val));
+            }
+        }
+        Err(KuraError::InvalidInput(format!(
+            "invalid trace_id '{s}' (expected 26-char ULID or 32-char hex)"
+        )))
     }
 
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
@@ -48,10 +75,19 @@ impl TraceId {
 pub struct SpanId(pub u128);
 
 impl SpanId {
+    /// Accepts either a 26-char Crockford Base32 ULID or a standard 16-char OTel hex span ID.
     pub fn parse(s: &str) -> Result<Self> {
-        let u = Ulid::from_string(s)
-            .map_err(|e| KuraError::InvalidInput(format!("invalid span_id ULID '{s}': {e}")))?;
-        Ok(Self(u.0))
+        if let Ok(u) = Ulid::from_string(s) {
+            return Ok(Self(u.0));
+        }
+        if let Some(val) = parse_hex_u128(s, 8) {
+            if val != 0 {
+                return Ok(Self(val));
+            }
+        }
+        Err(KuraError::InvalidInput(format!(
+            "invalid span_id '{s}' (expected 26-char ULID or 16-char hex)"
+        )))
     }
 
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
@@ -176,6 +212,45 @@ pub struct TraceSpan {
 pub struct AgentCount {
     pub agent: String,
     pub match_count: u64,
+}
+
+/// Summary row for listing recent conversation threads (`GET /v1/threads`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub agent: String,
+    pub root_trace_id: String,
+    pub trace_count: u32,
+    pub span_count: u32,
+    pub error_count: u32,
+    pub first_start_ms: i64,
+    pub last_start_ms: i64,
+}
+
+/// Matching span hit with centered text snippet (`GET /v1/search/spans`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SearchSpanHit {
+    pub trace_id: String,
+    pub span_id: String,
+    pub thread_id: String,
+    pub turn_index: i32,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub status: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub matched_field: String,
+    pub snippet: String,
+}
+
+/// Response for `GET /v1/search/spans?q=...`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SearchSpansResponse {
+    pub query: String,
+    pub total_matches: u64,
+    pub by_agent: Vec<AgentCount>,
+    pub hits: Vec<SearchSpanHit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

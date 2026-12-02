@@ -10,11 +10,13 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::catalog::{Catalog, WalPublishError, WalPublishResult};
 use crate::model::{
-    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanBatch,
-    ThreadId, TraceId, TraceSpan,
+    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, SearchSpansResponse,
+    Span, SpanBatch, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::query::{
-    execute_filter_query, execute_fts_count_by_agent, execute_thread_query, execute_trace_query,
+    execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
+    execute_list_threads, execute_thread_detail_query, execute_thread_query,
+    execute_trace_detail_query, execute_trace_query,
 };
 use crate::run::{
     admit_built_run_to_cache, build_run, read_all_run_spans_uncached, RunKind, RunRef,
@@ -347,6 +349,31 @@ impl Kura {
     pub async fn query_fts_count_by_agent(&self, needle: &str) -> Result<Vec<AgentCount>> {
         let snap = self.catalog.pin();
         execute_fts_count_by_agent(&self.io, &snap, needle).await
+    }
+
+    pub async fn query_trace_detail(&self, trace_id: TraceId) -> Result<Vec<Span>> {
+        let snap = self.catalog.pin();
+        execute_trace_detail_query(&self.io, &snap, trace_id).await
+    }
+
+    pub async fn query_thread_detail(&self, thread_id: &ThreadId) -> Result<Vec<Span>> {
+        let snap = self.catalog.pin();
+        execute_thread_detail_query(&self.io, &snap, thread_id).await
+    }
+
+    pub async fn list_threads(
+        &self,
+        limit: usize,
+        agent_filter: Option<&str>,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ThreadSummary>> {
+        let snap = self.catalog.pin();
+        execute_list_threads(&self.io, &snap, limit, agent_filter, status_filter).await
+    }
+
+    pub async fn search_spans(&self, needle: &str, limit: usize) -> Result<SearchSpansResponse> {
+        let snap = self.catalog.pin();
+        execute_fts_search_spans(&self.io, &snap, needle, limit).await
     }
 
     pub fn stats(&self) -> EngineStats {
@@ -889,5 +916,117 @@ mod tests {
         let gets_used = engine.io.s3_range_gets() - before_gets;
         // 1 GET for routes + 1 GET for row group in the 1 matching run = 2 GETs (not 4+!)
         assert_eq!(gets_used, 2, "bloom filter should prune overlapping non-matching runs");
+    }
+
+    #[tokio::test]
+    async fn list_threads_search_spans_hex_ids_gzip_and_genai_events() {
+        use crate::wire::{decode_otlp_protobuf, decompress_http_body};
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{any_value::Value as ProtoVal, AnyValue, KeyValue};
+        use opentelemetry_proto::tonic::trace::v1::{
+            span::Event as ProtoEvent, ResourceSpans, ScopeSpans, Span as ProtoSpan,
+        };
+        use prost::Message;
+        use std::io::Write;
+
+        // 1. Hex TraceId & SpanId parsing alongside ULID
+        let hex_tid = "0102030405060708090a0b0c0d0e0f10";
+        let parsed_tid = TraceId::parse(hex_tid).unwrap();
+        assert_eq!(parsed_tid.0, 0x0102030405060708090a0b0c0d0e0f10u128);
+        assert_eq!(SpanId::parse("0102030405060708").unwrap().0, 0x0102030405060708u128);
+
+        // 2. Gzip-compressed OTLP/protobuf with GenAI span events & tool call args/result
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![ProtoSpan {
+                        trace_id: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                        span_id: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                        name: "llm.generate".into(),
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_000_250_000_000,
+                        attributes: vec![
+                            KeyValue {
+                                key: "gen_ai.conversation.id".into(),
+                                value: Some(AnyValue { value: Some(ProtoVal::StringValue("thread-otel-1".into())) }),
+                            },
+                            KeyValue {
+                                key: "gen_ai.agent.name".into(),
+                                value: Some(AnyValue { value: Some(ProtoVal::StringValue("planner-agent".into())) }),
+                            },
+                            KeyValue {
+                                key: "gen_ai.request.model".into(),
+                                value: Some(AnyValue { value: Some(ProtoVal::StringValue("claude-sonnet-4-6".into())) }),
+                            },
+                            KeyValue {
+                                key: "gen_ai.tool.call.arguments".into(),
+                                value: Some(AnyValue { value: Some(ProtoVal::StringValue(r#"{"sql":"SELECT 1"}"#.into())) }),
+                            },
+                            KeyValue {
+                                key: "gen_ai.tool.call.result".into(),
+                                value: Some(AnyValue { value: Some(ProtoVal::StringValue("rows=1 errdbtimeoutx".into())) }),
+                            },
+                        ],
+                        events: vec![
+                            ProtoEvent {
+                                name: "gen_ai.user.message".into(),
+                                attributes: vec![KeyValue {
+                                    key: "content".into(),
+                                    value: Some(AnyValue { value: Some(ProtoVal::StringValue("Explain why timeout happened".into())) }),
+                                }],
+                                ..Default::default()
+                            },
+                            ProtoEvent {
+                                name: "gen_ai.choice".into(),
+                                attributes: vec![KeyValue {
+                                    key: "content".into(),
+                                    value: Some(AnyValue { value: Some(ProtoVal::StringValue("Checked DB pool and found lock wait.".into())) }),
+                                }],
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&req.encode_to_vec()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let raw = decompress_http_body(&gz_bytes, Some("gzip"), 1024 * 1024).unwrap();
+        let batch = decode_otlp_protobuf(&raw).unwrap();
+        assert_eq!(batch.spans.len(), 1);
+        assert_eq!(batch.spans[0].prompt.as_deref(), Some("Explain why timeout happened"));
+        assert_eq!(batch.spans[0].completion.as_deref(), Some("Checked DB pool and found lock wait."));
+        assert!(batch.spans[0].tool_io_text.as_deref().unwrap().contains("errdbtimeoutx"));
+
+        // 3. Ingest, list_threads, query_thread_detail, and search_spans
+        let engine = Kura::open_in_memory(Config { auto_compact_wal_runs: 0, ..Default::default() }).await.unwrap();
+        engine.ingest(batch).await.unwrap();
+
+        let threads = engine.list_threads(20, Some("planner-agent"), None).await.unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].thread_id, "thread-otel-1");
+        assert_eq!(threads[0].span_count, 1);
+
+        let detail = engine.query_thread_detail(&ThreadId("thread-otel-1".into())).await.unwrap();
+        assert_eq!(detail.len(), 1);
+        assert_eq!(detail[0].model.as_deref(), Some("claude-sonnet-4-6"));
+
+        let search = engine.search_spans("errdbtimeoutx", 10).await.unwrap();
+        assert_eq!(search.total_matches, 1);
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].matched_field, "tool_io_text");
+        assert!(search.hits[0].snippet.contains("errdbtimeoutx"));
+
+        // Fallback phrase search with spaces
+        let phrase = engine.search_spans("lock wait", 10).await.unwrap();
+        assert_eq!(phrase.total_matches, 1);
+        assert_eq!(phrase.hits[0].matched_field, "completion");
     }
 }

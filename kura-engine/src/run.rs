@@ -5,7 +5,7 @@
 //! Each Parquet row group is fetched on demand via a single S3 range GET using the
 //! pre-recorded byte range and Parquet footer stored inside `routes`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ use crate::bloom::CompactBloom;
 use crate::index::{build_fts_bytes, decode_fts_bytes, FtsIndex};
 use crate::model::{
     span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
-    TraceId, TraceSpan,
+    ThreadSummary, TraceId, TraceSpan,
 };
 use crate::store::RunIo;
 
@@ -86,6 +86,8 @@ pub(crate) struct RoutesSidecar {
     pub traces: Vec<(TraceId, Vec<(u32, u32)>)>,
     /// Sorted by ThreadId for O(log N) lookup; contiguous in thread-major sort order.
     pub threads: Vec<(String, u32, u32)>,
+    /// Compact per-thread summaries for fast `GET /v1/threads` listing with zero Parquet reads.
+    pub thread_summaries: Vec<ThreadSummary>,
     pub row_groups: Vec<RowGroupRange>,
     pub parquet_len: u64,
     pub parquet_footer_offset: u64,
@@ -433,9 +435,47 @@ pub(crate) fn build_run(
         thread_bloom.insert_bytes(th.as_bytes());
     }
 
+    // Build compact per-thread summaries (0 Parquet reads for `GET /v1/threads`).
+    let mut thread_summaries = Vec::with_capacity(threads.len());
+    for (th_id, lo, hi) in &threads {
+        let slice = &spans[*lo as usize..*hi as usize];
+        if slice.is_empty() {
+            continue;
+        }
+        let mut distinct_traces = BTreeSet::new();
+        let mut error_count = 0u32;
+        let mut first_start_ms = i64::MAX;
+        let mut last_start_ms = i64::MIN;
+        let mut root_trace = slice[0].trace_id;
+        for s in slice {
+            distinct_traces.insert(s.trace_id);
+            if s.status != "ok" {
+                error_count += 1;
+            }
+            if s.start_time_ms < first_start_ms {
+                first_start_ms = s.start_time_ms;
+                root_trace = s.trace_id;
+            }
+            if s.start_time_ms > last_start_ms {
+                last_start_ms = s.start_time_ms;
+            }
+        }
+        thread_summaries.push(ThreadSummary {
+            thread_id: th_id.clone(),
+            agent: slice[0].agent.clone(),
+            root_trace_id: root_trace.to_ulid_string(),
+            trace_count: distinct_traces.len() as u32,
+            span_count: slice.len() as u32,
+            error_count,
+            first_start_ms,
+            last_start_ms,
+        });
+    }
+
     let routes = RoutesSidecar {
         traces: trace_map.into_iter().collect(),
         threads,
+        thread_summaries,
         row_groups,
         parquet_len,
         parquet_footer_offset,
@@ -861,6 +901,94 @@ fn decode_row_group_trace_spans(
         let batch =
             batch_res.map_err(|e| KuraError::CorruptData(format!("parquet read batch: {e}")))?;
         out.extend(record_batch_to_trace_spans(&batch)?);
+    }
+    Ok(out)
+}
+
+/// Decode one or more Parquet row groups as full `Span` structs (all 22 columns, including
+/// `model`, `provider`, `tool_name`, tokens, cost, and `attributes_json`) for the UI inspector.
+pub(crate) async fn read_row_groups_full_spans(
+    io: &RunIo,
+    run: &RunRef,
+    routes: &RoutesSidecar,
+    rgs: &[&RowGroupRange],
+    row_intervals: &[(u32, u32)],
+) -> Result<Vec<Span>> {
+    if rgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    const MAX_COALESCED_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_GAP_BYTES: u64 = 64 * 1024;
+    let mut windows: Vec<(u64, u64, Vec<&RowGroupRange>)> = Vec::new();
+    for &rg in rgs {
+        let rg_start = rg.byte_offset;
+        let rg_end = rg.byte_offset.checked_add(rg.byte_len).ok_or_else(|| {
+            KuraError::CorruptData(format!("row group {} byte range overflow", rg.rg_index))
+        })?;
+        if let Some(last) = windows.last_mut() {
+            let gap = rg_start.saturating_sub(last.1);
+            let new_len = rg_end.saturating_sub(last.0);
+            if rg_start >= last.1 && gap <= MAX_GAP_BYTES && new_len <= MAX_COALESCED_BYTES {
+                last.1 = rg_end;
+                last.2.push(rg);
+                continue;
+            }
+        }
+        windows.push((rg_start, rg_end, vec![rg]));
+    }
+
+    let mut out = Vec::new();
+    for (win_start, win_end, win_rgs) in windows {
+        let win_len = win_end - win_start;
+        let abs_off = run.parquet.offset.checked_add(win_start).ok_or_else(|| {
+            KuraError::CorruptData("parquet window offset overflow".into())
+        })?;
+        let win_bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
+        for rg in win_rgs {
+            let rel_s = (rg.byte_offset - win_start) as usize;
+            let rel_e = rel_s
+                .checked_add(rg.byte_len as usize)
+                .ok_or_else(|| KuraError::CorruptData("row group slice overflow".into()))?;
+            if rel_e > win_bytes.len() {
+                return Err(KuraError::CorruptData(format!(
+                    "row group {} slice [{rel_s}..{rel_e}) exceeds fetched window {}",
+                    rg.rg_index,
+                    win_bytes.len()
+                )));
+            }
+            let rg_slice = win_bytes.slice(rel_s..rel_e);
+            let reader = SingleRowGroupReader {
+                parquet_len: routes.parquet_len,
+                rg_offset: rg.byte_offset,
+                rg_bytes: rg_slice,
+                footer_offset: routes.parquet_footer_offset,
+                footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
+            };
+            let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
+                KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index))
+            })?;
+            if rg.rg_index >= builder.metadata().num_row_groups() {
+                return Err(KuraError::CorruptData(format!(
+                    "routes rg_index {} >= num_row_groups {}",
+                    rg.rg_index,
+                    builder.metadata().num_row_groups()
+                )));
+            }
+            let mut builder = builder;
+            if let Some(sel) = build_row_selection(rg, row_intervals) {
+                builder = builder.with_row_selection(sel);
+            }
+            let batch_reader = builder
+                .with_row_groups(vec![rg.rg_index])
+                .with_batch_size(2048)
+                .build()
+                .map_err(|e| KuraError::CorruptData(format!("parquet build detail reader: {e}")))?;
+            for batch_res in batch_reader {
+                let batch = batch_res
+                    .map_err(|e| KuraError::CorruptData(format!("parquet detail batch: {e}")))?;
+                out.extend(record_batch_to_spans(&batch)?);
+            }
+        }
     }
     Ok(out)
 }

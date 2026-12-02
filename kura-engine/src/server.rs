@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream;
@@ -16,10 +16,13 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Kura;
-use crate::model::{KuraError, MetadataFilter, SpanId, ThreadId, TraceId, TraceSpan};
-use crate::wire::{decode_json_batch, decode_otlp_json, decode_otlp_protobuf};
+use crate::model::{KuraError, MetadataFilter, Span, SpanId, ThreadId, TraceId, TraceSpan};
+use crate::wire::{
+    decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
+};
 
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Serialize)]
 struct SpanWireOut {
@@ -71,6 +74,61 @@ fn map_err(e: KuraError) -> (StatusCode, String) {
     }
 }
 
+#[derive(Serialize)]
+struct SpanDetailWireOut {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    thread_id: String,
+    turn_index: i32,
+    agent: String,
+    name: String,
+    span_type: String,
+    status: String,
+    model: Option<String>,
+    provider: Option<String>,
+    tool_name: Option<String>,
+    start_time_ms: i64,
+    end_time_ms: i64,
+    arrival_time_ms: i64,
+    input_tokens: i32,
+    output_tokens: i32,
+    cost_usd: f64,
+    prompt: Option<String>,
+    completion: Option<String>,
+    tool_io_text: Option<String>,
+    attributes_json: String,
+}
+
+impl From<Span> for SpanDetailWireOut {
+    fn from(s: Span) -> Self {
+        Self {
+            trace_id: s.trace_id.to_ulid_string(),
+            span_id: s.span_id.to_ulid_string(),
+            parent_span_id: s.parent_span_id.map(SpanId::to_ulid_string),
+            thread_id: s.thread_id.0,
+            turn_index: s.turn_index,
+            agent: s.agent,
+            name: s.name,
+            span_type: s.span_type,
+            status: s.status,
+            model: s.model,
+            provider: s.provider,
+            tool_name: s.tool_name,
+            start_time_ms: s.start_time_ms,
+            end_time_ms: s.end_time_ms,
+            arrival_time_ms: s.arrival_time_ms,
+            input_tokens: s.input_tokens,
+            output_tokens: s.output_tokens,
+            cost_usd: s.cost_usd,
+            prompt: s.prompt,
+            completion: s.completion,
+            tool_io_text: s.tool_io_text,
+            attributes_json: s.attributes_json,
+        }
+    }
+}
+
 fn stream_spans_ndjson(spans: Vec<TraceSpan>) -> Response {
     let iter = spans.into_iter().map(|span| {
         let mut line = serde_json::to_vec(&SpanWireOut::from(span)).unwrap_or_default();
@@ -86,20 +144,42 @@ fn stream_spans_ndjson(spans: Vec<TraceSpan>) -> Response {
         .into_response()
 }
 
+fn stream_full_spans_ndjson(spans: Vec<Span>) -> Response {
+    let iter = spans.into_iter().map(|span| {
+        let mut line = serde_json::to_vec(&SpanDetailWireOut::from(span)).unwrap_or_default();
+        line.push(b'\n');
+        Ok::<Bytes, std::io::Error>(Bytes::from(line))
+    });
+    let body = Body::from_stream(stream::iter(iter));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        body,
+    )
+        .into_response()
+}
+
 pub fn router(engine: Arc<Kura>) -> Router {
     Router::new()
+        .route("/", get(handle_ui))
         .route("/v1/healthz", get(handle_healthz))
         .route("/v1/readyz", get(handle_readyz))
         .route("/v1/stats", get(handle_stats))
         .route("/v1/traces", post(handle_otlp_traces))
         .route("/v1/ingest", post(handle_ingest))
         .route("/v1/compact", post(handle_compact))
+        .route("/v1/threads", get(handle_list_threads))
         .route("/v1/traces/{trace_id}", get(handle_get_trace))
         .route("/v1/threads/{thread_id}", get(handle_get_thread))
         .route("/v1/spans/filter", post(handle_filter))
         .route("/v1/search/count-by-agent", get(handle_fts_count))
+        .route("/v1/search/spans", get(handle_fts_search_spans))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(engine)
+}
+
+async fn handle_ui() -> Html<&'static str> {
+    Html(EMBEDDED_UI_HTML)
 }
 
 pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> {
@@ -141,11 +221,16 @@ async fn handle_otlp_traces(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
+    let ce = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    let decoded_body =
+        decompress_http_body(&body, ce, MAX_HTTP_BODY_BYTES).map_err(map_err)?;
     let is_proto = ct.contains("protobuf") || ct.contains("octet-stream");
     let batch = if is_proto {
-        decode_otlp_protobuf(&body).map_err(map_err)?
+        decode_otlp_protobuf(&decoded_body).map_err(map_err)?
     } else {
-        decode_otlp_json(&body).map_err(map_err)?
+        decode_otlp_json(&decoded_body).map_err(map_err)?
     };
     let receipt = engine.ingest(batch).await.map_err(map_err)?;
     if is_proto {
@@ -168,9 +253,15 @@ async fn handle_otlp_traces(
 
 async fn handle_ingest(
     State(engine): State<Arc<Kura>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let batch = decode_json_batch(&body).map_err(map_err)?;
+    let ce = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    let decoded_body =
+        decompress_http_body(&body, ce, MAX_HTTP_BODY_BYTES).map_err(map_err)?;
+    let batch = decode_json_batch(&decoded_body).map_err(map_err)?;
     let receipt = engine.ingest(batch).await.map_err(map_err)?;
     Ok(Json(receipt))
 }
@@ -182,11 +273,51 @@ async fn handle_compact(
     Ok(Json(report))
 }
 
+#[derive(Deserialize, Default)]
+struct DetailParams {
+    #[serde(default)]
+    detail: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ListThreadsParams {
+    #[serde(default = "default_list_limit")]
+    limit: usize,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn default_list_limit() -> usize {
+    50
+}
+
+async fn handle_list_threads(
+    State(engine): State<Arc<Kura>>,
+    Query(params): Query<ListThreadsParams>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let rows = engine
+        .list_threads(
+            params.limit,
+            params.agent.as_deref(),
+            params.status.as_deref(),
+        )
+        .await
+        .map_err(map_err)?;
+    Ok(Json(rows))
+}
+
 async fn handle_get_trace(
     State(engine): State<Arc<Kura>>,
     Path(trace_id_str): Path<String>,
+    Query(params): Query<DetailParams>,
 ) -> std::result::Result<Response, (StatusCode, String)> {
     let tid = TraceId::parse(&trace_id_str).map_err(map_err)?;
+    if params.detail {
+        let spans = engine.query_trace_detail(tid).await.map_err(map_err)?;
+        return Ok(stream_full_spans_ndjson(spans));
+    }
     let spans = engine.query_trace(tid).await.map_err(map_err)?;
     Ok(stream_spans_ndjson(spans))
 }
@@ -194,11 +325,14 @@ async fn handle_get_trace(
 async fn handle_get_thread(
     State(engine): State<Arc<Kura>>,
     Path(thread_id_str): Path<String>,
+    Query(params): Query<DetailParams>,
 ) -> std::result::Result<Response, (StatusCode, String)> {
-    let spans = engine
-        .query_thread(&ThreadId(thread_id_str))
-        .await
-        .map_err(map_err)?;
+    let th = ThreadId(thread_id_str);
+    if params.detail {
+        let spans = engine.query_thread_detail(&th).await.map_err(map_err)?;
+        return Ok(stream_full_spans_ndjson(spans));
+    }
+    let spans = engine.query_thread(&th).await.map_err(map_err)?;
     Ok(stream_spans_ndjson(spans))
 }
 
@@ -213,6 +347,8 @@ async fn handle_filter(
 #[derive(Deserialize)]
 struct SearchParams {
     q: String,
+    #[serde(default = "default_list_limit")]
+    limit: usize,
 }
 
 async fn handle_fts_count(
@@ -224,4 +360,15 @@ async fn handle_fts_count(
         .await
         .map_err(map_err)?;
     Ok(Json(counts))
+}
+
+async fn handle_fts_search_spans(
+    State(engine): State<Arc<Kura>>,
+    Query(params): Query<SearchParams>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let resp = engine
+        .search_spans(&params.q, params.limit)
+        .await
+        .map_err(map_err)?;
+    Ok(Json(resp))
 }

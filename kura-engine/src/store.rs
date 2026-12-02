@@ -198,10 +198,14 @@ impl RunIo {
     }
 
     pub(crate) fn cache_weighted_bytes(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.decoded_cache.run_pending_tasks();
         self.cache.weighted_size() + self.decoded_cache.weighted_size()
     }
 
     pub(crate) fn cache_entry_count(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.decoded_cache.run_pending_tasks();
         self.cache.entry_count() + self.decoded_cache.entry_count()
     }
 
