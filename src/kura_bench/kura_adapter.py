@@ -65,8 +65,10 @@ class KuraServerProcess:
         disk_cache_dir: Path | None = None,
         disk_cache_mb: int = 2048,
         compact_batch_max_rows: int = 55_000,
-        auto_compact_wal_runs: int = 8,
-        auto_compact_wal_rows: int = 25_000,
+        auto_compact_wal_runs: int = 32,
+        auto_compact_wal_rows: int = 48_000,
+        read_only: bool = False,
+        replica_poll_ms: int = 2_000,
         s3_max_retries: int = 2,
     ) -> None:
         self.kura_bin = kura_bin
@@ -82,6 +84,8 @@ class KuraServerProcess:
         self.compact_batch_max_rows = compact_batch_max_rows
         self.auto_compact_wal_runs = auto_compact_wal_runs
         self.auto_compact_wal_rows = auto_compact_wal_rows
+        self.read_only = read_only
+        self.replica_poll_ms = replica_poll_ms
         self.s3_max_retries = s3_max_retries
         self.proc: subprocess.Popen[str] | None = None
         self._log_fh: Any = None
@@ -117,9 +121,13 @@ class KuraServerProcess:
             str(self.auto_compact_wal_runs),
             "--auto-compact-wal-rows",
             str(self.auto_compact_wal_rows),
+            "--replica-poll-ms",
+            str(self.replica_poll_ms),
             "--s3-max-retries",
             str(self.s3_max_retries),
         ]
+        if self.read_only:
+            cmd.append("--read-only")
         if self.disk_cache_dir is not None:
             cmd.extend(["--disk-cache-dir", str(self.disk_cache_dir)])
         self.proc = subprocess.Popen(
@@ -201,8 +209,10 @@ class KuraBaseline:
         disk_cache_dir: Path | None = None,
         disk_cache_mb: int = 2048,
         compact_batch_max_rows: int = 55_000,
-        auto_compact_wal_runs: int = 8,
-        auto_compact_wal_rows: int = 25_000,
+        auto_compact_wal_runs: int = 32,
+        auto_compact_wal_rows: int = 48_000,
+        read_only: bool = False,
+        replica_poll_ms: int = 2_000,
         s3_max_retries: int = 2,
     ) -> None:
         self.kura_bin = kura_bin
@@ -225,6 +235,8 @@ class KuraBaseline:
             compact_batch_max_rows=compact_batch_max_rows,
             auto_compact_wal_runs=auto_compact_wal_runs,
             auto_compact_wal_rows=auto_compact_wal_rows,
+            read_only=read_only,
+            replica_poll_ms=replica_poll_ms,
             s3_max_retries=s3_max_retries,
         )
         self._client = httpx.Client(base_url=self.server.base_url, timeout=600.0)

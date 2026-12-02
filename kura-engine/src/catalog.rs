@@ -134,6 +134,85 @@ impl Catalog {
         ))
     }
 
+    /// Open `CURRENT` in stateless read-only replica mode: NEVER writes or fences `CURRENT`.
+    pub(crate) async fn open_read_only(io: Arc<RunIo>) -> Result<Self> {
+        let current_key = io.prefixed_key("CURRENT");
+        let (manifest, etag) = match io.get_with_etag(&current_key).await? {
+            Some((raw, etag)) => (decode_manifest(&raw)?, etag),
+            None => (Manifest::empty(), String::new()),
+        };
+        Ok(Self {
+            io,
+            current_key,
+            view: ArcSwap::from_pointee(manifest.clone()),
+            publish_gate: Mutex::new(PublisherState { etag, manifest }),
+            retired: std::sync::Mutex::new(Vec::new()),
+            fenced_out: AtomicBool::new(false),
+        })
+    }
+
+    /// Refresh the read-only replica snapshot from S3 `CURRENT` only when the ETag has changed.
+    /// Uses a lightweight `HEAD` check first so quiet periods transfer 0 manifest body bytes.
+    pub(crate) async fn refresh_from_s3(&self) -> Result<bool> {
+        let mut gate = self.publish_gate.lock().await;
+        let Some(live_etag) = self.io.head_etag(&self.current_key).await? else {
+            return Ok(false);
+        };
+        if !gate.etag.is_empty() && gate.etag == live_etag {
+            return Ok(false);
+        }
+        let Some((raw, fetched_etag)) = self.io.get_with_etag(&self.current_key).await? else {
+            return Ok(false);
+        };
+        let manifest = decode_manifest(&raw)?;
+        gate.etag = fetched_etag;
+        gate.manifest = manifest.clone();
+        self.view.store(Arc::new(manifest));
+        Ok(true)
+    }
+
+    /// Atomically expire any live runs whose `max_start_ms < cutoff_ms` via `CURRENT` CAS,
+    /// deferring S3 object deletion until all pinned readers of the prior snapshot finish.
+    pub(crate) async fn expire_runs_older_than(&self, cutoff_ms: i64) -> Result<usize> {
+        let mut gate = self.publish_gate.lock().await;
+        if self.is_fenced_out() {
+            return Err(KuraError::ManifestConflict(
+                "writer fenced out by another owner".into(),
+            ));
+        }
+        let mut keep = Vec::with_capacity(gate.manifest.live_runs.len());
+        let mut retired_keys = Vec::new();
+        for run in &gate.manifest.live_runs {
+            if run.max_start_ms < cutoff_ms {
+                retired_keys.push(run.object_key.clone());
+            } else {
+                keep.push(run.clone());
+            }
+        }
+        if retired_keys.is_empty() {
+            return Ok(0);
+        }
+        let expired_count = retired_keys.len();
+        let mut next = gate.manifest.clone();
+        next.generation += 1;
+        next.live_runs = keep;
+        let body = encode_manifest(&next)?;
+        match self.io.put_if_match(&self.current_key, &gate.etag, body).await? {
+            PutOutcome::Stored { etag: new_etag } => {
+                gate.etag = new_etag;
+                gate.manifest = next.clone();
+                let prev = self.view.swap(Arc::new(next));
+                let weak = Arc::downgrade(&prev);
+                drop(prev);
+                self.retired.lock().unwrap().push((weak, retired_keys));
+                Ok(expired_count)
+            }
+            PutOutcome::PreconditionFailed => Err(KuraError::ManifestConflict(
+                "CURRENT modified concurrently during retention expiry".into(),
+            )),
+        }
+    }
+
     pub(crate) fn is_fenced_out(&self) -> bool {
         self.fenced_out.load(Ordering::Acquire)
     }
@@ -449,7 +528,10 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_recovers_after_lost_put_response_and_fences_real_takeover() {
-        let io = Arc::new(RunIo::in_memory("test", 1024 * 1024, None, 0).unwrap());
+        let io = Arc::new(
+            RunIo::in_memory("test", 1024 * 1024, None, 0, Arc::new(crate::metrics::Metrics::default()))
+                .unwrap(),
+        );
         let catalog = Catalog::open(io.clone()).await.unwrap();
 
         // Simulate S3 having already applied our CURRENT PUT for run-lost (response lost,

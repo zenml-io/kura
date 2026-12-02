@@ -3,11 +3,11 @@
 
 use std::any::Any;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use moka::sync::Cache;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::memory::InMemory;
@@ -16,6 +16,7 @@ use object_store::{ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, 
 use serde::{Deserialize, Serialize};
 
 use crate::disk_cache::DiskRangeCache;
+use crate::metrics::Metrics;
 use crate::model::{KuraError, Result};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,7 +66,7 @@ pub(crate) struct RunIo {
     decoded_cache: Cache<RangeKey, (Arc<dyn Any + Send + Sync>, u32)>,
     disk_cache: Option<Arc<DiskRangeCache>>,
     max_cache_entry_bytes: u64,
-    s3_range_gets: AtomicU64,
+    metrics: Arc<Metrics>,
 }
 
 impl RunIo {
@@ -74,6 +75,7 @@ impl RunIo {
         cache_max_bytes: u64,
         disk_cache_dir: Option<PathBuf>,
         disk_cache_max_bytes: u64,
+        metrics: Arc<Metrics>,
     ) -> Result<Self> {
         let retry = RetryConfig {
             max_retries: cfg.max_retries,
@@ -107,6 +109,7 @@ impl RunIo {
             cfg.prefix.trim_matches('/').to_string(),
             cache_max_bytes,
             disk_cache,
+            metrics,
         ))
     }
 
@@ -115,6 +118,7 @@ impl RunIo {
         cache_max_bytes: u64,
         disk_cache_dir: Option<PathBuf>,
         disk_cache_max_bytes: u64,
+        metrics: Arc<Metrics>,
     ) -> Result<Self> {
         let disk_cache = match disk_cache_dir {
             Some(dir) => Some(Arc::new(DiskRangeCache::open(dir, disk_cache_max_bytes)?)),
@@ -125,6 +129,7 @@ impl RunIo {
             prefix.trim_matches('/').to_string(),
             cache_max_bytes,
             disk_cache,
+            metrics,
         ))
     }
 
@@ -135,6 +140,7 @@ impl RunIo {
         cache_max_bytes: u64,
         disk_cache_dir: Option<PathBuf>,
         disk_cache_max_bytes: u64,
+        metrics: Arc<Metrics>,
     ) -> Result<Self> {
         let disk_cache = match disk_cache_dir {
             Some(dir) => Some(Arc::new(DiskRangeCache::open(dir, disk_cache_max_bytes)?)),
@@ -145,6 +151,7 @@ impl RunIo {
             prefix.trim_matches('/').to_string(),
             cache_max_bytes,
             disk_cache,
+            metrics,
         ))
     }
 
@@ -153,6 +160,7 @@ impl RunIo {
         prefix: String,
         cache_max_bytes: u64,
         disk_cache: Option<Arc<DiskRangeCache>>,
+        metrics: Arc<Metrics>,
     ) -> Self {
         let max_bytes = cache_max_bytes.max(1024 * 1024);
         let cache = Cache::builder()
@@ -171,7 +179,7 @@ impl RunIo {
             disk_cache,
             // Avoid letting a single 200 MB stress trace evict all cached sidecars
             max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
-            s3_range_gets: AtomicU64::new(0),
+            metrics,
         }
     }
 
@@ -181,7 +189,7 @@ impl RunIo {
 
     #[cfg(test)]
     pub(crate) fn s3_range_gets(&self) -> u64 {
-        self.s3_range_gets.load(Ordering::Relaxed)
+        self.metrics.s3_range_gets.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -210,6 +218,8 @@ impl RunIo {
     }
 
     /// Look up or decode-and-cache a parsed immutable sidecar keyed by `(object_key, start, len)`.
+    /// CPU-bound Zstd/bincode decoding runs on `tokio::task::spawn_blocking` so multi-run queries
+    /// (e.g. 20 runs at 1M spans) parallelize across CPU cores without blocking async I/O.
     pub(crate) async fn get_decoded_cached<T, F>(
         &self,
         key: &str,
@@ -219,7 +229,7 @@ impl RunIo {
     ) -> Result<Arc<T>>
     where
         T: Send + Sync + 'static,
-        F: FnOnce(&[u8]) -> Result<(T, usize)>,
+        F: FnOnce(&[u8]) -> Result<(T, usize)> + Send + 'static,
     {
         let rk = RangeKey {
             key: key.to_string(),
@@ -228,11 +238,14 @@ impl RunIo {
         };
         if let Some((val, _)) = self.decoded_cache.get(&rk) {
             if let Ok(typed) = val.downcast::<T>() {
+                self.metrics.inc_decoded_hit();
                 return Ok(typed);
             }
         }
         let raw = self.get_range_cached(key, start, len).await?;
-        let (decoded, est_bytes) = decode_fn(&raw)?;
+        let (decoded, est_bytes) = tokio::task::spawn_blocking(move || decode_fn(&raw))
+            .await
+            .map_err(|e| KuraError::Internal(format!("sidecar decode join: {e}")))??;
         let arc = Arc::new(decoded);
         let weight = est_bytes.clamp(64, u32::MAX as usize) as u32;
         if (weight as u64) <= self.max_cache_entry_bytes {
@@ -362,10 +375,12 @@ impl RunIo {
             len,
         };
         if let Some(hit) = self.cache.get(&rk) {
+            self.metrics.inc_ram_hit();
             return Ok(hit);
         }
         if let Some(ref disk) = self.disk_cache {
             if let Some(hit) = disk.get(key, start, len).await {
+                self.metrics.inc_nvme_hit();
                 if len <= self.max_cache_entry_bytes {
                     self.cache.insert(rk, hit.clone());
                 }
@@ -376,7 +391,7 @@ impl RunIo {
         let end = start.checked_add(len).ok_or_else(|| {
             KuraError::CorruptData(format!("range overflow for {key}: {start}+{len}"))
         })?;
-        self.s3_range_gets.fetch_add(1, Ordering::Relaxed);
+        self.metrics.record_s3_range(len);
         let bytes = self
             .store
             .get_range(&path, start..end)
@@ -420,6 +435,29 @@ impl RunIo {
             )));
         }
         Ok(bytes)
+    }
+
+    /// Lightweight HEAD check returning the current ETag (used by `--read-only` replica polling).
+    pub(crate) async fn head_etag(&self, key: &str) -> Result<Option<String>> {
+        let path = ObjPath::from(key);
+        match self.store.head(&path).await {
+            Ok(meta) => Ok(meta.e_tag),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(KuraError::StorageUnavailable(format!("head {key}: {e}"))),
+        }
+    }
+
+    /// List object keys under a relative prefix (used by safe orphan GC).
+    pub(crate) async fn list_keys(&self, rel_prefix: &str) -> Result<Vec<String>> {
+        let full_prefix = self.prefixed_key(rel_prefix);
+        let path = ObjPath::from(full_prefix);
+        let metas: Vec<_> = self
+            .store
+            .list(Some(&path))
+            .try_collect()
+            .await
+            .map_err(|e| KuraError::StorageUnavailable(format!("list {rel_prefix}: {e}")))?;
+        Ok(metas.into_iter().map(|m| m.location.to_string()).collect())
     }
 
     /// Best-effort delete for retired immutable artifacts.

@@ -78,9 +78,16 @@ async fn query_filter_in_run(
     Ok(sidecar.query_top_k(filter))
 }
 
-async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str) -> Result<Vec<AgentCount>> {
+async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str, offload_cpu: bool) -> Result<Vec<AgentCount>> {
     let fts = load_fts(io, run).await?;
-    Ok(fts.count_by_agent(needle).unwrap_or_default())
+    if offload_cpu {
+        let needle_owned = needle.to_string();
+        tokio::task::spawn_blocking(move || fts.count_by_agent(&needle_owned).unwrap_or_default())
+            .await
+            .map_err(|e| crate::model::KuraError::Internal(format!("fts join: {e}")))
+    } else {
+        Ok(fts.count_by_agent(needle).unwrap_or_default())
+    }
 }
 
 /// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
@@ -189,9 +196,10 @@ pub(crate) async fn execute_fts_count_by_agent(
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
 
     if can_use_fast_fts(needle) {
+        let offload_cpu = manifest.live_runs.len() >= 4;
         let mut futs = Vec::with_capacity(manifest.live_runs.len());
         for run in &manifest.live_runs {
-            futs.push(query_fts_in_run(io, run, needle));
+            futs.push(query_fts_in_run(io, run, needle, offload_cpu));
         }
         let per_run: Vec<Vec<AgentCount>> = stream::iter(futs)
             .buffer_unordered(MAX_CONCURRENT_RUN_READS)

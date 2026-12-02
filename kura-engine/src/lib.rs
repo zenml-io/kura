@@ -9,6 +9,7 @@ mod catalog;
 mod disk_cache;
 mod engine;
 mod index;
+mod metrics;
 mod model;
 mod query;
 mod run;
@@ -18,8 +19,9 @@ mod wire;
 
 pub use engine::{CompactReport, Config, EngineStats, Kura};
 pub use model::{
-    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, SearchSpanHit,
-    SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    AgentCount, CommitReceipt, GcReport, KuraError, MetadataFilter, MetadataRow, Result,
+    SearchSpanHit, SearchSpansResponse, Span, SpanBatch, SpanId, ThreadId, ThreadSummary, TraceId,
+    TraceSpan,
 };
 pub use store::S3Config;
 pub use wire::{

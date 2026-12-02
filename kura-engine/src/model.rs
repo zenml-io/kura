@@ -13,6 +13,8 @@ pub type Result<T> = std::result::Result<T, KuraError>;
 pub enum KuraError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("read-only replica: {0}")]
+    ReadOnly(String),
     #[error("storage unavailable: {0}")]
     StorageUnavailable(String),
     #[error("manifest conflict: {0}")]
@@ -259,6 +261,12 @@ pub struct CommitReceipt {
     pub generation: u64,
     pub spans_accepted: usize,
     pub object_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GcReport {
+    pub runs_expired: usize,
+    pub orphans_deleted: usize,
 }
 
 /// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.

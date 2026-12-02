@@ -473,8 +473,8 @@ def cmd_run_scale(
             cache_mb=512,
             disk_cache_dir=None,  # Cold S3 phase first with disk cache OFF!
             compact_batch_max_rows=55_000,
-            auto_compact_wal_runs=8,
-            auto_compact_wal_rows=25_000,
+            auto_compact_wal_runs=32,
+            auto_compact_wal_rows=48_000,
         )
         try:
             kura.reset_storage_and_start()
@@ -736,6 +736,297 @@ def cmd_run_scale(
         "Prove bounded-RAM compaction, NVMe post-restart cache, and O(log N) + FTS scaling at 20x corpus size",
         str(results),
         f"errors={any_err} parity={'ALL_OK' if all_par else 'FAILED'} kura_mb={st['total_object_bytes']/(1024**2):.1f} runs={st['compacted_runs']} peak_rss={ing['sampled_peak_rss_mb']}MB pq_mb={fmt_info['parquet_sorted_bytes']/(1024**2):.1f}",
+    )
+
+
+@main.command("run-load")
+@click.option("--dataset-dir", type=click.Path(path_type=Path), default=Path(".data/medium"))
+@click.option("--results", type=click.Path(path_type=Path), default=Path(".data/results/concurrent_load.json"))
+@click.option("--kura-bin", type=click.Path(path_type=Path), default=Path(".cache/.bin/kura"))
+@click.option("--duration-s", type=float, default=10.0)
+@click.option("--s3-latency-ms", type=float, default=20.0)
+@click.option("--log", type=click.Path(path_type=Path), default=Path("experiments.tsv"))
+def cmd_run_load(
+    dataset_dir: Path,
+    results: Path,
+    kura_bin: Path,
+    duration_s: float,
+    s3_latency_ms: float,
+    log: Path,
+) -> None:
+    """Concurrent multi-client QPS/p95/p99 load test + live OTLP writer + read-only replica + SIGTERM."""
+    import gzip
+    import signal
+    import time
+
+    import httpx
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
+
+    from kura_bench.experiment_log import append_log
+    from kura_bench.generator import BASE_EPOCH_MS, encode_ulid, ulid_to_hex
+
+    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
+    s3_direct = "http://127.0.0.1:19000"
+    trace_ids = manifest["sample_trace_ids"]
+    thread_ids = manifest["sample_thread_ids"]
+    filter_spec = manifest["filter_spec"]
+    fts_kws = [manifest["fts_keywords"]["rare"], manifest["fts_keywords"]["medium"]]
+
+    def pct(vals: list[float], p: float) -> float:
+        if not vals:
+            return 0.0
+        sv = sorted(vals)
+        idx = min(len(sv) - 1, int(round((p / 100.0) * (len(sv) - 1))))
+        return round(sv[idx], 2)
+
+    async def bench_level(
+        writer_url: str,
+        replica_url: str,
+        concurrency: int,
+        dur_s: float,
+    ) -> dict[str, Any]:
+        stop_at = time.perf_counter() + dur_s
+        lats_by_q: dict[str, list[float]] = {
+            "trace": [],
+            "filter": [],
+            "fts": [],
+            "thread": [],
+            "otlp_write": [],
+        }
+        errors = 0
+        written_trace_ids: list[str] = []
+
+        limits = httpx.Limits(max_connections=concurrency + 16, max_keepalive_connections=concurrency + 16)
+        async with httpx.AsyncClient(timeout=30.0, limits=limits) as client:
+            # Warm both writer and replica caches briefly so steady-state QPS measures real serving capacity
+            for tid in trace_ids[:3]:
+                await client.get(f"{writer_url}/v1/traces/{tid}")
+                await client.get(f"{replica_url}/v1/traces/{tid}")
+            await client.post(f"{writer_url}/v1/spans/filter", json=filter_spec)
+            await client.post(f"{replica_url}/v1/spans/filter", json=filter_spec)
+            for kw in fts_kws:
+                await client.get(f"{writer_url}/v1/search/count-by-agent", params={"q": kw})
+                await client.get(f"{replica_url}/v1/search/count-by-agent", params={"q": kw})
+            for th in thread_ids[:3]:
+                await client.get(f"{writer_url}/v1/threads/{th}")
+                await client.get(f"{replica_url}/v1/threads/{th}")
+
+            async def reader_worker(wid: int) -> None:
+                nonlocal errors
+                # Split read traffic evenly across writer + read-only replica!
+                base = writer_url if wid % 2 == 0 else replica_url
+                step = wid
+                while time.perf_counter() < stop_at:
+                    slot = step % 20
+                    step += 1
+                    t0 = time.perf_counter()
+                    try:
+                        if slot < 8:
+                            qkind = "trace"
+                            tid = trace_ids[step % len(trace_ids)]
+                            r = await client.get(f"{base}/v1/traces/{tid}")
+                            ok = r.status_code == 200 and len(r.content) > 10
+                        elif slot < 13:
+                            qkind = "filter"
+                            r = await client.post(f"{base}/v1/spans/filter", json=filter_spec)
+                            ok = r.status_code == 200 and len(r.json()) > 0
+                        elif slot < 17:
+                            qkind = "fts"
+                            kw = fts_kws[step % len(fts_kws)]
+                            r = await client.get(f"{base}/v1/search/count-by-agent", params={"q": kw})
+                            ok = r.status_code == 200 and len(r.json()) > 0
+                        else:
+                            qkind = "thread"
+                            th = thread_ids[step % len(thread_ids)]
+                            r = await client.get(f"{base}/v1/threads/{th}")
+                            ok = r.status_code == 200 and len(r.content) > 10
+                        dt_ms = (time.perf_counter() - t0) * 1000.0
+                        if ok:
+                            lats_by_q[qkind].append(dt_ms)
+                        else:
+                            errors += 1
+                    except Exception:
+                        errors += 1
+
+            async def live_otlp_writer() -> None:
+                nonlocal errors
+                batch_idx = 0
+                while time.perf_counter() < stop_at:
+                    now_ms = BASE_EPOCH_MS + 120_000_000 + concurrency * 100_000 + batch_idx * 1000
+                    tid = encode_ulid(now_ms, 0xCAFE0000 + concurrency * 1000 + batch_idx)
+                    tbytes = bytes.fromhex(ulid_to_hex(tid))
+                    sbytes = (0x3000_0000_0000_0001 + batch_idx).to_bytes(8, "big")
+                    req = ExportTraceServiceRequest(
+                        resource_spans=[
+                            ResourceSpans(
+                                scope_spans=[
+                                    ScopeSpans(
+                                        spans=[
+                                            Span(
+                                                trace_id=tbytes,
+                                                span_id=sbytes,
+                                                name="agent.live_load",
+                                                start_time_unix_nano=now_ms * 1_000_000,
+                                                end_time_unix_nano=(now_ms + 40) * 1_000_000,
+                                                status=Status(code=Status.STATUS_CODE_OK),
+                                                attributes=[
+                                                    KeyValue(key="gen_ai.agent.name", value=AnyValue(string_value="load-bot")),
+                                                    KeyValue(key="gen_ai.prompt", value=AnyValue(string_value=f"concurrent live write #{batch_idx}")),
+                                                ],
+                                            )
+                                        ]
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                    body = gzip.compress(req.SerializeToString())
+                    t0 = time.perf_counter()
+                    try:
+                        r = await client.post(
+                            f"{writer_url}/v1/traces",
+                            content=body,
+                            headers={
+                                "content-type": "application/x-protobuf",
+                                "content-encoding": "gzip",
+                            },
+                        )
+                        dt_ms = (time.perf_counter() - t0) * 1000.0
+                        if r.status_code == 200:
+                            lats_by_q["otlp_write"].append(dt_ms)
+                            written_trace_ids.append(tid)
+                        else:
+                            errors += 1
+                    except Exception:
+                        errors += 1
+                    batch_idx += 1
+                    await asyncio.sleep(0.25)
+
+            t_start = time.perf_counter()
+            tasks = [asyncio.create_task(reader_worker(i)) for i in range(concurrency)]
+            tasks.append(asyncio.create_task(live_otlp_writer()))
+            await asyncio.gather(*tasks)
+            elapsed = time.perf_counter() - t_start
+
+            # Verify read-only replica catches up to the latest live OTLP write via ETag poll!
+            replica_saw_latest = False
+            if written_trace_ids:
+                last_tid = written_trace_ids[-1]
+                for _ in range(15):
+                    r_chk = await client.get(f"{replica_url}/v1/traces/{last_tid}")
+                    if r_chk.status_code == 200 and last_tid in r_chk.text:
+                        replica_saw_latest = True
+                        break
+                    await asyncio.sleep(0.25)
+
+            # Verify read-only replica rejects writes with HTTP 405
+            ro_reject = await client.post(f"{replica_url}/v1/compact")
+            ro_write_rejected = ro_reject.status_code == 405
+
+        all_reads = lats_by_q["trace"] + lats_by_q["filter"] + lats_by_q["fts"] + lats_by_q["thread"]
+        return {
+            "concurrency": concurrency,
+            "duration_s": round(elapsed, 2),
+            "total_read_requests": len(all_reads),
+            "read_qps": round(len(all_reads) / max(0.01, elapsed), 1),
+            "read_p50_ms": pct(all_reads, 50),
+            "read_p95_ms": pct(all_reads, 95),
+            "read_p99_ms": pct(all_reads, 99),
+            "per_query": {
+                k: {
+                    "count": len(v),
+                    "p50_ms": pct(v, 50),
+                    "p95_ms": pct(v, 95),
+                    "p99_ms": pct(v, 99),
+                }
+                for k, v in lats_by_q.items()
+            },
+            "errors": errors,
+            "replica_saw_live_write": replica_saw_latest,
+            "replica_rejected_write_405": ro_write_rejected,
+        }
+
+    with BackgroundS3Proxy(upstream_url=s3_direct, port=19128) as proxy:
+        writer = KuraBaseline(
+            kura_bin=kura_bin.resolve(),
+            work_dir=dataset_dir / "kura_load_writer",
+            proxy_endpoint=proxy.endpoint,
+            s3_direct_endpoint=s3_direct,
+            bucket="kura-load-bench",
+            prefix="load-50k",
+            http_port=18105,
+        )
+        replica = KuraBaseline(
+            kura_bin=kura_bin.resolve(),
+            work_dir=dataset_dir / "kura_load_replica",
+            proxy_endpoint=proxy.endpoint,
+            s3_direct_endpoint=s3_direct,
+            bucket="kura-load-bench",
+            prefix="load-50k",
+            http_port=18106,
+            read_only=True,
+            replica_poll_ms=500,
+        )
+        try:
+            writer.reset_storage_and_start()
+            parquet_parts = sorted((dataset_dir / "ingest_parquet").glob("part-*.parquet"))
+            ing = writer.ingest_parquet_dataset(parquet_parts, batch_rows=2000, compact=True)
+            writer._reset_proxy(latency_ms=s3_latency_ms)
+            replica.server.start()
+
+            levels = []
+            for conc in (16, 32):
+                res = asyncio.run(
+                    bench_level(writer.server.base_url, replica.server.base_url, conc, duration_s)
+                )
+                res["writer_rss_mb"] = writer.server.rss_mb()
+                res["replica_rss_mb"] = replica.server.rss_mb()
+                levels.append(res)
+                click.echo(
+                    f"[load c={conc}] QPS={res['read_qps']} | p50={res['read_p50_ms']}ms "
+                    f"p95={res['read_p95_ms']}ms p99={res['read_p99_ms']}ms | "
+                    f"OTLP writes={res['per_query']['otlp_write']['count']} (p95={res['per_query']['otlp_write']['p95_ms']}ms) | "
+                    f"err={res['errors']} | replica_sync={res['replica_saw_live_write']} | ro_405={res['replica_rejected_write_405']}"
+                )
+
+            # Check /metrics endpoint
+            m_resp = writer._client.get("/metrics")
+            metrics_ok = (
+                m_resp.status_code == 200
+                and "kura_queries_total" in m_resp.text
+                and "kura_cache_hits_total" in m_resp.text
+            )
+
+            # Verify graceful SIGTERM shutdown exits cleanly with code 0
+            assert writer.server.proc is not None
+            writer.server.proc.send_signal(signal.SIGTERM)
+            rc = writer.server.proc.wait(timeout=10)
+            sigterm_clean_exit = rc == 0
+            click.echo(f"[ops] /metrics ok={metrics_ok} | SIGTERM clean exit={sigterm_clean_exit} (rc={rc})")
+        finally:
+            replica.close()
+            writer.close()
+
+    payload = {
+        "dataset_spans": manifest["total_spans"],
+        "s3_latency_ms": s3_latency_ms,
+        "levels": levels,
+        "metrics_ok": metrics_ok,
+        "sigterm_clean_exit": sigterm_clean_exit,
+    }
+    results.parent.mkdir(parents=True, exist_ok=True)
+    results.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    c32 = levels[-1]
+    append_log(
+        log,
+        "concurrent-load",
+        f"Ran {duration_s}s concurrent mixed-read + live gzip OTLP write + read-only replica benchmark (c=16,32, 20ms S3 RTT)",
+        "Prove sustained multi-client QPS, p95/p99 tail latency, horizontal read-only replica sync, /metrics, and SIGTERM shutdown",
+        str(results),
+        f"c32_qps={c32['read_qps']} p50={c32['read_p50_ms']}ms p95={c32['read_p95_ms']}ms p99={c32['read_p99_ms']}ms err={c32['errors']} ro_sync={c32['replica_saw_live_write']} sigterm={sigterm_clean_exit}",
     )
 
 

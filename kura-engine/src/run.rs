@@ -844,6 +844,7 @@ pub(crate) async fn read_row_groups_trace_spans(
             KuraError::CorruptData("parquet window offset overflow".into())
         })?;
         let win_bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
+        let mut rg_jobs: Vec<(RowGroupRange, Bytes)> = Vec::with_capacity(win_rgs.len());
         for rg in win_rgs {
             let rel_s = (rg.byte_offset - win_start) as usize;
             let rel_e = rel_s
@@ -856,25 +857,47 @@ pub(crate) async fn read_row_groups_trace_spans(
                     win_bytes.len()
                 )));
             }
-            let rg_slice = win_bytes.slice(rel_s..rel_e);
-            out.extend(decode_row_group_trace_spans(routes, rg, rg_slice, row_intervals)?);
+            rg_jobs.push(((*rg).clone(), win_bytes.slice(rel_s..rel_e)));
         }
+        let parquet_len = routes.parquet_len;
+        let footer_offset = routes.parquet_footer_offset;
+        let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+        let intervals_owned = row_intervals.to_vec();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let mut batch_out = Vec::new();
+            for (rg, rg_slice) in rg_jobs {
+                batch_out.extend(decode_row_group_trace_spans(
+                    parquet_len,
+                    footer_offset,
+                    footer_bytes.clone(),
+                    &rg,
+                    rg_slice,
+                    &intervals_owned,
+                )?);
+            }
+            Ok::<_, KuraError>(batch_out)
+        })
+        .await
+        .map_err(|e| KuraError::Internal(format!("parquet decode join: {e}")))??;
+        out.extend(decoded);
     }
     Ok(out)
 }
 
 fn decode_row_group_trace_spans(
-    routes: &RoutesSidecar,
+    parquet_len: u64,
+    footer_offset: u64,
+    footer_bytes: Bytes,
     rg: &RowGroupRange,
     rg_bytes: Bytes,
     row_intervals: &[(u32, u32)],
 ) -> Result<Vec<TraceSpan>> {
     let reader = SingleRowGroupReader {
-        parquet_len: routes.parquet_len,
+        parquet_len,
         rg_offset: rg.byte_offset,
         rg_bytes,
-        footer_offset: routes.parquet_footer_offset,
-        footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
+        footer_offset,
+        footer_bytes,
     };
     let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;

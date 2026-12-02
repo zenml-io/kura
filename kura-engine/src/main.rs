@@ -34,10 +34,18 @@ struct Cli {
     compact_zstd_level: i32,
     #[arg(long, default_value_t = 55_000)]
     compact_batch_max_rows: usize,
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 32)]
     auto_compact_wal_runs: usize,
-    #[arg(long, default_value_t = 25_000)]
+    #[arg(long, default_value_t = 48_000)]
     auto_compact_wal_rows: usize,
+    #[arg(long, default_value_t = false)]
+    read_only: bool,
+    #[arg(long, default_value_t = 2_000)]
+    replica_poll_ms: u64,
+    #[arg(long)]
+    retention_days: Option<u32>,
+    #[arg(long, default_value_t = 3_600)]
+    orphan_gc_grace_secs: u64,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
 }
@@ -69,6 +77,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_spans_per_compacted_run: cli.compact_batch_max_rows.max(60_000),
         auto_compact_wal_runs: cli.auto_compact_wal_runs,
         auto_compact_wal_rows: cli.auto_compact_wal_rows,
+        read_only: cli.read_only,
+        replica_poll_ms: cli.replica_poll_ms,
+        retention_days: cli.retention_days,
+        orphan_gc_grace_secs: cli.orphan_gc_grace_secs,
     };
 
     let engine = Arc::new(Kura::open(cfg).await?);

@@ -1,17 +1,21 @@
 //! `Kura` engine handle coordinating ingest, compaction, recovery, and pinned queries.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
+use ulid::Ulid;
 
 use crate::catalog::{Catalog, WalPublishError, WalPublishResult};
+use crate::metrics::Metrics;
 use crate::model::{
-    AgentCount, CommitReceipt, KuraError, MetadataFilter, MetadataRow, Result, SearchSpansResponse,
-    Span, SpanBatch, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    AgentCount, CommitReceipt, GcReport, KuraError, MetadataFilter, MetadataRow, Result,
+    SearchSpansResponse, Span, SpanBatch, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::query::{
     execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
@@ -44,6 +48,14 @@ pub struct Config {
     pub auto_compact_wal_runs: usize,
     /// Automatic background compaction uncompacted WAL row count trigger.
     pub auto_compact_wal_rows: usize,
+    /// Stateless read-only replica mode: polls `CURRENT` ETag, never writes or fences `CURRENT`.
+    pub read_only: bool,
+    /// Poll interval in milliseconds for read-only replicas checking `CURRENT` ETag (default 2,000 ms).
+    pub replica_poll_ms: u64,
+    /// Optional retention window in days: runs whose `max_start_ms` is older are expired automatically.
+    pub retention_days: Option<u32>,
+    /// Minimum age in seconds before an unreferenced `runs/{ulid}.krun` object is swept by orphan GC (default 3,600s).
+    pub orphan_gc_grace_secs: u64,
 }
 
 impl Default for Config {
@@ -57,8 +69,12 @@ impl Default for Config {
             compact_zstd_level: 6,
             compact_batch_max_rows: 55_000,
             max_spans_per_compacted_run: 60_000,
-            auto_compact_wal_runs: 8,
-            auto_compact_wal_rows: 25_000,
+            auto_compact_wal_runs: 32,
+            auto_compact_wal_rows: 48_000,
+            read_only: false,
+            replica_poll_ms: 2_000,
+            retention_days: None,
+            orphan_gc_grace_secs: 3_600,
         }
     }
 }
@@ -98,6 +114,7 @@ pub struct EngineStats {
 pub struct Kura {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
+    metrics: Arc<Metrics>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
@@ -112,43 +129,73 @@ impl Drop for Kura {
 }
 
 impl Kura {
-    /// Open Kura against S3, recovering and fencing `CURRENT` without preloading sidecars.
+    /// Open Kura against S3. Writers recover and fence `CURRENT`; `--read-only` replicas
+    /// read `CURRENT` without fencing and poll its ETag for lock-free snapshot refreshes.
     pub async fn open(cfg: Config) -> Result<Self> {
+        let metrics = Arc::new(Metrics::default());
         let io = Arc::new(RunIo::s3(
             &cfg.s3,
             cfg.cache_max_bytes,
             cfg.disk_cache_dir.clone(),
             cfg.disk_cache_max_bytes,
+            metrics.clone(),
         )?);
-        let catalog = Arc::new(Catalog::open(io.clone()).await?);
-        Ok(Self::from_parts(io, catalog, cfg))
+        let catalog = if cfg.read_only {
+            Arc::new(Catalog::open_read_only(io.clone()).await?)
+        } else {
+            Arc::new(Catalog::open(io.clone()).await?)
+        };
+        Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
 
     /// In-memory constructor for fast deterministic unit tests.
     pub async fn open_in_memory(cfg: Config) -> Result<Self> {
+        let metrics = Arc::new(Metrics::default());
         let io = Arc::new(RunIo::in_memory(
             &cfg.s3.prefix,
             cfg.cache_max_bytes,
             cfg.disk_cache_dir.clone(),
             cfg.disk_cache_max_bytes,
+            metrics.clone(),
         )?);
-        let catalog = Arc::new(Catalog::open(io.clone()).await?);
-        Ok(Self::from_parts(io, catalog, cfg))
+        let catalog = if cfg.read_only {
+            Arc::new(Catalog::open_read_only(io.clone()).await?)
+        } else {
+            Arc::new(Catalog::open(io.clone()).await?)
+        };
+        Ok(Self::from_parts(io, catalog, metrics, cfg))
     }
 
-    fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, cfg: Config) -> Self {
+    fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, metrics: Arc<Metrics>, cfg: Config) -> Self {
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        if cfg.auto_compact_wal_runs > 0 {
+        if cfg.read_only {
+            let poll_cat = catalog.clone();
+            let poll_stop = shutdown.clone();
+            let poll_ms = cfg.replica_poll_ms.max(100);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                    if poll_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(e) = poll_cat.refresh_from_s3().await {
+                        tracing::warn!(error = %e, "read-only replica manifest refresh failed");
+                    }
+                }
+            });
+        } else if cfg.auto_compact_wal_runs > 0 {
             let bg_io = io.clone();
             let bg_cat = catalog.clone();
+            let bg_metrics = metrics.clone();
             let bg_lock = compact_lock.clone();
             let bg_notify = compact_notify.clone();
             let bg_stop = shutdown.clone();
             let bg_cfg = cfg.clone();
             tokio::spawn(async move {
+                let mut last_gc = Instant::now();
                 loop {
                     tokio::select! {
                         _ = bg_notify.notified() => {}
@@ -161,7 +208,7 @@ impl Kura {
                         if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
                             break;
                         }
-                        match compact_one_batch(&bg_io, &bg_cat, &bg_lock, &bg_cfg, false).await {
+                        match compact_one_batch(&bg_io, &bg_cat, &bg_metrics, &bg_lock, &bg_cfg, false).await {
                             Ok(Some(_)) => continue,
                             Ok(None) => break,
                             Err(e) => {
@@ -170,6 +217,17 @@ impl Kura {
                             }
                         }
                     }
+                    // Periodic retention expiry + safe orphan GC every 10 minutes if retention is configured.
+                    if bg_cfg.retention_days.is_some() && last_gc.elapsed() >= Duration::from_secs(600) {
+                        last_gc = Instant::now();
+                        let _ = run_gc_and_retention(
+                            &bg_io,
+                            &bg_cat,
+                            bg_cfg.retention_days,
+                            bg_cfg.orphan_gc_grace_secs,
+                        )
+                        .await;
+                    }
                 }
             });
         }
@@ -177,6 +235,7 @@ impl Kura {
         Self {
             io,
             catalog,
+            metrics,
             compact_lock,
             compact_notify,
             shutdown,
@@ -189,10 +248,56 @@ impl Kura {
         self.catalog.is_fenced_out()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.cfg.read_only
+    }
+
+    /// Trigger an immediate manifest refresh on a read-only replica.
+    pub async fn refresh_replica(&self) -> Result<bool> {
+        self.catalog.refresh_from_s3().await
+    }
+
+    /// Graceful shutdown hook: stops background workers, waits for any in-flight compaction batch
+    /// to finish publishing cleanly, and reclaims all drained retired S3 objects.
+    pub async fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.compact_notify.notify_one();
+        let _guard = self.compact_lock.lock().await;
+        self.catalog.reclaim_drained_retired().await;
+    }
+
+    /// Run retention expiry (`retention_days`, if set) and safe S3 orphan GC immediately.
+    pub async fn gc_and_retention(&self) -> Result<GcReport> {
+        if self.cfg.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot run retention or GC".into(),
+            ));
+        }
+        run_gc_and_retention(
+            &self.io,
+            &self.catalog,
+            self.cfg.retention_days,
+            self.cfg.orphan_gc_grace_secs,
+        )
+        .await
+    }
+
+    /// Render Prometheus text exposition metrics (`GET /metrics`).
+    pub fn render_metrics(&self) -> String {
+        let stats = self.stats();
+        self.metrics
+            .render_prometheus(&stats, self.is_fenced_out(), self.is_read_only())
+    }
+
     /// Durable, atomic ingest of one span batch.
     /// Runs upload + CAS commit on a spawned task so an HTTP client disconnect cannot cancel
     /// an in-flight S3 publication or leak inconsistent in-memory state.
     pub async fn ingest(&self, batch: SpanBatch) -> Result<CommitReceipt> {
+        if self.cfg.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot accept writes".into(),
+            ));
+        }
         if batch.spans.is_empty() {
             let snap = self.catalog.pin();
             return Ok(CommitReceipt {
@@ -212,6 +317,7 @@ impl Kura {
 
         let io = self.io.clone();
         let catalog = self.catalog.clone();
+        let metrics = self.metrics.clone();
         let compact_notify = self.compact_notify.clone();
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
@@ -233,17 +339,18 @@ impl Kura {
             .map_err(|e| KuraError::Internal(format!("wal build join: {e}")))??;
 
             // 1. Upload immutable WAL object via conditional create (`If-None-Match: *`).
-            // Since the run ID is a fresh ULID, `PreconditionFailed` on retry means our first
-            // attempt already landed on S3.
             match io
                 .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
-                .await?
+                .await
             {
-                PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed => {}
+                Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {}
+                Err(e) => {
+                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
 
             // 2. Atomically publish into CURRENT via If-Match CAS & install new ArcSwap view.
-            // Only delete the uploaded WAL object if S3 confirmed it is unreferenced.
             let res = catalog
                 .publish_wal(built.run_ref.clone(), batch_id, digest_hex)
                 .await;
@@ -253,6 +360,10 @@ impl Kura {
                     used_uploaded_run,
                 }) => {
                     if used_uploaded_run {
+                        metrics.ingest_batches.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .ingest_spans
+                            .fetch_add(receipt.spans_accepted as u64, Ordering::Relaxed);
                         admit_built_run_to_cache(&io, &built);
                         if auto_wal_runs > 0 {
                             let snap = catalog.pin();
@@ -273,10 +384,14 @@ impl Kura {
                     Ok(receipt)
                 }
                 Err(WalPublishError::ConfirmedNotPublished(e)) => {
+                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
                     io.delete_best_effort(&built.run_ref.object_key).await;
                     Err(e)
                 }
-                Err(WalPublishError::Uncertain(e)) => Err(e),
+                Err(WalPublishError::Uncertain(e)) => {
+                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
+                    Err(e)
+                }
             };
             catalog.reclaim_drained_retired().await;
             outcome
@@ -287,10 +402,15 @@ impl Kura {
 
     /// Drain all uncompacted WAL runs (and coalesce fragmented small compacted runs) in bounded-RAM
     /// batches of at most `compact_batch_max_rows` spans per step.
-    /// Already-full compacted runs are never rewritten, keeping RSS bounded even at 1M+ spans.
     pub async fn compact_all(&self) -> Result<CompactReport> {
+        if self.cfg.read_only {
+            return Err(KuraError::ReadOnly(
+                "read-only replica cannot run compaction".into(),
+            ));
+        }
         let io = self.io.clone();
         let catalog = self.catalog.clone();
+        let metrics = self.metrics.clone();
         let compact_lock = self.compact_lock.clone();
         let cfg = self.cfg.clone();
 
@@ -300,7 +420,7 @@ impl Kura {
             let mut total_rows_compacted = 0usize;
 
             while let Some((runs_in, rows_in)) =
-                compact_one_batch(&io, &catalog, &compact_lock, &cfg, true).await?
+                compact_one_batch(&io, &catalog, &metrics, &compact_lock, &cfg, true).await?
             {
                 total_runs_compacted += runs_in;
                 total_rows_compacted += rows_in;
@@ -332,33 +452,69 @@ impl Kura {
     }
 
     pub async fn query_trace(&self, trace_id: TraceId) -> Result<Vec<TraceSpan>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_trace_query(&self.io, &snap, trace_id).await
+        let res = execute_trace_query(&self.io, &snap, trace_id).await;
+        self.metrics.q_trace_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_trace_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn query_thread(&self, thread_id: &ThreadId) -> Result<Vec<TraceSpan>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_thread_query(&self.io, &snap, thread_id).await
+        let res = execute_thread_query(&self.io, &snap, thread_id).await;
+        self.metrics.q_thread_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_thread_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn query_filter(&self, filter: &MetadataFilter) -> Result<Vec<MetadataRow>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_filter_query(&self.io, &snap, filter).await
+        let res = execute_filter_query(&self.io, &snap, filter).await;
+        self.metrics.q_filter_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_filter_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn query_fts_count_by_agent(&self, needle: &str) -> Result<Vec<AgentCount>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_fts_count_by_agent(&self.io, &snap, needle).await
+        let res = execute_fts_count_by_agent(&self.io, &snap, needle).await;
+        self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_fts_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn query_trace_detail(&self, trace_id: TraceId) -> Result<Vec<Span>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_trace_detail_query(&self.io, &snap, trace_id).await
+        let res = execute_trace_detail_query(&self.io, &snap, trace_id).await;
+        self.metrics.q_trace_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_trace_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn query_thread_detail(&self, thread_id: &ThreadId) -> Result<Vec<Span>> {
+        let t0 = Instant::now();
         let snap = self.catalog.pin();
-        execute_thread_detail_query(&self.io, &snap, thread_id).await
+        let res = execute_thread_detail_query(&self.io, &snap, thread_id).await;
+        self.metrics.q_thread_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .q_thread_us_sum
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 
     pub async fn list_threads(
@@ -367,11 +523,17 @@ impl Kura {
         agent_filter: Option<&str>,
         status_filter: Option<&str>,
     ) -> Result<Vec<ThreadSummary>> {
+        self.metrics
+            .q_threads_list_count
+            .fetch_add(1, Ordering::Relaxed);
         let snap = self.catalog.pin();
         execute_list_threads(&self.io, &snap, limit, agent_filter, status_filter).await
     }
 
     pub async fn search_spans(&self, needle: &str, limit: usize) -> Result<SearchSpansResponse> {
+        self.metrics
+            .q_search_spans_count
+            .fetch_add(1, Ordering::Relaxed);
         let snap = self.catalog.pin();
         execute_fts_search_spans(&self.io, &snap, needle, limit).await
     }
@@ -409,6 +571,7 @@ impl Kura {
 async fn compact_one_batch(
     io: &Arc<RunIo>,
     catalog: &Arc<Catalog>,
+    metrics: &Arc<Metrics>,
     compact_lock: &Arc<Mutex<()>>,
     cfg: &Config,
     force_drain: bool,
@@ -493,9 +656,16 @@ async fn compact_one_batch(
     }
 
     let input_ids: Vec<String> = input_runs.iter().map(|r| r.id.clone()).collect();
-    let mut all_spans: Vec<Span> = Vec::with_capacity(acc_rows);
+    let mut read_futs = Vec::with_capacity(input_runs.len());
     for run in &input_runs {
-        let mut spans = read_all_run_spans_uncached(io, run).await?;
+        read_futs.push(read_all_run_spans_uncached(io, run));
+    }
+    let decoded_batches: Vec<Vec<Span>> = stream::iter(read_futs)
+        .buffer_unordered(8)
+        .try_collect()
+        .await?;
+    let mut all_spans: Vec<Span> = Vec::with_capacity(acc_rows);
+    for mut spans in decoded_batches {
         all_spans.append(&mut spans);
     }
     let total_rows = all_spans.len();
@@ -547,8 +717,65 @@ async fn compact_one_batch(
     }
 
     catalog.publish_compaction(&input_ids, uploaded_refs).await?;
+    metrics.compactions.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .compacted_rows
+        .fetch_add(total_rows as u64, Ordering::Relaxed);
     catalog.reclaim_drained_retired().await;
     Ok(Some((input_ids.len(), total_rows)))
+}
+
+async fn run_gc_and_retention(
+    io: &Arc<RunIo>,
+    catalog: &Arc<Catalog>,
+    retention_days: Option<u32>,
+    orphan_gc_grace_secs: u64,
+) -> Result<GcReport> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+
+    let mut runs_expired = 0usize;
+    if let Some(days) = retention_days {
+        let cutoff_ms = now_ms - i64::from(days) * 86_400_000;
+        runs_expired = catalog.expire_runs_older_than(cutoff_ms).await?;
+        catalog.reclaim_drained_retired().await;
+    }
+
+    // Pin live manifest BEFORE listing `runs/` so any newly created upload has a ULID newer
+    // than `now_ms - grace_ms` and can never be misclassified as an orphan.
+    let snap = catalog.pin();
+    let live_keys: HashSet<&str> = snap
+        .live_runs
+        .iter()
+        .map(|r| r.object_key.as_str())
+        .collect();
+    let grace_cutoff_ms = now_ms.saturating_sub((orphan_gc_grace_secs as i64) * 1_000);
+    let keys = io.list_keys("runs").await?;
+    let mut orphans_deleted = 0usize;
+    for key in keys {
+        if live_keys.contains(key.as_str()) {
+            continue;
+        }
+        let Some(fname) = key.rsplit('/').next() else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".krun") else {
+            continue;
+        };
+        let Ok(ulid) = Ulid::from_string(stem) else {
+            continue;
+        };
+        if (ulid.timestamp_ms() as i64) <= grace_cutoff_ms {
+            io.delete_best_effort(&key).await;
+            orphans_deleted += 1;
+        }
+    }
+    Ok(GcReport {
+        runs_expired,
+        orphans_deleted,
+    })
 }
 
 fn batch_digest_hex(spans: &[Span]) -> Result<String> {
@@ -823,6 +1050,7 @@ mod tests {
         drop(engine1);
 
         // Reopen a brand-new engine (empty RAM cache!) against the same S3 store + NVMe directory.
+        let metrics2 = Arc::new(Metrics::default());
         let io2 = Arc::new(
             RunIo::with_shared_store(
                 shared_store,
@@ -830,11 +1058,12 @@ mod tests {
                 cfg.cache_max_bytes,
                 cfg.disk_cache_dir.clone(),
                 cfg.disk_cache_max_bytes,
+                metrics2.clone(),
             )
             .unwrap(),
         );
         let cat2 = Arc::new(Catalog::open(io2.clone()).await.unwrap());
-        let engine2 = Kura::from_parts(io2, cat2, cfg);
+        let engine2 = Kura::from_parts(io2, cat2, metrics2, cfg);
 
         assert_eq!(engine2.query_trace(TraceId(50)).await.unwrap().len(), 1);
         assert_eq!(engine2.query_thread(&ThreadId("thread-nvme".into())).await.unwrap().len(), 1);
@@ -1028,5 +1257,136 @@ mod tests {
         let phrase = engine.search_spans("lock wait", 10).await.unwrap();
         assert_eq!(phrase.total_matches, 1);
         assert_eq!(phrase.hits[0].matched_field, "completion");
+    }
+
+    #[tokio::test]
+    async fn read_only_replica_refreshes_without_fencing_writer_and_rejects_writes() {
+        let writer_cfg = Config {
+            auto_compact_wal_runs: 0,
+            ..Default::default()
+        };
+        let writer = Kura::open_in_memory(writer_cfg.clone()).await.unwrap();
+        let shared = writer.io.shared_store();
+
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("w1".into()),
+                spans: vec![make_span(70, 700, "th-ro", 0, "agent-ro", "ok", 1_000, "first write")],
+            })
+            .await
+            .unwrap();
+
+        // Open a read-only replica on the same S3 store: MUST NOT fence the writer!
+        let ro_cfg = Config {
+            read_only: true,
+            replica_poll_ms: 5_000,
+            ..writer_cfg
+        };
+        let ro_metrics = Arc::new(Metrics::default());
+        let ro_io = Arc::new(
+            RunIo::with_shared_store(
+                shared,
+                &ro_cfg.s3.prefix,
+                ro_cfg.cache_max_bytes,
+                None,
+                0,
+                ro_metrics.clone(),
+            )
+            .unwrap(),
+        );
+        let ro_cat = Arc::new(Catalog::open_read_only(ro_io.clone()).await.unwrap());
+        let replica = Kura::from_parts(ro_io, ro_cat, ro_metrics, ro_cfg);
+
+        assert_eq!(replica.query_trace(TraceId(70)).await.unwrap().len(), 1);
+        assert!(matches!(
+            replica
+                .ingest(SpanBatch {
+                    batch_id: None,
+                    spans: vec![make_span(71, 701, "th-ro", 1, "agent-ro", "ok", 2_000, "blocked")],
+                })
+                .await,
+            Err(KuraError::ReadOnly(_))
+        ));
+
+        // Writer can still write freely (proves replica did NOT modify or fence CURRENT!).
+        writer
+            .ingest(SpanBatch {
+                batch_id: Some("w2".into()),
+                spans: vec![make_span(72, 702, "th-ro", 1, "agent-ro", "ok", 2_000, "second write")],
+            })
+            .await
+            .unwrap();
+        assert!(!writer.is_fenced_out());
+
+        // Replica refreshes via ETag check and sees batch 2 immediately.
+        assert!(replica.refresh_replica().await.unwrap());
+        assert_eq!(replica.query_thread(&ThreadId("th-ro".into())).await.unwrap().len(), 2);
+        // Second refresh with no changes is a no-op (HEAD ETag matched).
+        assert!(!replica.refresh_replica().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retention_ttl_safe_orphan_gc_and_prometheus_metrics() {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let ten_days_ago = now_ms - 10 * 86_400_000;
+
+        let cfg = Config {
+            auto_compact_wal_runs: 0,
+            retention_days: Some(7),
+            orphan_gc_grace_secs: 3_600,
+            ..Default::default()
+        };
+        let engine = Kura::open_in_memory(cfg).await.unwrap();
+
+        // Ingest 1 expired run (10 days old) and 1 fresh run (now).
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("old".into()),
+                spans: vec![make_span(80, 800, "th-old", 0, "agent-ttl", "ok", ten_days_ago, "expired")],
+            })
+            .await
+            .unwrap();
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("fresh".into()),
+                spans: vec![make_span(81, 801, "th-fresh", 0, "agent-ttl", "ok", now_ms, "active")],
+            })
+            .await
+            .unwrap();
+
+        // Plant 1 old orphan (2 hours old -> MUST be deleted) and 1 fresh orphan (now -> MUST be preserved!).
+        let old_ulid = Ulid::from_parts((now_ms - 7_200_000) as u64, 42);
+        let fresh_ulid = Ulid::from_parts(now_ms as u64, 43);
+        let old_orphan = engine.io.prefixed_key(&format!("runs/{old_ulid}.krun"));
+        let fresh_orphan = engine.io.prefixed_key(&format!("runs/{fresh_ulid}.krun"));
+        engine
+            .io
+            .put_if_absent(&old_orphan, bytes::Bytes::from_static(b"orphan-old"))
+            .await
+            .unwrap();
+        engine
+            .io
+            .put_if_absent(&fresh_orphan, bytes::Bytes::from_static(b"orphan-fresh"))
+            .await
+            .unwrap();
+
+        let rep = engine.gc_and_retention().await.unwrap();
+        assert_eq!(rep.runs_expired, 1);
+        assert_eq!(rep.orphans_deleted, 1);
+
+        // Old run expired, fresh run intact, old orphan deleted, fresh orphan preserved within grace!
+        assert_eq!(engine.query_trace(TraceId(80)).await.unwrap().len(), 0);
+        assert_eq!(engine.query_trace(TraceId(81)).await.unwrap().len(), 1);
+        assert!(engine.io.get_with_etag(&old_orphan).await.unwrap().is_none());
+        assert!(engine.io.get_with_etag(&fresh_orphan).await.unwrap().is_some());
+
+        // Prometheus exposition contains live counters & gauges.
+        let prom = engine.render_metrics();
+        assert!(prom.contains("kura_ingest_batches_total 2"));
+        assert!(prom.contains("kura_queries_total{query=\"trace\"} 2"));
+        assert!(prom.contains("kura_live_runs 1"));
     }
 }

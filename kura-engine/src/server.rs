@@ -66,6 +66,7 @@ impl From<TraceSpan> for SpanWireOut {
 fn map_err(e: KuraError) -> (StatusCode, String) {
     match e {
         KuraError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+        KuraError::ReadOnly(msg) => (StatusCode::METHOD_NOT_ALLOWED, msg),
         KuraError::StorageUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         KuraError::ManifestConflict(msg) => (StatusCode::CONFLICT, msg),
         KuraError::CorruptData(msg) | KuraError::Internal(msg) => {
@@ -162,12 +163,14 @@ fn stream_full_spans_ndjson(spans: Vec<Span>) -> Response {
 pub fn router(engine: Arc<Kura>) -> Router {
     Router::new()
         .route("/", get(handle_ui))
+        .route("/metrics", get(handle_metrics))
         .route("/v1/healthz", get(handle_healthz))
         .route("/v1/readyz", get(handle_readyz))
         .route("/v1/stats", get(handle_stats))
         .route("/v1/traces", post(handle_otlp_traces))
         .route("/v1/ingest", post(handle_ingest))
         .route("/v1/compact", post(handle_compact))
+        .route("/v1/admin/gc", post(handle_admin_gc))
         .route("/v1/threads", get(handle_list_threads))
         .route("/v1/traces/{trace_id}", get(handle_get_trace))
         .route("/v1/threads/{thread_id}", get(handle_get_thread))
@@ -182,10 +185,55 @@ async fn handle_ui() -> Html<&'static str> {
     Html(EMBEDDED_UI_HTML)
 }
 
+async fn handle_metrics(State(engine): State<Arc<Kura>>) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        engine.render_metrics(),
+    )
+        .into_response()
+}
+
+async fn handle_admin_gc(
+    State(engine): State<Arc<Kura>>,
+) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let report = engine.gc_and_retention().await.map_err(map_err)?;
+    Ok(Json(report))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    tracing::info!(addr = %listen_addr, "kura http server listening");
-    axum::serve(listener, router(engine)).await
+    tracing::info!(addr = %listen_addr, read_only = engine.is_read_only(), "kura http server listening");
+    let eng_for_shutdown = engine.clone();
+    axum::serve(listener, router(engine))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    eng_for_shutdown.shutdown().await;
+    Ok(())
 }
 
 async fn handle_healthz() -> Json<serde_json::Value> {
