@@ -2,13 +2,14 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use crate::catalog::{Catalog, WalPublishError, WalPublishResult};
@@ -59,6 +60,11 @@ pub struct Config {
     /// Minimum wall-clock grace delay in seconds before deleting retired runs (after local readers
     /// drain), protecting stateless `--read-only` replicas across polling intervals (default 30s).
     pub retired_deletion_grace_secs: u64,
+    /// Maximum number of concurrent HTTP ingest requests admitted before backpressure (default 16).
+    pub max_concurrent_ingests: usize,
+    /// Optional bearer token protecting admin endpoints (`/v1/compact`, `/v1/admin/gc`).
+    #[serde(default)]
+    pub admin_token: Option<String>,
 }
 
 impl Default for Config {
@@ -79,6 +85,8 @@ impl Default for Config {
             retention_days: None,
             orphan_gc_grace_secs: 3_600,
             retired_deletion_grace_secs: 30,
+            max_concurrent_ingests: 16,
+            admin_token: None,
         }
     }
 }
@@ -149,13 +157,37 @@ impl Drop for InFlightUploadGuard {
     }
 }
 
+struct WriteActivityGuard {
+    active: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl WriteActivityGuard {
+    fn enter(active: Arc<AtomicUsize>, drained: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self { active, drained }
+    }
+}
+
+impl Drop for WriteActivityGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+}
+
 pub struct Kura {
     io: Arc<RunIo>,
     catalog: Arc<Catalog>,
     metrics: Arc<Metrics>,
     in_flight_uploads: Arc<std::sync::Mutex<HashSet<String>>>,
+    active_writes: Arc<AtomicUsize>,
+    writes_drained: Arc<Notify>,
+    bg_tasks: Mutex<Vec<JoinHandle<()>>>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
+    shutdown_notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     cfg: Config,
 }
@@ -163,7 +195,8 @@ pub struct Kura {
 impl Drop for Kura {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.compact_notify.notify_one();
+        self.compact_notify.notify_waiters();
+        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -219,17 +252,25 @@ impl Kura {
 
     fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, metrics: Arc<Metrics>, cfg: Config) -> Self {
         let in_flight_uploads = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let active_writes = Arc::new(AtomicUsize::new(0));
+        let writes_drained = Arc::new(Notify::new());
         let compact_lock = Arc::new(Mutex::new(()));
         let compact_notify = Arc::new(Notify::new());
+        let shutdown_notify = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
+        let mut bg_tasks = Vec::new();
 
         if cfg.read_only {
             let poll_cat = catalog.clone();
             let poll_stop = shutdown.clone();
+            let poll_stop_notify = shutdown_notify.clone();
             let poll_ms = cfg.replica_poll_ms.max(100);
-            tokio::spawn(async move {
+            bg_tasks.push(tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                    tokio::select! {
+                        _ = poll_stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                    }
                     if poll_stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -237,69 +278,87 @@ impl Kura {
                         tracing::warn!(error = %e, "read-only replica manifest refresh failed");
                     }
                 }
-            });
-        } else if cfg.auto_compact_wal_runs > 0 {
-            let bg_io = io.clone();
-            let bg_cat = catalog.clone();
-            let bg_metrics = metrics.clone();
-            let bg_uploads = in_flight_uploads.clone();
-            let bg_lock = compact_lock.clone();
-            let bg_notify = compact_notify.clone();
-            let bg_stop = shutdown.clone();
-            let bg_cfg = cfg.clone();
-            tokio::spawn(async move {
-                let mut last_gc = Instant::now();
-                loop {
-                    tokio::select! {
-                        _ = bg_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    }
-                    if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
-                        break;
-                    }
+            }));
+        } else {
+            if cfg.auto_compact_wal_runs > 0 {
+                let bg_io = io.clone();
+                let bg_cat = catalog.clone();
+                let bg_metrics = metrics.clone();
+                let bg_uploads = in_flight_uploads.clone();
+                let bg_lock = compact_lock.clone();
+                let bg_notify = compact_notify.clone();
+                let bg_stop_notify = shutdown_notify.clone();
+                let bg_stop = shutdown.clone();
+                let bg_cfg = cfg.clone();
+                bg_tasks.push(tokio::spawn(async move {
                     loop {
+                        tokio::select! {
+                            _ = bg_stop_notify.notified() => break,
+                            _ = bg_notify.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
                         if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
                             break;
                         }
-                        match compact_one_batch(
-                            &bg_io,
-                            &bg_cat,
-                            &bg_metrics,
-                            &bg_uploads,
-                            &bg_lock,
-                            &bg_cfg,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(Some(_)) => continue,
-                            Ok(None) => break,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "background compaction batch failed; will retry");
+                        loop {
+                            if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
                                 break;
+                            }
+                            match compact_one_batch(
+                                &bg_io,
+                                &bg_cat,
+                                &bg_metrics,
+                                &bg_uploads,
+                                &bg_lock,
+                                &bg_cfg,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(Some(_)) => continue,
+                                Ok(None) => break,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "background compaction batch failed; will retry");
+                                    break;
+                                }
                             }
                         }
                     }
-                    if bg_stop.load(Ordering::Acquire) || bg_cat.is_fenced_out() {
+                }));
+            }
+
+            // Independent periodic retention + safe orphan GC + retired-reclaim loop.
+            // Runs every 10 minutes even when `auto_compact_wal_runs == 0`, when `retention_days`
+            // is unset (to sweep crash orphans), or under continuous WAL compaction backlog.
+            let gc_io = io.clone();
+            let gc_cat = catalog.clone();
+            let gc_uploads = in_flight_uploads.clone();
+            let gc_stop = shutdown.clone();
+            let gc_stop_notify = shutdown_notify.clone();
+            let retention_days = cfg.retention_days;
+            let orphan_grace_secs = cfg.orphan_gc_grace_secs;
+            bg_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = gc_stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+                    }
+                    if gc_stop.load(Ordering::Acquire) || gc_cat.is_fenced_out() {
                         break;
                     }
-                    // Periodic retention expiry + safe orphan GC every 10 minutes if retention is configured.
-                    if bg_cfg.retention_days.is_some() && last_gc.elapsed() >= Duration::from_secs(600) {
-                        last_gc = Instant::now();
-                        if let Err(e) = run_gc_and_retention(
-                            &bg_io,
-                            &bg_cat,
-                            &bg_uploads,
-                            bg_cfg.retention_days,
-                            bg_cfg.orphan_gc_grace_secs,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %e, "background retention/GC sweep failed");
-                        }
+                    if let Err(e) = run_gc_and_retention(
+                        &gc_io,
+                        &gc_cat,
+                        &gc_uploads,
+                        retention_days,
+                        orphan_grace_secs,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "background retention/GC sweep failed");
                     }
                 }
-            });
+            }));
         }
 
         Self {
@@ -307,8 +366,12 @@ impl Kura {
             catalog,
             metrics,
             in_flight_uploads,
+            active_writes,
+            writes_drained,
+            bg_tasks: Mutex::new(bg_tasks),
             compact_lock,
             compact_notify,
+            shutdown_notify,
             shutdown,
             cfg,
         }
@@ -323,16 +386,45 @@ impl Kura {
         self.cfg.read_only
     }
 
+    pub fn max_concurrent_ingests(&self) -> usize {
+        self.cfg.max_concurrent_ingests.max(1)
+    }
+
+    pub fn admin_token(&self) -> Option<&str> {
+        self.cfg.admin_token.as_deref()
+    }
+
     /// Trigger an immediate manifest refresh on a read-only replica.
     pub async fn refresh_replica(&self) -> Result<bool> {
         self.catalog.refresh_from_s3().await
     }
 
-    /// Graceful shutdown hook: stops background workers, waits for any in-flight compaction batch
-    /// to finish publishing cleanly, and reclaims all drained retired S3 objects.
+    /// Graceful shutdown hook: stops admitting new writes, wakes and awaits all background
+    /// maintenance workers, drains all in-flight ingest and compaction tasks, and reclaims
+    /// eligible retired S3 objects.
     pub async fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        self.compact_notify.notify_one();
+        self.compact_notify.notify_waiters();
+        self.shutdown_notify.notify_waiters();
+
+        // Await all background maintenance workers (compaction, retention/GC, replica poller).
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.bg_tasks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+
+        // Wait for all tracked detached ingest/compaction tasks to finish publishing cleanly.
+        while self.active_writes.load(Ordering::Acquire) > 0 {
+            let notified = self.writes_drained.notified();
+            if self.active_writes.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+
         let _guard = self.compact_lock.lock().await;
         self.catalog.reclaim_drained_retired().await;
     }
@@ -370,6 +462,11 @@ impl Kura {
                 "read-only replica cannot accept writes".into(),
             ));
         }
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(KuraError::StorageUnavailable(
+                "engine is shutting down".into(),
+            ));
+        }
         if batch.spans.is_empty() {
             let snap = self.catalog.pin();
             return Ok(CommitReceipt {
@@ -378,13 +475,6 @@ impl Kura {
                 spans_accepted: 0,
                 object_bytes: 0,
             });
-        }
-
-        let digest_hex = batch_digest_hex(&batch.spans)?;
-        if let Some(ref bid) = batch.batch_id {
-            if let Some(existing) = self.catalog.check_receipt(bid, &digest_hex)? {
-                return Ok(existing);
-            }
         }
 
         let io = self.io.clone();
@@ -396,9 +486,31 @@ impl Kura {
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
         let spans = batch.spans;
-        let batch_id = batch.batch_id;
+        let explicit_batch_id = batch.batch_id;
+        let write_guard = WriteActivityGuard::enter(
+            self.active_writes.clone(),
+            self.writes_drained.clone(),
+        );
 
         tokio::spawn(async move {
+            let _write_guard = write_guard;
+            // Stream-hash canonical spans on spawn_blocking (zero giant intermediate buffer).
+            let (spans, digest_hex) = tokio::task::spawn_blocking(move || {
+                let digest = batch_digest_hex(&spans)?;
+                Ok::<_, KuraError>((spans, digest))
+            })
+            .await
+            .map_err(|e| KuraError::Internal(format!("digest join: {e}")))??;
+
+            // Derive an implicit idempotent batch_id from payload digest when omitted (e.g. OTLP)
+            // so client timeout + retry deduplicates cleanly instead of duplicating spans!
+            let effective_batch_id = explicit_batch_id
+                .unwrap_or_else(|| format!("auto:{digest_hex}"));
+
+            if let Some(existing) = catalog.check_receipt(&effective_batch_id, &digest_hex)? {
+                return Ok(existing);
+            }
+
             let io_for_key = io.clone();
             let built = tokio::task::spawn_blocking(move || {
                 build_run(
@@ -429,7 +541,7 @@ impl Kura {
 
             // 2. Atomically publish into CURRENT via If-Match CAS & install new ArcSwap view.
             let res = catalog
-                .publish_wal(built.run_ref.clone(), batch_id, digest_hex)
+                .publish_wal(built.run_ref.clone(), Some(effective_batch_id), digest_hex)
                 .await;
             let outcome = match res {
                 Ok(WalPublishResult {
@@ -485,29 +597,43 @@ impl Kura {
                 "read-only replica cannot run compaction".into(),
             ));
         }
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(KuraError::StorageUnavailable(
+                "engine is shutting down".into(),
+            ));
+        }
         let io = self.io.clone();
         let catalog = self.catalog.clone();
         let metrics = self.metrics.clone();
         let in_flight_uploads = self.in_flight_uploads.clone();
         let compact_lock = self.compact_lock.clone();
+        let shutdown = self.shutdown.clone();
         let cfg = self.cfg.clone();
+        let write_guard = WriteActivityGuard::enter(
+            self.active_writes.clone(),
+            self.writes_drained.clone(),
+        );
 
         tokio::spawn(async move {
+            let _write_guard = write_guard;
             let started = Instant::now();
             let mut total_runs_compacted = 0usize;
             let mut total_rows_compacted = 0usize;
 
-            while let Some((runs_in, rows_in)) = compact_one_batch(
-                &io,
-                &catalog,
-                &metrics,
-                &in_flight_uploads,
-                &compact_lock,
-                &cfg,
-                true,
-            )
-            .await?
-            {
+            while !shutdown.load(Ordering::Acquire) {
+                let Some((runs_in, rows_in)) = compact_one_batch(
+                    &io,
+                    &catalog,
+                    &metrics,
+                    &in_flight_uploads,
+                    &compact_lock,
+                    &cfg,
+                    true,
+                )
+                .await?
+                else {
+                    break;
+                };
                 total_runs_compacted += runs_in;
                 total_rows_compacted += rows_in;
             }
@@ -716,14 +842,22 @@ async fn compact_one_batch(
                 }
             }
         }
-    } else if force_drain {
+    } else {
         // Coalesce fragmented small compacted runs whose sum fits within one bounded batch.
+        // Background compaction merges once >= 4 small runs accumulate so steady OTLP traffic
+        // cannot fragment CURRENT into hundreds of tiny runs; manual drain merges >= 2.
+        let min_small_runs = if force_drain { 2 } else { 4 };
+        let max_small_rows = if force_drain {
+            (max_batch_rows * 3) / 4
+        } else {
+            max_batch_rows / 2
+        };
         let mut small: Vec<RunRef> = compacted_runs
             .into_iter()
-            .filter(|r| (r.row_count as usize) < (max_batch_rows * 3) / 4)
+            .filter(|r| (r.row_count as usize) < max_small_rows)
             .collect();
         small.sort_by_key(|r| r.row_count);
-        if small.len() >= 2
+        if small.len() >= min_small_runs
             && (small[0].row_count as usize) + (small[1].row_count as usize) <= max_batch_rows
         {
             for r in small {
@@ -747,8 +881,9 @@ async fn compact_one_batch(
     for run in &input_runs {
         read_futs.push(read_all_run_spans_uncached(io, run));
     }
+    // Cap concurrent WAL decoding at 2 to bound peak compaction RSS (~1.6 GB at 1M spans).
     let decoded_batches: Vec<Vec<Span>> = stream::iter(read_futs)
-        .buffer_unordered(8)
+        .buffer_unordered(2)
         .try_collect()
         .await?;
     let mut all_spans: Vec<Span> = Vec::with_capacity(acc_rows);
@@ -901,9 +1036,10 @@ async fn run_gc_and_retention(
 }
 
 fn batch_digest_hex(spans: &[Span]) -> Result<String> {
-    let encoded = bincode::serialize(spans)
+    let mut hasher = blake3::Hasher::new();
+    bincode::serialize_into(&mut hasher, spans)
         .map_err(|e| KuraError::Internal(format!("batch digest encode: {e}")))?;
-    Ok(blake3::hash(&encoded).to_hex().to_string())
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(test)]
@@ -1756,5 +1892,218 @@ mod tests {
         engine.compact_all().await.unwrap();
         assert_eq!(engine.query_trace(TraceId(95)).await.unwrap().len(), 1);
         assert_eq!(engine.list_threads(10, None, None).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wave2_phrase_fts_recency_list_threads_dedup_otlp_hardening_and_tier_merge() {
+        use crate::wire::{decode_otlp_json, decompress_http_body};
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let engine = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // 1. Split one trace across TWO WAL batches: list_threads MUST report trace_count == 1
+        //    both before AND after compaction, and deterministic earliest agent ("agent-early").
+        engine
+            .ingest(SpanBatch {
+                batch_id: None, // Also exercises implicit digest batch_id!
+                spans: vec![
+                    make_span(100, 1001, "aaa-old", 0, "agent-early", "ok", 1_000, "hit rate limit early"),
+                    make_span(101, 1002, "th-split", 0, "agent-early", "ok", 2_000, "part one"),
+                ],
+            })
+            .await
+            .unwrap();
+        // Exact duplicate retry with batch_id: None MUST deduplicate via implicit digest receipt!
+        let dup_rec = engine
+            .ingest(SpanBatch {
+                batch_id: None,
+                spans: vec![
+                    make_span(100, 1001, "aaa-old", 0, "agent-early", "ok", 1_000, "hit rate limit early"),
+                    make_span(101, 1002, "th-split", 0, "agent-early", "ok", 2_000, "part one"),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(engine.stats().total_rows, 2, "implicit digest batch_id must deduplicate retries");
+        assert_eq!(dup_rec.spans_accepted, 2);
+
+        engine
+            .ingest(SpanBatch {
+                batch_id: None,
+                spans: vec![
+                    make_span(101, 1003, "th-split", 1, "agent-late", "ok", 5_000, "part two"),
+                    make_span(102, 1004, "zzz-new", 0, "agent-late", "ok", 9_000, "hit rate limit newest"),
+                ],
+            })
+            .await
+            .unwrap();
+
+        // Verify list_threads trace_count == 1 BEFORE compaction and deterministic earliest agent
+        let th_before = engine.list_threads(10, None, None).await.unwrap();
+        let split_before = th_before.iter().find(|t| t.thread_id == "th-split").unwrap();
+        assert_eq!(split_before.trace_count, 1, "split trace must not be double-counted across WALs");
+        assert_eq!(split_before.agent, "agent-early");
+
+        // Verify recency-first search_spans: with limit=1, "zzz-new" (t=9000) beats "aaa-old" (t=1000)!
+        let top1_word = engine.search_spans("newest", 1).await.unwrap();
+        assert_eq!(top1_word.hits.len(), 1);
+        assert_eq!(top1_word.hits[0].thread_id, "zzz-new");
+
+        let top1_both = engine.search_spans("limit", 1).await.unwrap();
+        assert_eq!(top1_both.total_matches, 2);
+        assert_eq!(top1_both.hits.len(), 1);
+        assert_eq!(
+            top1_both.hits[0].thread_id, "zzz-new",
+            "search_spans must rank newest match first, not alphabetically earliest thread!"
+        );
+
+        // Phrase search with space uses FTS fragment intersection + uncached verification
+        let phrase_counts = engine.query_fts_count_by_agent("rate limit").await.unwrap();
+        assert_eq!(phrase_counts.iter().map(|c| c.match_count).sum::<u64>(), 2);
+        let phrase_hits = engine.search_spans("rate limit", 1).await.unwrap();
+        assert_eq!(phrase_hits.total_matches, 2);
+        assert_eq!(phrase_hits.hits[0].thread_id, "zzz-new");
+
+        // Compaction preserves exact same list_threads counts & agent
+        engine.compact_all().await.unwrap();
+        let th_after = engine.list_threads(10, None, None).await.unwrap();
+        let split_after = th_after.iter().find(|t| t.thread_id == "th-split").unwrap();
+        assert_eq!(split_after.trace_count, 1);
+        assert_eq!(split_after.agent, "agent-early");
+
+        // 2. Multi-member gzip (MultiGzDecoder) must decompress all concatenated members!
+        let mut m1 = GzEncoder::new(Vec::new(), Compression::default());
+        m1.write_all(b"hello ").unwrap();
+        let mut combined_gz = m1.finish().unwrap();
+        let mut m2 = GzEncoder::new(Vec::new(), Compression::default());
+        m2.write_all(b"world").unwrap();
+        combined_gz.extend_from_slice(&m2.finish().unwrap());
+        assert_eq!(
+            decompress_http_body(&combined_gz, Some("gzip"), 1024).unwrap(),
+            b"hello world"
+        );
+
+        // 3. OTLP attribute precedence (user.id must not clobber agent), indexed prompt keys,
+        //    no wide payload duplication in attributes_json, exception event preserved, and thread_id cap!
+        let otlp_json = br#"{
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc-fallback"}}]},
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "0102030405060708090a0b0c0d0e0f10",
+                        "spanId": "0102030405060708",
+                        "name": "llm.call",
+                        "startTimeUnixNano": "1700000000000000000",
+                        "endTimeUnixNano": "1700000001000000000",
+                        "attributes": [
+                            {"key": "gen_ai.agent.name", "value": {"stringValue": "real-agent"}},
+                            {"key": "user.id", "value": {"stringValue": "end-user-999"}},
+                            {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "indexed prompt text"}},
+                            {"key": "gen_ai.completion.0.content", "value": {"stringValue": "indexed completion text"}}
+                        ],
+                        "events": [
+                            {"name": "exception", "attributes": [{"key": "exception.message", "value": {"stringValue": "boom timeout"}}]}
+                        ]
+                    }]
+                }]
+            }]
+        }"#;
+        let decoded = decode_otlp_json(otlp_json).unwrap();
+        let sp = &decoded.spans[0];
+        assert_eq!(sp.agent, "real-agent", "user.id must not overwrite gen_ai.agent.name");
+        assert_eq!(sp.prompt.as_deref(), Some("indexed prompt text"));
+        assert_eq!(sp.completion.as_deref(), Some("indexed completion text"));
+        assert!(sp.tool_io_text.as_deref().unwrap().contains("boom timeout"));
+        assert!(!sp.attributes_json.contains("indexed prompt text"), "wide prompt must not be duplicated into attributes_json");
+        assert!(sp.attributes_json.contains("end-user-999"));
+        assert!(sp.attributes_json.contains("_events"));
+
+        // Oversized thread_id (>256 B) rejected at wire boundary
+        let giant_tid = "x".repeat(300);
+        let bad_tid = format!(
+            r#"{{"spans":[{{"trace_id":"0102030405060708090a0b0c0d0e0f10","span_id":"0102030405060708","thread_id":"{giant_tid}","agent":"a","name":"n","start_time_ms":1,"end_time_ms":2}}]}}"#
+        );
+        assert!(matches!(
+            crate::wire::decode_json_batch(bad_tid.as_bytes()),
+            Err(KuraError::InvalidInput(_))
+        ));
+
+        // 4. Background compaction (force_drain=false) merges small compacted runs automatically!
+        let merge_eng = Kura::open_in_memory(Config {
+            auto_compact_wal_runs: 0,
+            compact_batch_max_rows: 100,
+            max_spans_per_compacted_run: 100,
+            retired_deletion_grace_secs: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // Create 4 small compacted runs (1 span each) via manual single-WAL compactions.
+        for i in 0..4u128 {
+            merge_eng
+                .ingest(SpanBatch {
+                    batch_id: Some(format!("sm-{i}")),
+                    spans: vec![make_span(200 + i, 2000 + i, &format!("th-sm-{i}"), 0, "a", "ok", 1_000 + i as i64, "p")],
+                })
+                .await
+                .unwrap();
+            // Compact just that single WAL into a 1-row compacted run using direct compact_one_batch
+            // with force_drain=true only if 1 WAL; wait: compact_all merges small runs too!
+            // Instead build 4 compacted runs directly via publish_compaction-like single steps:
+            let snap = merge_eng.catalog.pin();
+            let wal = snap.live_runs.iter().find(|r| r.kind == RunKind::Wal).unwrap().clone();
+            let built = build_run(
+                vec![make_span(200 + i, 2000 + i, &format!("th-sm-{i}"), 0, "a", "ok", 1_000 + i as i64, "p")],
+                RunKind::Compacted,
+                |id| merge_eng.io.prefixed_key(&format!("runs/{id}.krun")),
+                3,
+            )
+            .unwrap();
+            merge_eng
+                .io
+                .put_if_absent(&built.run_ref.object_key, built.object_bytes)
+                .await
+                .unwrap();
+            merge_eng
+                .catalog
+                .publish_compaction(&[wal.id], vec![built.run_ref])
+                .await
+                .unwrap();
+        }
+        assert_eq!(merge_eng.stats().compacted_runs, 4);
+        // Background compaction (force_drain=false) MUST merge those 4 small compacted runs into 1!
+        let merged = compact_one_batch(
+            &merge_eng.io,
+            &merge_eng.catalog,
+            &merge_eng.metrics,
+            &merge_eng.in_flight_uploads,
+            &merge_eng.compact_lock,
+            &merge_eng.cfg,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(merged.is_some());
+        assert_eq!(merge_eng.stats().compacted_runs, 1);
+
+        // Graceful shutdown drains cleanly and rejects subsequent writes
+        merge_eng.shutdown().await;
+        assert!(matches!(
+            merge_eng
+                .ingest(SpanBatch {
+                    batch_id: None,
+                    spans: vec![make_span(999, 9999, "th-post", 0, "a", "ok", 1, "x")],
+                })
+                .await,
+            Err(KuraError::StorageUnavailable(_))
+        ));
     }
 }

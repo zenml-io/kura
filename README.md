@@ -11,13 +11,13 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 - **We tried [Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store). It is very fast once data is already in RAM, *but* it inflated 1.27 GB of traces into **634 MB** (30× bigger than Parquet), downloaded the entire 634 MB file just to display 9 spans (**2.2 seconds** on a cold read), required a separate Postgres database, rejected binary OpenTelemetry (`HTTP 415`), and had a 1-second bug where fresh queries returned empty right after compaction.
 - **We tried DuckDB over Parquet & Vortex on S3.** Parquet compressed those same traces down to **21 MB** (great S3 bills!), *but* searching prompts for an error keyword had to scan every file linearly (**3.4–4.9 seconds** at 1M spans), warm queries still hit S3 to check file headers (~50–84 ms floor), Vortex inflated text 8× and bypassed DuckDB's cache, and neither ships with OpenTelemetry ingestion.
 
-**What Kura does instead:** Kura combines the best half of each. It stores your traces in standard compressed Parquet on S3 (tiny bills — **22 MB** at 50k spans, **464 MB** for 1M spans / 26.7 GB raw), packs three tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
+**What Kura does instead:** Kura combines the best half of each. It stores your traces in standard compressed Parquet on S3 (tiny bills — **22 MB** at 50k spans, **462 MB** for 1M spans / 26.7 GB raw), packs three tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
 - **28× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
 - **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
 - **Zero S3 calls after a container restart** when local NVMe caching is enabled (**6–48 ms** post-restart across all 4 queries at 1M spans).
 - **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
-- **Production-ready ops:** stateless `--read-only` replicas (ETag polling, zero Postgres), `--retention-days` TTL + orphan GC, Prometheus `/metrics`, graceful `SIGTERM` shutdown, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
+- **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
 
 ---
 

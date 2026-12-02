@@ -423,7 +423,7 @@ impl Catalog {
             let mut expired_ids = Vec::new();
             let mut retired_keys = Vec::new();
             for run in &gate.manifest.live_runs {
-                if run.max_start_ms < cutoff_ms {
+                if run.retention_timestamp_ms() < cutoff_ms {
                     expired_ids.push(run.id.clone());
                     retired_keys.push(run.object_key.clone());
                 } else {
@@ -976,6 +976,7 @@ mod tests {
             row_count: 1,
             min_start_ms: 1,
             max_start_ms: 2,
+            max_arrival_ms: 2,
             min_trace_id: crate::model::TraceId(1),
             max_trace_id: crate::model::TraceId(1),
             min_thread_id: "t1".into(),

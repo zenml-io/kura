@@ -243,9 +243,20 @@ impl RunIo {
             }
         }
         let raw = self.get_range_cached(key, start, len).await?;
-        let (decoded, est_bytes) = tokio::task::spawn_blocking(move || decode_fn(&raw))
+        let decoded_res = tokio::task::spawn_blocking(move || decode_fn(&raw))
             .await
-            .map_err(|e| KuraError::Internal(format!("sidecar decode join: {e}")))??;
+            .map_err(|e| KuraError::Internal(format!("sidecar decode join: {e}")))?;
+        let (decoded, est_bytes) = match decoded_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Evict potentially corrupt RAM/NVMe cache entries so subsequent requests re-fetch from S3.
+                self.cache.invalidate(&rk);
+                if let Some(ref disk) = self.disk_cache {
+                    disk.invalidate(key, start, len);
+                }
+                return Err(e);
+            }
+        };
         let arc = Arc::new(decoded);
         let weight = est_bytes.clamp(64, u32::MAX as usize) as u32;
         if (weight as u64) <= self.max_cache_entry_bytes {

@@ -14,6 +14,7 @@ use futures::stream;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::engine::Kura;
 use crate::model::{KuraError, MetadataFilter, Span, SpanId, ThreadId, TraceId, TraceSpan};
@@ -23,6 +24,12 @@ use crate::wire::{
 
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
+
+#[derive(Clone)]
+struct ServerState {
+    engine: Arc<Kura>,
+    ingest_sem: Arc<Semaphore>,
+}
 
 #[derive(Serialize)]
 struct SpanWireOut {
@@ -73,6 +80,38 @@ fn map_err(e: KuraError) -> (StatusCode, String) {
             (StatusCode::INTERNAL_SERVER_ERROR, msg)
         }
     }
+}
+
+/// On ingest endpoints, map `ManifestConflict` to `503 Service Unavailable` so OpenTelemetry
+/// SDKs and retry-capable clients retry transient failovers instead of dropping spans on `409`.
+fn map_ingest_err(e: KuraError) -> (StatusCode, String) {
+    match e {
+        KuraError::ManifestConflict(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+        other => map_err(other),
+    }
+}
+
+fn verify_admin_auth(engine: &Kura, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, String)> {
+    let Some(expected) = engine.admin_token() else {
+        return Ok(());
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    let Some(token) = provided else {
+        return Err((StatusCode::UNAUTHORIZED, "missing admin bearer token".into()));
+    };
+    let a = token.as_bytes();
+    let b = expected.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= (x ^ y) as usize;
+    }
+    if diff != 0 {
+        return Err((StatusCode::UNAUTHORIZED, "invalid admin bearer token".into()));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -161,6 +200,8 @@ fn stream_full_spans_ndjson(spans: Vec<Span>) -> Response {
 }
 
 pub fn router(engine: Arc<Kura>) -> Router {
+    let ingest_sem = Arc::new(Semaphore::new(engine.max_concurrent_ingests()));
+    let state = ServerState { engine, ingest_sem };
     Router::new()
         .route("/", get(handle_ui))
         .route("/metrics", get(handle_metrics))
@@ -178,29 +219,31 @@ pub fn router(engine: Arc<Kura>) -> Router {
         .route("/v1/search/count-by-agent", get(handle_fts_count))
         .route("/v1/search/spans", get(handle_fts_search_spans))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .with_state(engine)
+        .with_state(state)
 }
 
 async fn handle_ui() -> Html<&'static str> {
     Html(EMBEDDED_UI_HTML)
 }
 
-async fn handle_metrics(State(engine): State<Arc<Kura>>) -> Response {
+async fn handle_metrics(State(state): State<ServerState>) -> Response {
     (
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        engine.render_metrics(),
+        state.engine.render_metrics(),
     )
         .into_response()
 }
 
 async fn handle_admin_gc(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
+    headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let report = engine.gc_and_retention().await.map_err(map_err)?;
+    verify_admin_auth(&state.engine, &headers)?;
+    let report = state.engine.gc_and_retention().await.map_err(map_err)?;
     Ok(Json(report))
 }
 
@@ -240,9 +283,9 @@ async fn handle_healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
 }
 
-async fn handle_readyz(State(engine): State<Arc<Kura>>) -> Response {
-    let st = engine.stats();
-    if engine.is_fenced_out() {
+async fn handle_readyz(State(state): State<ServerState>) -> Response {
+    let st = state.engine.stats();
+    if state.engine.is_fenced_out() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"status": "fenced_out", "generation": st.generation})),
@@ -256,31 +299,44 @@ async fn handle_readyz(State(engine): State<Arc<Kura>>) -> Response {
         .into_response()
 }
 
-async fn handle_stats(State(engine): State<Arc<Kura>>) -> impl IntoResponse {
-    Json(engine.stats())
+async fn handle_stats(State(state): State<ServerState>) -> impl IntoResponse {
+    Json(state.engine.stats())
 }
 
 async fn handle_otlp_traces(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Response, (StatusCode, String)> {
+    let _permit = state
+        .ingest_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".into()))?;
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json");
+        .unwrap_or("application/json")
+        .to_string();
     let ce = headers
         .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok());
-    let decoded_body =
-        decompress_http_body(&body, ce, MAX_HTTP_BODY_BYTES).map_err(map_err)?;
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let is_proto = ct.contains("protobuf") || ct.contains("octet-stream");
-    let batch = if is_proto {
-        decode_otlp_protobuf(&decoded_body).map_err(map_err)?
-    } else {
-        decode_otlp_json(&decoded_body).map_err(map_err)?
-    };
-    let receipt = engine.ingest(batch).await.map_err(map_err)?;
+    let batch = tokio::task::spawn_blocking(move || {
+        let decoded_body = decompress_http_body(&body, ce.as_deref(), MAX_HTTP_BODY_BYTES)?;
+        if is_proto {
+            decode_otlp_protobuf(&decoded_body)
+        } else {
+            decode_otlp_json(&decoded_body)
+        }
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
+    .map_err(map_ingest_err)?;
+
+    let receipt = state.engine.ingest(batch).await.map_err(map_ingest_err)?;
     if is_proto {
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
@@ -300,24 +356,38 @@ async fn handle_otlp_traces(
 }
 
 async fn handle_ingest(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
+    let _permit = state
+        .ingest_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "ingest semaphore closed".into()))?;
     let ce = headers
         .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok());
-    let decoded_body =
-        decompress_http_body(&body, ce, MAX_HTTP_BODY_BYTES).map_err(map_err)?;
-    let batch = decode_json_batch(&decoded_body).map_err(map_err)?;
-    let receipt = engine.ingest(batch).await.map_err(map_err)?;
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let batch = tokio::task::spawn_blocking(move || {
+        let decoded_body = decompress_http_body(&body, ce.as_deref(), MAX_HTTP_BODY_BYTES)?;
+        decode_json_batch(&decoded_body)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decode join: {e}")))?
+    .map_err(map_ingest_err)?;
+
+    let receipt = state.engine.ingest(batch).await.map_err(map_ingest_err)?;
     Ok(Json(receipt))
 }
 
 async fn handle_compact(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
+    headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let report = engine.compact_all().await.map_err(map_err)?;
+    verify_admin_auth(&state.engine, &headers)?;
+    let report = state.engine.compact_all().await.map_err(map_err)?;
     Ok(Json(report))
 }
 
@@ -342,10 +412,11 @@ fn default_list_limit() -> usize {
 }
 
 async fn handle_list_threads(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Query(params): Query<ListThreadsParams>,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let rows = engine
+    let rows = state
+        .engine
         .list_threads(
             params.limit,
             params.agent.as_deref(),
@@ -357,38 +428,38 @@ async fn handle_list_threads(
 }
 
 async fn handle_get_trace(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Path(trace_id_str): Path<String>,
     Query(params): Query<DetailParams>,
 ) -> std::result::Result<Response, (StatusCode, String)> {
     let tid = TraceId::parse(&trace_id_str).map_err(map_err)?;
     if params.detail {
-        let spans = engine.query_trace_detail(tid).await.map_err(map_err)?;
+        let spans = state.engine.query_trace_detail(tid).await.map_err(map_err)?;
         return Ok(stream_full_spans_ndjson(spans));
     }
-    let spans = engine.query_trace(tid).await.map_err(map_err)?;
+    let spans = state.engine.query_trace(tid).await.map_err(map_err)?;
     Ok(stream_spans_ndjson(spans))
 }
 
 async fn handle_get_thread(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Path(thread_id_str): Path<String>,
     Query(params): Query<DetailParams>,
 ) -> std::result::Result<Response, (StatusCode, String)> {
     let th = ThreadId(thread_id_str);
     if params.detail {
-        let spans = engine.query_thread_detail(&th).await.map_err(map_err)?;
+        let spans = state.engine.query_thread_detail(&th).await.map_err(map_err)?;
         return Ok(stream_full_spans_ndjson(spans));
     }
-    let spans = engine.query_thread(&th).await.map_err(map_err)?;
+    let spans = state.engine.query_thread(&th).await.map_err(map_err)?;
     Ok(stream_spans_ndjson(spans))
 }
 
 async fn handle_filter(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Json(filter): Json<MetadataFilter>,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let rows = engine.query_filter(&filter).await.map_err(map_err)?;
+    let rows = state.engine.query_filter(&filter).await.map_err(map_err)?;
     Ok(Json(rows))
 }
 
@@ -400,10 +471,11 @@ struct SearchParams {
 }
 
 async fn handle_fts_count(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Query(params): Query<SearchParams>,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let counts = engine
+    let counts = state
+        .engine
         .query_fts_count_by_agent(&params.q)
         .await
         .map_err(map_err)?;
@@ -411,10 +483,11 @@ async fn handle_fts_count(
 }
 
 async fn handle_fts_search_spans(
-    State(engine): State<Arc<Kura>>,
+    State(state): State<ServerState>,
     Query(params): Query<SearchParams>,
 ) -> std::result::Result<impl IntoResponse, (StatusCode, String)> {
-    let resp = engine
+    let resp = state
+        .engine
         .search_spans(&params.q, params.limit)
         .await
         .map_err(map_err)?;

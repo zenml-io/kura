@@ -58,6 +58,10 @@ pub(crate) struct RunRef {
     pub row_count: u32,
     pub min_start_ms: i64,
     pub max_start_ms: i64,
+    /// Maximum span arrival timestamp in this run (used for retention expiry so untrusted client
+    /// `start_time_ms` clocks cannot pin runs forever or prematurely delete backfills).
+    #[serde(default)]
+    pub max_arrival_ms: i64,
     pub min_trace_id: TraceId,
     pub max_trace_id: TraceId,
     pub min_thread_id: String,
@@ -71,6 +75,16 @@ pub(crate) struct RunRef {
     pub filter: Extent,
     pub fts: Extent,
     pub object_bytes: u64,
+}
+
+impl RunRef {
+    pub(crate) fn retention_timestamp_ms(&self) -> i64 {
+        if self.max_arrival_ms > 0 {
+            self.max_arrival_ms
+        } else {
+            self.max_start_ms
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -425,11 +439,13 @@ pub(crate) fn build_run(
 
     let mut min_start_ms = i64::MAX;
     let mut max_start_ms = i64::MIN;
+    let mut max_arrival_ms = i64::MIN;
     let mut min_trace_id = TraceId(u128::MAX);
     let mut max_trace_id = TraceId(0);
     for s in &spans {
         min_start_ms = min_start_ms.min(s.start_time_ms);
         max_start_ms = max_start_ms.max(s.start_time_ms);
+        max_arrival_ms = max_arrival_ms.max(s.arrival_time_ms);
         min_trace_id = min_trace_id.min(s.trace_id);
         max_trace_id = max_trace_id.max(s.trace_id);
     }
@@ -553,13 +569,13 @@ pub(crate) fn build_run(
             threads.push((s.thread_id.0.clone(), ord, ord + 1));
         }
     }
-    // Build compact per-run Bloom filters from the distinct traces & threads so multi-run
-    // lookups at 1M+ spans skip non-matching compacted runs with zero S3 GETs.
-    let mut trace_bloom = CompactBloom::with_capacity(trace_map.len(), 10, 8_192);
+    // Build compact per-run Bloom filters (base64-encoded in CURRENT) sized at 10 bits/item up to
+    // 32 KiB / 16 KiB so ~26k traces/run still prune with <1% false-positive rate.
+    let mut trace_bloom = CompactBloom::with_capacity(trace_map.len(), 10, 32_768);
     for tid in trace_map.keys() {
         trace_bloom.insert_bytes(&tid.0.to_be_bytes());
     }
-    let mut thread_bloom = CompactBloom::with_capacity(threads.len(), 10, 4_096);
+    let mut thread_bloom = CompactBloom::with_capacity(threads.len(), 10, 16_384);
     for (th, _, _) in &threads {
         thread_bloom.insert_bytes(th.as_bytes());
     }
@@ -662,6 +678,7 @@ pub(crate) fn build_run(
         row_count: spans.len() as u32,
         min_start_ms,
         max_start_ms,
+        max_arrival_ms,
         min_trace_id,
         max_trace_id,
         min_thread_id,
@@ -902,6 +919,28 @@ pub(crate) async fn read_row_groups_trace_spans(
     rgs: &[&RowGroupRange],
     row_intervals: &[(u32, u32)],
 ) -> Result<Vec<TraceSpan>> {
+    read_row_groups_trace_spans_impl(io, run, routes, rgs, row_intervals, true).await
+}
+
+/// Uncached variant used by phrase/fallback FTS verification so rare scans never evict hot caches.
+pub(crate) async fn read_row_groups_trace_spans_uncached(
+    io: &RunIo,
+    run: &RunRef,
+    routes: &RoutesSidecar,
+    rgs: &[&RowGroupRange],
+    row_intervals: &[(u32, u32)],
+) -> Result<Vec<TraceSpan>> {
+    read_row_groups_trace_spans_impl(io, run, routes, rgs, row_intervals, false).await
+}
+
+async fn read_row_groups_trace_spans_impl(
+    io: &RunIo,
+    run: &RunRef,
+    routes: &RoutesSidecar,
+    rgs: &[&RowGroupRange],
+    row_intervals: &[(u32, u32)],
+    cached: bool,
+) -> Result<Vec<TraceSpan>> {
     if rgs.is_empty() {
         return Ok(Vec::new());
     }
@@ -931,7 +970,11 @@ pub(crate) async fn read_row_groups_trace_spans(
         let abs_off = run.parquet.offset.checked_add(win_start).ok_or_else(|| {
             KuraError::CorruptData("parquet window offset overflow".into())
         })?;
-        let win_bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
+        let win_bytes = if cached {
+            io.get_range_cached(&run.object_key, abs_off, win_len).await?
+        } else {
+            io.get_range_uncached(&run.object_key, abs_off, win_len).await?
+        };
         let mut rg_jobs: Vec<(RowGroupRange, Bytes)> = Vec::with_capacity(win_rgs.len());
         for rg in win_rgs {
             let rel_s = (rg.byte_offset - win_start) as usize;
@@ -1055,6 +1098,7 @@ pub(crate) async fn read_row_groups_full_spans(
             KuraError::CorruptData("parquet window offset overflow".into())
         })?;
         let win_bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
+        let mut rg_jobs: Vec<(RowGroupRange, Bytes)> = Vec::with_capacity(win_rgs.len());
         for rg in win_rgs {
             let rel_s = (rg.byte_offset - win_start) as usize;
             let rel_e = rel_s
@@ -1067,153 +1111,205 @@ pub(crate) async fn read_row_groups_full_spans(
                     win_bytes.len()
                 )));
             }
-            let rg_slice = win_bytes.slice(rel_s..rel_e);
-            let reader = SingleRowGroupReader {
-                parquet_len: routes.parquet_len,
-                rg_offset: rg.byte_offset,
-                rg_bytes: rg_slice,
-                footer_offset: routes.parquet_footer_offset,
-                footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
-            };
-            let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
-                KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index))
-            })?;
-            if rg.rg_index >= builder.metadata().num_row_groups() {
-                return Err(KuraError::CorruptData(format!(
-                    "routes rg_index {} >= num_row_groups {}",
-                    rg.rg_index,
-                    builder.metadata().num_row_groups()
-                )));
-            }
-            let mut builder = builder;
-            if let Some(sel) = build_row_selection(rg, row_intervals) {
-                builder = builder.with_row_selection(sel);
-            }
-            let batch_reader = builder
-                .with_row_groups(vec![rg.rg_index])
-                .with_batch_size(2048)
-                .build()
-                .map_err(|e| KuraError::CorruptData(format!("parquet build detail reader: {e}")))?;
-            for batch_res in batch_reader {
-                let batch = batch_res
-                    .map_err(|e| KuraError::CorruptData(format!("parquet detail batch: {e}")))?;
-                out.extend(record_batch_to_spans(&batch)?);
-            }
+            rg_jobs.push(((*rg).clone(), win_bytes.slice(rel_s..rel_e)));
         }
+        let parquet_len = routes.parquet_len;
+        let footer_offset = routes.parquet_footer_offset;
+        let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+        let intervals_owned = row_intervals.to_vec();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let mut batch_out = Vec::new();
+            for (rg, rg_slice) in rg_jobs {
+                let reader = SingleRowGroupReader {
+                    parquet_len,
+                    rg_offset: rg.byte_offset,
+                    rg_bytes: rg_slice,
+                    footer_offset,
+                    footer_bytes: footer_bytes.clone(),
+                };
+                let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
+                    KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index))
+                })?;
+                if rg.rg_index >= builder.metadata().num_row_groups() {
+                    return Err(KuraError::CorruptData(format!(
+                        "routes rg_index {} >= num_row_groups {}",
+                        rg.rg_index,
+                        builder.metadata().num_row_groups()
+                    )));
+                }
+                let mut builder = builder;
+                if let Some(sel) = build_row_selection(&rg, &intervals_owned) {
+                    builder = builder.with_row_selection(sel);
+                }
+                let batch_reader = builder
+                    .with_row_groups(vec![rg.rg_index])
+                    .with_batch_size(2048)
+                    .build()
+                    .map_err(|e| {
+                        KuraError::CorruptData(format!("parquet build detail reader: {e}"))
+                    })?;
+                for batch_res in batch_reader {
+                    let batch = batch_res.map_err(|e| {
+                        KuraError::CorruptData(format!("parquet detail batch: {e}"))
+                    })?;
+                    batch_out.extend(record_batch_to_spans(&batch)?);
+                }
+            }
+            Ok::<_, KuraError>(batch_out)
+        })
+        .await
+        .map_err(|e| KuraError::Internal(format!("parquet detail join: {e}")))??;
+        out.extend(decoded);
     }
     Ok(out)
 }
 
-/// Projected, uncached 4-column scan (`agent`, `prompt`, `completion`, `tool_io_text`) used only
-/// for non-ASCII or punctuation FTS fallback needles so fallback never evicts warm sidecars.
+/// Projected, uncached 4-column scan (`agent`, `prompt`, `completion`, `tool_io_text`) on
+/// `spawn_blocking`, optionally narrowed by `row_intervals` from FTS fragment intersection so
+/// phrase/punctuation fallback never evicts warm caches or stalls async worker threads.
 pub(crate) async fn scan_row_group_fts_fallback_uncached(
     io: &RunIo,
     run: &RunRef,
     routes: &RoutesSidecar,
     rg: &RowGroupRange,
+    row_intervals: Option<&[(u32, u32)]>,
 ) -> Result<Vec<(String, Option<String>, Option<String>, Option<String>)>> {
     let abs_off = run.parquet.offset + rg.byte_offset;
     let rg_bytes = io
         .get_range_uncached(&run.object_key, abs_off, rg.byte_len)
         .await?;
-    let reader = SingleRowGroupReader {
-        parquet_len: routes.parquet_len,
-        rg_offset: rg.byte_offset,
-        rg_bytes,
-        footer_offset: routes.parquet_footer_offset,
-        footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
-    };
-    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
-        .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
-    if rg.rg_index >= builder.metadata().num_row_groups() {
-        return Err(KuraError::CorruptData(format!(
-            "routes rg_index {} out of range",
-            rg.rg_index
-        )));
-    }
-    let mask = ProjectionMask::roots(builder.parquet_schema(), FTS_FALLBACK_COL_INDICES);
-    let batch_reader = builder
-        .with_projection(mask)
-        .with_row_groups(vec![rg.rg_index])
-        .with_batch_size(2048)
-        .build()
-        .map_err(|e| KuraError::CorruptData(format!("parquet build fts fallback reader: {e}")))?;
+    let parquet_len = routes.parquet_len;
+    let footer_offset = routes.parquet_footer_offset;
+    let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+    let rg_owned = rg.clone();
+    let intervals_owned = row_intervals.map(|s| s.to_vec());
 
-    let mut out = Vec::new();
-    for batch_res in batch_reader {
-        let batch =
-            batch_res.map_err(|e| KuraError::CorruptData(format!("parquet fts batch: {e}")))?;
-        let c_agent = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("agent StringArray");
-        let c_prompt = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("prompt LargeStringArray");
-        let c_comp = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("completion LargeStringArray");
-        let c_tio = batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("tool_io LargeStringArray");
-        for i in 0..batch.num_rows() {
-            out.push((
-                c_agent.value(i).to_string(),
-                (!c_prompt.is_null(i)).then(|| c_prompt.value(i).to_string()),
-                (!c_comp.is_null(i)).then(|| c_comp.value(i).to_string()),
-                (!c_tio.is_null(i)).then(|| c_tio.value(i).to_string()),
-            ));
+    tokio::task::spawn_blocking(move || {
+        let reader = SingleRowGroupReader {
+            parquet_len,
+            rg_offset: rg_owned.byte_offset,
+            rg_bytes,
+            footer_offset,
+            footer_bytes,
+        };
+        let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
+            KuraError::CorruptData(format!("parquet open rg {}: {e}", rg_owned.rg_index))
+        })?;
+        if rg_owned.rg_index >= builder.metadata().num_row_groups() {
+            return Err(KuraError::CorruptData(format!(
+                "routes rg_index {} out of range",
+                rg_owned.rg_index
+            )));
         }
-    }
-    Ok(out)
+        let mask = ProjectionMask::roots(builder.parquet_schema(), FTS_FALLBACK_COL_INDICES);
+        let mut builder = builder.with_projection(mask);
+        if let Some(ref ivs) = intervals_owned {
+            if let Some(sel) = build_row_selection(&rg_owned, ivs) {
+                builder = builder.with_row_selection(sel);
+            }
+        }
+        let batch_reader = builder
+            .with_row_groups(vec![rg_owned.rg_index])
+            .with_batch_size(2048)
+            .build()
+            .map_err(|e| {
+                KuraError::CorruptData(format!("parquet build fts fallback reader: {e}"))
+            })?;
+
+        let mut out = Vec::new();
+        for batch_res in batch_reader {
+            let batch =
+                batch_res.map_err(|e| KuraError::CorruptData(format!("parquet fts batch: {e}")))?;
+            let c_agent = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("agent StringArray");
+            let c_prompt = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .expect("prompt LargeStringArray");
+            let c_comp = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .expect("completion LargeStringArray");
+            let c_tio = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .expect("tool_io LargeStringArray");
+            for i in 0..batch.num_rows() {
+                out.push((
+                    c_agent.value(i).to_string(),
+                    (!c_prompt.is_null(i)).then(|| c_prompt.value(i).to_string()),
+                    (!c_comp.is_null(i)).then(|| c_comp.value(i).to_string()),
+                    (!c_tio.is_null(i)).then(|| c_tio.value(i).to_string()),
+                ));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| KuraError::Internal(format!("fts fallback decode join: {e}")))?
 }
 
-/// Read all spans in a run (used during compaction; bypasses query cache and verifies row count!).
+/// Read all spans in a run (used during compaction; bypasses query cache, decodes on
+/// `spawn_blocking`, and verifies exact row count!).
 pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Result<Vec<Span>> {
     let raw_routes = io
         .get_range_uncached(&run.object_key, run.routes.offset, run.routes.len)
         .await?;
-    let (routes, _) = decode_routes_sidecar(raw_routes.as_ref())?;
+    let (routes, _) = tokio::task::spawn_blocking(move || decode_routes_sidecar(raw_routes.as_ref()))
+        .await
+        .map_err(|e| KuraError::Internal(format!("routes decode join: {e}")))??;
 
     let mut all = Vec::with_capacity(run.row_count as usize);
+    let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
     for rg in &routes.row_groups {
         let abs_off = run.parquet.offset + rg.byte_offset;
         let rg_bytes = io
             .get_range_uncached(&run.object_key, abs_off, rg.byte_len)
             .await?;
-        let reader = SingleRowGroupReader {
-            parquet_len: routes.parquet_len,
-            rg_offset: rg.byte_offset,
-            rg_bytes,
-            footer_offset: routes.parquet_footer_offset,
-            footer_bytes: Bytes::copy_from_slice(&routes.parquet_footer_bytes),
-        };
-        let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
-            .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
-        if rg.rg_index >= builder.metadata().num_row_groups() {
-            return Err(KuraError::CorruptData(format!(
-                "routes rg_index {} >= num_row_groups {}",
-                rg.rg_index,
-                builder.metadata().num_row_groups()
-            )));
-        }
-        let batch_reader = builder
-            .with_row_groups(vec![rg.rg_index])
-            .with_batch_size(2048)
-            .build()
-            .map_err(|e| KuraError::CorruptData(format!("parquet build reader: {e}")))?;
-        for batch_res in batch_reader {
-            let batch =
-                batch_res.map_err(|e| KuraError::CorruptData(format!("parquet batch: {e}")))?;
-            all.extend(record_batch_to_spans(&batch)?);
-        }
+        let parquet_len = routes.parquet_len;
+        let footer_offset = routes.parquet_footer_offset;
+        let footer_clone = footer_bytes.clone();
+        let rg_owned = rg.clone();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let reader = SingleRowGroupReader {
+                parquet_len,
+                rg_offset: rg_owned.byte_offset,
+                rg_bytes,
+                footer_offset,
+                footer_bytes: footer_clone,
+            };
+            let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
+                KuraError::CorruptData(format!("parquet open rg {}: {e}", rg_owned.rg_index))
+            })?;
+            if rg_owned.rg_index >= builder.metadata().num_row_groups() {
+                return Err(KuraError::CorruptData(format!(
+                    "routes rg_index {} >= num_row_groups {}",
+                    rg_owned.rg_index,
+                    builder.metadata().num_row_groups()
+                )));
+            }
+            let batch_reader = builder
+                .with_row_groups(vec![rg_owned.rg_index])
+                .with_batch_size(2048)
+                .build()
+                .map_err(|e| KuraError::CorruptData(format!("parquet build reader: {e}")))?;
+            let mut rg_spans = Vec::new();
+            for batch_res in batch_reader {
+                let batch =
+                    batch_res.map_err(|e| KuraError::CorruptData(format!("parquet batch: {e}")))?;
+                rg_spans.extend(record_batch_to_spans(&batch)?);
+            }
+            Ok::<_, KuraError>(rg_spans)
+        })
+        .await
+        .map_err(|e| KuraError::Internal(format!("compact decode join: {e}")))??;
+        all.extend(decoded);
     }
     if all.len() as u32 != run.row_count {
         return Err(KuraError::CorruptData(format!(

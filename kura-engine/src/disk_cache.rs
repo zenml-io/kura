@@ -15,6 +15,9 @@ use ulid::Ulid;
 
 use crate::model::{KuraError, Result};
 
+const DISK_TRAILER_MAGIC: &[u8; 4] = b"KRC1";
+const DISK_TRAILER_LEN: usize = 8; // 4-byte CRC32 + 4-byte magic
+
 struct DiskEntry {
     path: PathBuf,
     size: u64,
@@ -132,7 +135,29 @@ impl DiskRangeCache {
         (idx.total_bytes, idx.entries.len() as u64)
     }
 
-    /// Read a cached byte range from NVMe, verifying exact length. Returns `None` on miss or mismatch.
+    /// Evict and delete one entry from the NVMe cache (e.g. on corruption or decode failure).
+    pub(crate) fn invalidate(&self, key: &str, start: u64, len: u64) {
+        let hash = Self::range_hash(key, start, len);
+        Self::remove_entry(&self.index, &hash);
+    }
+
+    fn remove_entry(index: &Arc<Mutex<DiskIndex>>, hash: &str) {
+        let removed = {
+            let mut idx = index.lock().unwrap();
+            if let Some(ent) = idx.entries.remove(hash) {
+                idx.total_bytes = idx.total_bytes.saturating_sub(ent.size);
+                Some(ent.path)
+            } else {
+                None
+            }
+        };
+        if let Some(p) = removed {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Read a cached byte range from NVMe, verifying exact length + CRC32 checksum trailer.
+    /// Corrupt or truncated files are automatically deleted so the caller transparently re-fetches from S3.
     pub(crate) async fn get(&self, key: &str, start: u64, len: u64) -> Option<Bytes> {
         let hash = Self::range_hash(key, start, len);
         let path = {
@@ -148,35 +173,47 @@ impl DiskRangeCache {
             }
         }?;
 
-        let read_res = tokio::task::spawn_blocking(move || fs::read(&path)).await.ok()?;
+        let expected_len = (len as usize).checked_add(DISK_TRAILER_LEN)?;
+        let read_res = tokio::task::spawn_blocking(move || -> Option<Bytes> {
+            let mut vec = fs::read(&path).ok()?;
+            if vec.len() != expected_len {
+                return None;
+            }
+            let payload_len = len as usize;
+            if &vec[payload_len + 4..expected_len] != DISK_TRAILER_MAGIC {
+                return None;
+            }
+            let stored_crc = u32::from_le_bytes(
+                vec[payload_len..payload_len + 4].try_into().ok()?,
+            );
+            let actual_crc = crc32fast::hash(&vec[..payload_len]);
+            if stored_crc != actual_crc {
+                return None;
+            }
+            vec.truncate(payload_len);
+            Some(Bytes::from(vec))
+        })
+        .await
+        .ok()
+        .flatten();
+
         match read_res {
-            Ok(vec) if vec.len() as u64 == len => Some(Bytes::from(vec)),
-            _ => {
-                // Corrupt or externally removed file: drop index entry and delete best-effort.
-                let removed = {
-                    let mut idx = self.index.lock().unwrap();
-                    if let Some(ent) = idx.entries.remove(&hash) {
-                        idx.total_bytes = idx.total_bytes.saturating_sub(ent.size);
-                        Some(ent.path)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(p) = removed {
-                    let _ = fs::remove_file(p);
-                }
+            Some(valid) => Some(valid),
+            None => {
+                Self::remove_entry(&self.index, &hash);
                 None
             }
         }
     }
 
-    /// Crash-safe write-through into NVMe (`tmp/` file + atomic `rename`) with LRU eviction.
+    /// Crash-safe, cancellation-safe write-through into NVMe (`tmp/` file + CRC32 trailer +
+    /// atomic `rename` + index accounting + LRU eviction all completed inside one blocking task).
     pub(crate) async fn put(&self, key: &str, start: u64, bytes: Bytes) {
-        let size = bytes.len() as u64;
-        if size == 0 || size > self.max_entry_bytes {
+        let payload_size = bytes.len() as u64;
+        if payload_size == 0 || payload_size > self.max_entry_bytes {
             return;
         }
-        let hash = Self::range_hash(key, start, size);
+        let hash = Self::range_hash(key, start, payload_size);
         {
             let idx = self.index.lock().unwrap();
             if idx.entries.contains_key(&hash) {
@@ -185,52 +222,63 @@ impl DiskRangeCache {
         }
         let target = self.entry_path(&hash);
         let tmp_path = self.tmp_dir.join(format!("{}.tmp", Ulid::new()));
-        let target_clone = target.clone();
-        let write_ok = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            if let Some(parent) = target_clone.parent() {
-                fs::create_dir_all(parent)?;
+        let index = self.index.clone();
+        let max_bytes = self.max_bytes;
+        let on_disk_size = payload_size + DISK_TRAILER_LEN as u64;
+
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = target.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    return;
+                }
             }
-            fs::write(&tmp_path, &bytes)?;
-            if let Err(e) = fs::rename(&tmp_path, &target_clone) {
+            let crc = crc32fast::hash(&bytes);
+            let mut framed = Vec::with_capacity(bytes.len() + DISK_TRAILER_LEN);
+            framed.extend_from_slice(&bytes);
+            framed.extend_from_slice(&crc.to_le_bytes());
+            framed.extend_from_slice(DISK_TRAILER_MAGIC);
+
+            if fs::write(&tmp_path, &framed).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(e);
+                return;
             }
-            Ok(())
+            if fs::rename(&tmp_path, &target).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return;
+            }
+
+            {
+                let mut idx = index.lock().unwrap();
+                idx.clock += 1;
+                let tick = idx.clock;
+                if let Some(old) = idx.entries.insert(
+                    hash,
+                    DiskEntry {
+                        path: target,
+                        size: on_disk_size,
+                        last_touch: tick,
+                    },
+                ) {
+                    idx.total_bytes = idx.total_bytes.saturating_sub(old.size);
+                }
+                idx.total_bytes = idx.total_bytes.saturating_add(on_disk_size);
+            }
+            Self::evict_if_needed_locked(&index, max_bytes);
         })
-        .await
-        .ok()
-        .is_some_and(|r| r.is_ok());
-
-        if !write_ok {
-            return;
-        }
-
-        {
-            let mut idx = self.index.lock().unwrap();
-            idx.clock += 1;
-            let tick = idx.clock;
-            if let Some(old) = idx.entries.insert(
-                hash,
-                DiskEntry {
-                    path: target,
-                    size,
-                    last_touch: tick,
-                },
-            ) {
-                idx.total_bytes = idx.total_bytes.saturating_sub(old.size);
-            }
-            idx.total_bytes = idx.total_bytes.saturating_add(size);
-        }
-        self.evict_if_needed();
+        .await;
     }
 
     fn evict_if_needed(&self) {
+        Self::evict_if_needed_locked(&self.index, self.max_bytes);
+    }
+
+    fn evict_if_needed_locked(index: &Arc<Mutex<DiskIndex>>, max_bytes: u64) {
         let to_delete: Vec<PathBuf> = {
-            let mut idx = self.index.lock().unwrap();
-            if idx.total_bytes <= self.max_bytes {
+            let mut idx = index.lock().unwrap();
+            if idx.total_bytes <= max_bytes {
                 return;
             }
-            let target_bytes = (self.max_bytes * 9) / 10;
+            let target_bytes = (max_bytes * 9) / 10;
             let mut victims: Vec<(u64, String)> = idx
                 .entries
                 .iter()
@@ -268,14 +316,26 @@ mod tests {
         assert_eq!(cache.get("prefix/runs/abc.krun", 128, payload.len() as u64).await, Some(payload.clone()));
         let (bytes, count) = cache.stats();
         assert_eq!(count, 1);
-        assert_eq!(bytes, 64 * 1024);
+        assert_eq!(bytes, 64 * 1024 + DISK_TRAILER_LEN as u64);
         drop(cache);
 
         // Reopen fresh instance pointing at the same directory (simulating process restart!)
         let reopened = DiskRangeCache::open(dir.path().to_path_buf(), 16 * 1024 * 1024).unwrap();
         assert_eq!(
             reopened.get("prefix/runs/abc.krun", 128, payload.len() as u64).await,
-            Some(payload)
+            Some(payload.clone())
         );
+
+        // Corrupt the on-disk file in-place (same byte length, zeroed bytes): MUST return None
+        // and self-delete instead of returning corrupted bytes forever!
+        let hash = DiskRangeCache::range_hash("prefix/runs/abc.krun", 128, payload.len() as u64);
+        let entry_path = reopened.entry_path(&hash);
+        fs::write(&entry_path, vec![0u8; payload.len() + DISK_TRAILER_LEN]).unwrap();
+        assert_eq!(
+            reopened.get("prefix/runs/abc.krun", 128, payload.len() as u64).await,
+            None
+        );
+        assert!(!entry_path.exists());
+        assert_eq!(reopened.stats().1, 0);
     }
 }

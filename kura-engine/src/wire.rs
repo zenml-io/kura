@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoAnyVal;
 use prost::Message;
@@ -12,6 +13,28 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::model::{KuraError, Result, Span, SpanBatch, SpanId, ThreadId, TraceId};
+
+const MAX_THREAD_ID_BYTES: usize = 256;
+const MAX_AGENT_BYTES: usize = 128;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_LABEL_BYTES: usize = 64;
+
+fn validate_label_len(field: &str, val: &str, max_bytes: usize) -> Result<()> {
+    if val.len() > max_bytes {
+        return Err(KuraError::InvalidInput(format!(
+            "{field} length {} exceeds {max_bytes}-byte limit",
+            val.len()
+        )));
+    }
+    Ok(())
+}
+
+fn server_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 /// Safely decompress an optional HTTP `Content-Encoding` (`gzip`, `zstd`, or `identity`)
 /// with a strict output byte ceiling to defend against decompression bombs.
@@ -26,7 +49,8 @@ pub fn decompress_http_body(body: &[u8], content_encoding: Option<&str>, max_byt
     let mut out = Vec::new();
     match enc.as_str() {
         "gzip" | "x-gzip" => {
-            let mut dec = GzDecoder::new(body).take(limit);
+            // MultiGzDecoder handles concatenated multi-member gzip streams under one aggregate cap.
+            let mut dec = MultiGzDecoder::new(body).take(limit);
             dec.read_to_end(&mut out)
                 .map_err(|e| KuraError::InvalidInput(format!("gzip decode failed: {e}")))?;
         }
@@ -60,8 +84,8 @@ struct MappedAttrs {
     prompt: Option<String>,
     completion: Option<String>,
     tool_io_text: Option<String>,
-    agent: Option<String>,
-    thread_id: Option<String>,
+    agent: Option<(u8, String)>,
+    thread_id: Option<(u8, String)>,
     turn_index: Option<i32>,
     span_type: Option<String>,
     status: Option<String>,
@@ -69,6 +93,27 @@ struct MappedAttrs {
     output_tokens: i32,
     cost_usd: f64,
     raw_map: Map<String, Value>,
+    other_events: Vec<Value>,
+}
+
+fn set_with_priority(slot: &mut Option<(u8, String)>, prio: u8, val: String) {
+    if val.is_empty() {
+        return;
+    }
+    match slot {
+        Some((cur_prio, _)) if *cur_prio > prio => {}
+        _ => *slot = Some((prio, val)),
+    }
+}
+
+fn is_indexed_key(key: &str, prefix: &str, suffix: &str) -> bool {
+    let Some(rest) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(idx_part) = rest.strip_suffix(suffix) else {
+        return false;
+    };
+    !idx_part.is_empty() && idx_part.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn value_as_text(val: &Value) -> Option<String> {
@@ -104,6 +149,7 @@ impl MappedAttrs {
                 .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
         };
 
+        let mut is_wide_payload = false;
         match key {
             "gen_ai.provider.name" | "gen_ai.system" | "llm.provider" | "provider" => {
                 if let Some(s) = as_str() {
@@ -128,6 +174,7 @@ impl MappedAttrs {
                 if let Some(s) = value_as_text(&val) {
                     self.prompt = Some(s);
                 }
+                is_wide_payload = true;
             }
             "gen_ai.completion"
             | "gen_ai.output.messages"
@@ -137,6 +184,7 @@ impl MappedAttrs {
                 if let Some(s) = value_as_text(&val) {
                     self.completion = Some(s);
                 }
+                is_wide_payload = true;
             }
             "tool_io_text"
             | "gen_ai.tool.io"
@@ -151,18 +199,41 @@ impl MappedAttrs {
                         self.tool_io_text = Some(s);
                     }
                 }
+                is_wide_payload = true;
             }
-            "user.id" | "agent" | "agent.name" | "gen_ai.agent.name" => {
+            "gen_ai.agent.name" => {
                 if let Some(s) = as_str() {
-                    self.agent = Some(s);
+                    set_with_priority(&mut self.agent, 3, s);
                 }
             }
-            "session.id"
-            | "thread_id"
-            | "gen_ai.conversation.id"
-            | "openinference.session.id" => {
+            "agent.name" => {
                 if let Some(s) = as_str() {
-                    self.thread_id = Some(s);
+                    set_with_priority(&mut self.agent, 2, s);
+                }
+            }
+            "agent" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.agent, 1, s);
+                }
+            }
+            "gen_ai.conversation.id" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.thread_id, 4, s);
+                }
+            }
+            "openinference.session.id" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.thread_id, 3, s);
+                }
+            }
+            "session.id" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.thread_id, 2, s);
+                }
+            }
+            "thread_id" => {
+                if let Some(s) = as_str() {
+                    set_with_priority(&mut self.thread_id, 1, s);
                 }
             }
             "turn_index" => {
@@ -206,41 +277,83 @@ impl MappedAttrs {
                     self.cost_usd = v;
                 }
             }
-            _ => {}
+            other => {
+                // Support flattened indexed OpenInference / Traceloop / GenAI message attributes.
+                if is_indexed_key(other, "gen_ai.prompt.", ".content")
+                    || is_indexed_key(other, "llm.input_messages.", ".message.content")
+                {
+                    if let Some(s) = value_as_text(&val) {
+                        append_text(&mut self.prompt, s);
+                    }
+                    is_wide_payload = true;
+                } else if is_indexed_key(other, "gen_ai.completion.", ".content")
+                    || is_indexed_key(other, "llm.output_messages.", ".message.content")
+                {
+                    if let Some(s) = value_as_text(&val) {
+                        append_text(&mut self.completion, s);
+                    }
+                    is_wide_payload = true;
+                }
+            }
         }
-        self.raw_map.insert(key.to_string(), val);
+        // Avoid duplicating large prompt/completion/tool payloads into `attributes_json`.
+        if !is_wide_payload {
+            self.raw_map.insert(key.to_string(), val);
+        }
         Ok(())
     }
 
     /// Extract OpenTelemetry GenAI span events (`gen_ai.user.message`, `gen_ai.choice`, etc.)
-    /// into `prompt`/`completion`/`tool_io_text` when top-level attributes were not supplied.
+    /// into `prompt`/`completion`/`tool_io_text` and preserve non-GenAI events (e.g. `exception`).
     fn ingest_event(&mut self, event_name: &str, attrs: &[(String, Value)]) {
         let mut content: Option<String> = None;
         for (k, v) in attrs {
-            if k == "content" || k == "message" || k == "gen_ai.prompt" || k == "gen_ai.completion" {
+            if k == "content"
+                || k == "message"
+                || k == "gen_ai.prompt"
+                || k == "gen_ai.completion"
+                || k == "exception.message"
+            {
                 content = value_as_text(v);
                 break;
             }
         }
-        let Some(text) = content else {
-            return;
-        };
         match event_name {
             "gen_ai.system.message" | "gen_ai.user.message" | "gen_ai.content.prompt" => {
-                append_text(&mut self.prompt, text);
+                if let Some(text) = content {
+                    append_text(&mut self.prompt, text);
+                }
             }
             "gen_ai.assistant.message" | "gen_ai.choice" | "gen_ai.content.completion" => {
-                append_text(&mut self.completion, text);
+                if let Some(text) = content {
+                    append_text(&mut self.completion, text);
+                }
             }
             "gen_ai.tool.message" => {
-                append_text(&mut self.tool_io_text, text);
+                if let Some(text) = content {
+                    append_text(&mut self.tool_io_text, text);
+                }
             }
-            _ => {}
+            _ => {
+                if event_name == "exception" {
+                    if let Some(text) = content {
+                        append_text(&mut self.tool_io_text, format!("exception: {text}"));
+                    }
+                }
+                let mut ev_obj = Map::new();
+                ev_obj.insert("name".into(), Value::String(event_name.to_string()));
+                let mut attr_obj = Map::new();
+                for (k, v) in attrs {
+                    attr_obj.insert(k.clone(), v.clone());
+                }
+                ev_obj.insert("attributes".into(), Value::Object(attr_obj));
+                self.other_events.push(Value::Object(ev_obj));
+            }
         }
     }
 
     fn finish_span(
-        self,
+        mut self,
         trace_id: TraceId,
         span_id: SpanId,
         parent_span_id: Option<SpanId>,
@@ -249,7 +362,7 @@ impl MappedAttrs {
         end_time_ms: i64,
         otel_status_code: i32,
         resource_service: Option<&str>,
-    ) -> Span {
+    ) -> Result<Span> {
         let status = self.status.unwrap_or_else(|| match otel_status_code {
             2 => "error".into(),
             _ => "ok".into(),
@@ -268,20 +381,32 @@ impl MappedAttrs {
             .or_else(|| resource_service.map(str::to_string));
         let agent = self
             .agent
+            .map(|(_, v)| v)
             .or_else(|| resource_service.map(str::to_string))
             .unwrap_or_else(|| "unknown-agent".into());
-        let thread_id = ThreadId(
-            self.thread_id
-                .unwrap_or_else(|| format!("thread-{}", trace_id.to_ulid_string())),
-        );
+        let thread_id_str = self
+            .thread_id
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| format!("thread-{}", trace_id.to_ulid_string()));
+
+        validate_label_len("thread_id", &thread_id_str, MAX_THREAD_ID_BYTES)?;
+        validate_label_len("agent", &agent, MAX_AGENT_BYTES)?;
+        validate_label_len("name", &name, MAX_NAME_BYTES)?;
+        validate_label_len("span_type", &span_type, MAX_LABEL_BYTES)?;
+        validate_label_len("status", &status, MAX_LABEL_BYTES)?;
+
+        if !self.other_events.is_empty() {
+            self.raw_map
+                .insert("_events".into(), Value::Array(self.other_events));
+        }
         let attributes_json =
             serde_json::to_string(&Value::Object(self.raw_map)).unwrap_or_else(|_| "{}".into());
 
-        Span {
+        Ok(Span {
             trace_id,
             span_id,
             parent_span_id,
-            thread_id,
+            thread_id: ThreadId(thread_id_str),
             turn_index: self.turn_index.unwrap_or(0),
             agent,
             name,
@@ -292,7 +417,9 @@ impl MappedAttrs {
             tool_name: self.tool_name,
             start_time_ms,
             end_time_ms,
-            arrival_time_ms: end_time_ms,
+            // Record server wall-clock arrival time on OTLP ingest so skewed client clocks cannot
+            // defeat retention policies.
+            arrival_time_ms: server_now_ms(),
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cost_usd: self.cost_usd,
@@ -300,7 +427,7 @@ impl MappedAttrs {
             completion: self.completion,
             tool_io_text: self.tool_io_text,
             attributes_json,
-        }
+        })
     }
 }
 
@@ -411,7 +538,7 @@ pub fn decode_otlp_protobuf(body: &[u8]) -> Result<SpanBatch> {
                     end_ms,
                     status_code,
                     service_name.as_deref(),
-                ));
+                )?);
             }
         }
     }
@@ -641,7 +768,7 @@ pub fn decode_otlp_json(body: &[u8]) -> Result<SpanBatch> {
                     end_ms,
                     status_code,
                     service_name.as_deref(),
-                ));
+                )?);
             }
         }
     }
@@ -715,6 +842,11 @@ pub fn decode_json_batch(body: &[u8]) -> Result<SpanBatch> {
         .map_err(|e| KuraError::InvalidInput(format!("json batch decode: {e}")))?;
     let mut spans = Vec::with_capacity(req.spans.len());
     for s in req.spans {
+        validate_label_len("thread_id", &s.thread_id, MAX_THREAD_ID_BYTES)?;
+        validate_label_len("agent", &s.agent, MAX_AGENT_BYTES)?;
+        validate_label_len("name", &s.name, MAX_NAME_BYTES)?;
+        validate_label_len("span_type", &s.span_type, MAX_LABEL_BYTES)?;
+        validate_label_len("status", &s.status, MAX_LABEL_BYTES)?;
         let parent_span_id = match s.parent_span_id.as_deref() {
             None | Some("") => None,
             Some(p) => Some(SpanId::parse(p)?),

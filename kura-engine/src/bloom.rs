@@ -1,15 +1,112 @@
 //! Compact per-run Bloom filter for pruning `trace_id` and `thread_id` lookups across many runs.
 //!
 //! Uses double-hashing from a single 128-bit `blake3` digest (zero extra dependencies).
-//! Sized dynamically per run (~10 bits/item, capped at 8 KiB) so 20+ compacted runs stay
-//! tiny inside `CURRENT` while pruning ~99% of non-matching runs with zero false negatives.
+//! Serializes bitsets as compact base64 strings in JSON manifests (while transparently
+//! deserializing legacy JSON integer arrays for backwards compatibility).
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CompactBloom {
     pub num_hashes: u8,
+    #[serde(
+        serialize_with = "serialize_bits_b64",
+        deserialize_with = "deserialize_bits_b64_or_seq"
+    )]
     pub bits: Vec<u8>,
+}
+
+const B64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ALPHABET[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let val = |c: u8| -> std::result::Result<u32, &'static str> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character"),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let c = if pad2 { 0 } else { val(chunk[2])? };
+        let d = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn serialize_bits_b64<S>(bits: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&encode_base64(bits))
+}
+
+fn deserialize_bits_b64_or_seq<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BitsVisitor;
+    impl<'de> Visitor<'de> for BitsVisitor {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a base64 string or legacy byte array")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Vec<u8>, E> {
+            decode_base64(v).map_err(E::custom)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<u8>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(b) = seq.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(BitsVisitor)
 }
 
 impl CompactBloom {
@@ -84,5 +181,15 @@ mod tests {
             }
         }
         assert!(fps < 30, "expected <3% FPR, got {fps}/1000");
+
+        // Base64 JSON encoding roundtrip + legacy JSON array backwards compatibility
+        let json = serde_json::to_string(&bloom).unwrap();
+        assert!(json.contains("\"bits\":\""));
+        let decoded: CompactBloom = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.bits, bloom.bits);
+
+        let legacy: CompactBloom =
+            serde_json::from_str(r#"{"num_hashes":3,"bits":[1,2,3,4]}"#).unwrap();
+        assert_eq!(legacy.bits, vec![1, 2, 3, 4]);
     }
 }

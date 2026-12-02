@@ -48,6 +48,10 @@ struct Cli {
     orphan_gc_grace_secs: u64,
     #[arg(long, default_value_t = 30)]
     retired_deletion_grace_secs: u64,
+    #[arg(long, default_value_t = 16)]
+    max_concurrent_ingests: usize,
+    #[arg(long, env = "KURA_ADMIN_TOKEN")]
+    admin_token: Option<String>,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
 }
@@ -84,6 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention_days: cli.retention_days,
         orphan_gc_grace_secs: cli.orphan_gc_grace_secs,
         retired_deletion_grace_secs: cli.retired_deletion_grace_secs,
+        max_concurrent_ingests: cli.max_concurrent_ingests,
+        admin_token: cli.admin_token,
     };
 
     let engine = Arc::new(Kura::open(cfg).await?);

@@ -3,20 +3,22 @@
 //! All four queries produce exact DuckDBTruthOracle ordering and parity across both
 //! compacted runs and uncompacted WAL runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 
 use crate::catalog::Manifest;
-use crate::index::{can_use_fast_fts, lower_like_duckdb};
+use crate::index::{can_use_fast_fts, extract_alnum_fragments, lower_like_duckdb};
 use crate::model::{
-    AgentCount, MetadataFilter, MetadataRow, Result, SearchSpanHit, SearchSpansResponse, Span,
-    ThreadId, ThreadSummary, TraceId, TraceSpan,
+    AgentCount, KuraError, MetadataFilter, MetadataRow, Result, SearchSpanHit, SearchSpansResponse,
+    Span, ThreadId, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::run::{
     build_thread_summaries_from_spans, load_filter, load_fts, load_routes,
     read_all_run_spans_uncached, read_row_groups_full_spans, read_row_groups_trace_spans,
-    scan_row_group_fts_fallback_uncached, RowGroupRange, RunRef,
+    read_row_groups_trace_spans_uncached, scan_row_group_fts_fallback_uncached, RowGroupRange,
+    RoutesSidecar, RunRef,
 };
 use crate::store::RunIo;
 
@@ -83,11 +85,12 @@ async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str, offload_cpu: b
     let fts = load_fts(io, run).await?;
     if offload_cpu {
         let needle_owned = needle.to_string();
-        tokio::task::spawn_blocking(move || fts.count_by_agent(&needle_owned).unwrap_or_default())
+        tokio::task::spawn_blocking(move || fts.count_by_agent(&needle_owned))
             .await
-            .map_err(|e| crate::model::KuraError::Internal(format!("fts join: {e}")))
+            .map_err(|e| KuraError::Internal(format!("fts join: {e}")))?
+            .map(|opt| opt.unwrap_or_default())
     } else {
-        Ok(fts.count_by_agent(needle).unwrap_or_default())
+        Ok(fts.count_by_agent(needle)?.unwrap_or_default())
     }
 }
 
@@ -213,10 +216,41 @@ pub(crate) async fn execute_fts_count_by_agent(
         }
     } else {
         let needle_lower = lower_like_duckdb(needle);
+        let fragments = extract_alnum_fragments(needle);
         for run in &manifest.live_runs {
+            // Intersect FTS postings for all alphanumeric fragments first to prune 99%+ of rows
+            // before touching Parquet (and verify only candidate intervals uncached on spawn_blocking).
+            let candidate_intervals: Option<Vec<(u32, u32)>> = if !fragments.is_empty() {
+                let fts = load_fts(io, run).await?;
+                let frags_owned = fragments.clone();
+                let bm = tokio::task::spawn_blocking(move || {
+                    fts.candidate_rows_for_fragments(&frags_owned)
+                })
+                .await
+                .map_err(|e| KuraError::Internal(format!("fts frag join: {e}")))??;
+                if bm.is_empty() {
+                    continue;
+                }
+                let ords: Vec<u32> = bm.iter().collect();
+                Some(ordinals_to_intervals(&ords))
+            } else {
+                None
+            };
+
             let routes = load_routes(io, run).await?;
-            for rg in &routes.row_groups {
-                let rows = scan_row_group_fts_fallback_uncached(io, run, &routes, rg).await?;
+            let rgs: Vec<&RowGroupRange> = match candidate_intervals.as_deref() {
+                Some(ivs) => select_overlapping_row_groups(&routes.row_groups, ivs),
+                None => routes.row_groups.iter().collect(),
+            };
+            for rg in rgs {
+                let rows = scan_row_group_fts_fallback_uncached(
+                    io,
+                    run,
+                    &routes,
+                    rg,
+                    candidate_intervals.as_deref(),
+                )
+                .await?;
                 for (agent, prompt, completion, tool_io) in rows {
                     let hit = prompt
                         .as_deref()
@@ -346,18 +380,39 @@ pub(crate) async fn execute_thread_detail_query(
     Ok(all)
 }
 
-async fn load_thread_summaries_in_run(io: &RunIo, run: &RunRef) -> Result<Vec<ThreadSummary>> {
+async fn load_thread_summaries_in_run(
+    io: &RunIo,
+    run: &RunRef,
+) -> Result<(Arc<RoutesSidecar>, Vec<ThreadSummary>)> {
     let routes = load_routes(io, run).await?;
     if routes.has_thread_summaries || routes.threads.is_empty() {
-        return Ok(routes.thread_summaries.clone());
+        let summaries = routes.thread_summaries.clone();
+        return Ok((routes, summaries));
     }
     // Legacy v1 run (written before `thread_summaries` existed): derive summaries from Parquet.
     let spans = read_all_run_spans_uncached(io, run).await?;
-    Ok(build_thread_summaries_from_spans(&spans))
+    let summaries = build_thread_summaries_from_spans(&spans);
+    Ok((routes, summaries))
+}
+
+fn collect_thread_traces_in_routes(routes: &RoutesSidecar, thread_id: &str, out: &mut HashSet<TraceId>) {
+    let Ok(pos) = routes
+        .threads
+        .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id))
+    else {
+        return;
+    };
+    let (_, lo, hi) = &routes.threads[pos];
+    for (tid, intervals) in &routes.traces {
+        if intervals.iter().any(|&(a, b)| a < *hi && b > *lo) {
+            out.insert(*tid);
+        }
+    }
 }
 
 /// List recent conversation threads ordered newest-first (`last_start_ms DESC`).
-/// Reads ONLY `routes` sidecars (zero Parquet payload bytes).
+/// Reads ONLY `routes` sidecars (zero Parquet payload bytes), deduplicates `trace_count` when a
+/// thread spans multiple runs, and selects `agent` deterministically by earliest span timestamp.
 pub(crate) async fn execute_list_threads(
     io: &RunIo,
     manifest: &Manifest,
@@ -369,35 +424,51 @@ pub(crate) async fn execute_list_threads(
     for run in &manifest.live_runs {
         futs.push(load_thread_summaries_in_run(io, run));
     }
-    let per_run: Vec<Vec<ThreadSummary>> = stream::iter(futs)
+    let per_run: Vec<(Arc<RoutesSidecar>, Vec<ThreadSummary>)> = stream::iter(futs)
         .buffer_unordered(MAX_CONCURRENT_RUN_READS)
         .try_collect()
         .await?;
 
-    let mut merged: BTreeMap<String, ThreadSummary> = BTreeMap::new();
-    for summaries in per_run {
+    struct MergedThread {
+        summary: ThreadSummary,
+        run_indices: Vec<usize>,
+    }
+
+    let mut merged: BTreeMap<String, MergedThread> = BTreeMap::new();
+    for (run_idx, (_routes, summaries)) in per_run.iter().enumerate() {
         for s in summaries {
             merged
                 .entry(s.thread_id.clone())
                 .and_modify(|e| {
-                    e.trace_count = e.trace_count.saturating_add(s.trace_count);
-                    e.span_count = e.span_count.saturating_add(s.span_count);
-                    e.error_count = e.error_count.saturating_add(s.error_count);
-                    if s.first_start_ms < e.first_start_ms {
-                        e.first_start_ms = s.first_start_ms;
-                        e.root_trace_id = s.root_trace_id.clone();
+                    e.summary.trace_count = e.summary.trace_count.saturating_add(s.trace_count);
+                    e.summary.span_count = e.summary.span_count.saturating_add(s.span_count);
+                    e.summary.error_count = e.summary.error_count.saturating_add(s.error_count);
+                    // Deterministic earliest-span winner for both `root_trace_id` and `agent`
+                    // regardless of async future completion order or compaction state.
+                    if s.first_start_ms < e.summary.first_start_ms
+                        || (s.first_start_ms == e.summary.first_start_ms
+                            && s.root_trace_id < e.summary.root_trace_id)
+                    {
+                        e.summary.first_start_ms = s.first_start_ms;
+                        e.summary.root_trace_id = s.root_trace_id.clone();
+                        e.summary.agent = s.agent.clone();
                     }
-                    if s.last_start_ms > e.last_start_ms {
-                        e.last_start_ms = s.last_start_ms;
+                    if s.last_start_ms > e.summary.last_start_ms {
+                        e.summary.last_start_ms = s.last_start_ms;
                     }
+                    e.run_indices.push(run_idx);
                 })
-                .or_insert(s);
+                .or_insert_with(|| MergedThread {
+                    summary: s.clone(),
+                    run_indices: vec![run_idx],
+                });
         }
     }
 
-    let mut out: Vec<ThreadSummary> = merged
+    let mut filtered: Vec<MergedThread> = merged
         .into_values()
-        .filter(|t| {
+        .filter(|m| {
+            let t = &m.summary;
             if let Some(a) = agent_filter {
                 if !a.is_empty() && t.agent != a {
                     return false;
@@ -415,12 +486,29 @@ pub(crate) async fn execute_list_threads(
         })
         .collect();
 
-    out.sort_by(|a, b| {
-        b.last_start_ms
-            .cmp(&a.last_start_ms)
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    filtered.sort_by(|a, b| {
+        b.summary
+            .last_start_ms
+            .cmp(&a.summary.last_start_ms)
+            .then_with(|| a.summary.thread_id.cmp(&b.summary.thread_id))
     });
-    out.truncate(limit.clamp(1, 500));
+    filtered.truncate(limit.clamp(1, 500));
+
+    // Compute exact deduplicated `trace_count` ONLY for the top-K returned threads that appear in
+    // 2+ runs (zero extra S3 reads; uses `routes.traces` already in memory).
+    let mut out = Vec::with_capacity(filtered.len());
+    for mut m in filtered {
+        if m.run_indices.len() >= 2 {
+            let mut distinct = HashSet::new();
+            for &ridx in &m.run_indices {
+                collect_thread_traces_in_routes(&per_run[ridx].0, &m.summary.thread_id, &mut distinct);
+            }
+            if !distinct.is_empty() {
+                m.summary.trace_count = distinct.len() as u32;
+            }
+        }
+        out.push(m.summary);
+    }
     Ok(out)
 }
 
@@ -460,6 +548,9 @@ fn span_to_search_hit(s: &TraceSpan, needle_lower: &str) -> Option<SearchSpanHit
         ("completion", sn)
     } else if let Some(sn) = s.tool_io_text.as_deref().and_then(|t| extract_snippet(t, needle_lower)) {
         ("tool_io_text", sn)
+    } else if needle_lower.is_empty() {
+        // Consistent with DuckDB `coalesce(...)` empty-needle matching on all-null text spans.
+        ("none", String::new())
     } else {
         return None;
     };
@@ -511,67 +602,97 @@ pub(crate) async fn execute_fts_search_spans(
     runs_newest.sort_by(|a, b| b.max_start_ms.cmp(&a.max_start_ms));
 
     if can_use_fast_fts(needle) {
-        let mut run_bitmaps: Vec<(&RunRef, Vec<u32>)> = Vec::new();
-        for run in &runs_newest {
+        // 1. Evaluate FTS bitmaps across runs on spawn_blocking and gather top-K newest `(ts, run_idx, ord)`.
+        let mut global_candidates: Vec<(i64, usize, u32)> = Vec::new();
+        for (run_idx, run) in runs_newest.iter().enumerate() {
             let fts = load_fts(io, run).await?;
-            if let Some((bm, counts)) = fts.match_rows_and_counts(needle) {
+            let needle_owned = needle.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                match fts.match_rows_and_counts(&needle_owned)? {
+                    Some((bm, counts)) => {
+                        let top = fts.top_k_newest_ordinals(&bm, limit);
+                        Ok::<_, KuraError>(Some((top, counts)))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| KuraError::Internal(format!("fts search join: {e}")))??;
+            if let Some((top_ords, counts)) = res {
                 for ac in counts {
                     *totals.entry(ac.agent).or_insert(0) += ac.match_count;
                 }
-                if !bm.is_empty() {
-                    let take_ords: Vec<u32> = bm.iter().take(limit).collect();
-                    run_bitmaps.push((run, take_ords));
+                for (ts, ord) in top_ords {
+                    global_candidates.push((ts, run_idx, ord));
                 }
             }
         }
-        for (run, ords) in run_bitmaps {
-            if hits.len() >= limit {
-                break;
-            }
-            let remaining = limit - hits.len();
-            let sel_ords = &ords[..ords.len().min(remaining)];
-            let intervals = ordinals_to_intervals(sel_ords);
+        // 2. Rank globally by recency (`start_time_ms DESC`) BEFORE fetching any Parquet payloads!
+        global_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        global_candidates.truncate(limit);
+
+        let mut by_run: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for (_, run_idx, ord) in global_candidates {
+            by_run.entry(run_idx).or_default().push(ord);
+        }
+        for (run_idx, mut ords) in by_run {
+            ords.sort_unstable();
+            let run = runs_newest[run_idx];
+            let intervals = ordinals_to_intervals(&ords);
             let routes = load_routes(io, run).await?;
             let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
             let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
             for s in &spans {
                 if let Some(hit) = span_to_search_hit(s, &needle_lower) {
                     hits.push(hit);
-                    if hits.len() >= limit {
-                        break;
-                    }
                 }
             }
         }
     } else {
+        // Phrase/punctuation search: intersect FTS alphanumeric fragments first to prune 99%+ of
+        // rows, then verify ONLY candidate intervals uncached on spawn_blocking (zero cache eviction!).
+        let fragments = extract_alnum_fragments(needle);
         for run in &runs_newest {
+            let candidate_intervals: Option<Vec<(u32, u32)>> = if !fragments.is_empty() {
+                let fts = load_fts(io, run).await?;
+                let frags_owned = fragments.clone();
+                let bm = tokio::task::spawn_blocking(move || {
+                    fts.candidate_rows_for_fragments(&frags_owned)
+                })
+                .await
+                .map_err(|e| KuraError::Internal(format!("fts frag join: {e}")))??;
+                if bm.is_empty() {
+                    continue;
+                }
+                let ords: Vec<u32> = bm.iter().collect();
+                Some(ordinals_to_intervals(&ords))
+            } else {
+                None
+            };
+
             let routes = load_routes(io, run).await?;
-            for rg in &routes.row_groups {
-                if hits.len() < limit {
-                    let intervals = [(rg.row_start, rg.row_end)];
-                    let spans = read_row_groups_trace_spans(io, run, &routes, &[rg], &intervals).await?;
-                    for s in &spans {
-                        if let Some(hit) = span_to_search_hit(s, &needle_lower) {
-                            *totals.entry(s.agent.clone()).or_insert(0) += 1;
-                            if hits.len() < limit {
-                                hits.push(hit);
-                            }
-                        }
-                    }
-                } else {
-                    let rows = scan_row_group_fts_fallback_uncached(io, run, &routes, rg).await?;
-                    for (agent, prompt, completion, tool_io) in rows {
-                        let hit = prompt
-                            .as_deref()
-                            .is_some_and(|p| lower_like_duckdb(p).contains(&needle_lower))
-                            || completion
-                                .as_deref()
-                                .is_some_and(|c| lower_like_duckdb(c).contains(&needle_lower))
-                            || tool_io
-                                .as_deref()
-                                .is_some_and(|t| lower_like_duckdb(t).contains(&needle_lower));
-                        if hit {
-                            *totals.entry(agent).or_insert(0) += 1;
+            let rgs: Vec<&RowGroupRange> = match candidate_intervals.as_deref() {
+                Some(ivs) => select_overlapping_row_groups(&routes.row_groups, ivs),
+                None => routes.row_groups.iter().collect(),
+            };
+            for rg in rgs {
+                let ivs_vec: Vec<(u32, u32)> = candidate_intervals
+                    .clone()
+                    .unwrap_or_else(|| vec![(rg.row_start, rg.row_end)]);
+                let spans =
+                    read_row_groups_trace_spans_uncached(io, run, &routes, &[rg], &ivs_vec).await?;
+                for s in &spans {
+                    if let Some(hit) = span_to_search_hit(s, &needle_lower) {
+                        *totals.entry(s.agent.clone()).or_insert(0) += 1;
+                        // Keep top `limit` newest hits across all runs cleanly.
+                        hits.push(hit);
+                        if hits.len() > limit * 4 {
+                            hits.sort_by(|a, b| {
+                                b.start_time_ms
+                                    .cmp(&a.start_time_ms)
+                                    .then_with(|| a.span_id.cmp(&b.span_id))
+                            });
+                            hits.truncate(limit);
                         }
                     }
                 }
