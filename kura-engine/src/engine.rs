@@ -3040,8 +3040,7 @@ mod tests {
     #[tokio::test]
     async fn page_skip_reads_match_full_decode_on_wide_prompts() {
         use crate::run::{
-            load_page_skip_metadata, read_row_groups_trace_spans,
-            read_text_columns_for_ordinals_uncached,
+            load_page_skip_metadata, read_row_groups_trace_spans, TextColumnReader,
         };
 
         let engine = Kura::open_in_memory(Config::default()).await.unwrap();
@@ -3121,11 +3120,17 @@ mod tests {
                 assert_eq!(span.completion, want.completion, "completion at ordinal {o}");
             }
 
-            let texts = read_text_columns_for_ordinals_uncached(
-                &engine.io, &run, &routes, &ords, true, true, true,
-            )
-            .await
-            .unwrap();
+            let texts = TextColumnReader::new(&engine.io, &run, &routes, true, true, true)
+                .filter_map_ordinals(&ords, |o, p, c, t| {
+                    Some((
+                        o,
+                        p.map(str::to_owned),
+                        c.map(str::to_owned),
+                        t.map(str::to_owned),
+                    ))
+                })
+                .await
+                .unwrap();
             assert_eq!(texts.len(), ords.len());
             for (o, p, c, t) in texts {
                 let want = &all[o as usize];

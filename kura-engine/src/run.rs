@@ -1048,7 +1048,8 @@ pub(crate) fn build_run(
     })
 }
 
-/// In-memory `ChunkReader` serving ONE fetched Parquet row group + its cached footer bytes.
+/// In-memory `ChunkReader` serving ONE fetched Parquet row group (or a contiguous window of its
+/// column chunks) + its cached footer bytes.
 /// Guarantees zero extra S3 GETs or HEADs during Parquet decoding.
 #[derive(Clone)]
 struct SingleRowGroupReader {
@@ -1929,150 +1930,231 @@ impl FilterSidecar {
     }
 }
 
+/// Contiguous byte window covering the physical chunks of `columns` inside one row group.
+/// Always ONE range per row group: chunks between two selected columns are read through instead of
+/// paying another S3 round trip.
+fn column_chunk_window(
+    metadata: &ParquetMetaData,
+    rg: &RowGroupRange,
+    columns: &[usize],
+) -> Result<(u64, u64)> {
+    let rg_meta = metadata.row_groups().get(rg.rg_index).ok_or_else(|| {
+        KuraError::CorruptData(format!(
+            "routes rg_index {} >= parquet num_row_groups {}",
+            rg.rg_index,
+            metadata.num_row_groups()
+        ))
+    })?;
+    let mut start = u64::MAX;
+    let mut end = 0u64;
+    for &idx in columns {
+        let col = rg_meta.columns().get(idx).ok_or_else(|| {
+            KuraError::CorruptData(format!("row group {} has no column {idx}", rg.rg_index))
+        })?;
+        let (off, len) = col.byte_range();
+        start = start.min(off);
+        end = end.max(off + len);
+    }
+    if start < rg.byte_offset || end <= start || end - rg.byte_offset > rg.byte_len {
+        return Err(KuraError::CorruptData(format!(
+            "row group {} column window [{start}..{end}) outside its byte range",
+            rg.rg_index
+        )));
+    }
+    Ok((start, end - start))
+}
+
 /// Targeted single-or-multi-column uncached Parquet reader used to verify `maybe` rows in
-/// complex phrase search (`POST /v1/search`). Projects ONLY the text columns the query needs
-/// (e.g. only `completion` for `completion:"I cannot help with that"`) and decodes only the
-/// exact candidate row ordinals via `RowSelection` on `spawn_blocking`.
-pub(crate) async fn read_text_columns_for_ordinals_uncached(
-    io: &RunIo,
-    run: &RunRef,
-    routes: &RoutesSidecar,
-    ordinals: &[u32],
-    need_prompt: bool,
-    need_completion: bool,
-    need_tool: bool,
-) -> Result<Vec<(u32, Option<String>, Option<String>, Option<String>)>> {
-    if ordinals.is_empty() || (!need_prompt && !need_completion && !need_tool) {
-        return Ok(Vec::new());
+/// complex phrase search (`POST /v1/search`), SSE tailing (`GET /v1/tail`), and phrase-filtered
+/// rollups (`POST /v1/aggregate`). Projects ONLY the text columns the query needs (e.g. only
+/// `completion` for `completion:"I cannot help with that"`), fetches only the contiguous byte
+/// window covering those column chunks, and uses Parquet offset-index page skipping (fetched
+/// concurrently on the first read and cached per run) to decode only the pages holding candidate
+/// row ordinals via `RowSelection` on `spawn_blocking`.
+pub(crate) struct TextColumnReader<'a> {
+    io: &'a RunIo,
+    run: &'a RunRef,
+    routes: &'a RoutesSidecar,
+    columns: Vec<usize>,
+    prompt_slot: Option<usize>,
+    comp_slot: Option<usize>,
+    tool_slot: Option<usize>,
+    footer: Option<(ArrowReaderMetadata, Bytes)>,
+    page_meta: PageMetaLoader<'a>,
+}
+
+impl<'a> TextColumnReader<'a> {
+    pub(crate) fn new(
+        io: &'a RunIo,
+        run: &'a RunRef,
+        routes: &'a RoutesSidecar,
+        need_prompt: bool,
+        need_completion: bool,
+        need_tool: bool,
+    ) -> Self {
+        let mut columns: Vec<usize> = Vec::with_capacity(3);
+        let mut slot = |need: bool, col: usize| {
+            need.then(|| {
+                columns.push(col);
+                columns.len() - 1
+            })
+        };
+        let prompt_slot = slot(need_prompt, 18);
+        let comp_slot = slot(need_completion, 19);
+        let tool_slot = slot(need_tool, 20);
+        Self {
+            io,
+            run,
+            routes,
+            columns,
+            prompt_slot,
+            comp_slot,
+            tool_slot,
+            footer: None,
+            page_meta: PageMetaLoader::new(io, run, routes),
+        }
     }
-    let mut sorted_ords = ordinals.to_vec();
-    sorted_ords.sort_unstable();
-    sorted_ords.dedup();
 
-    let mut proj_indices: Vec<usize> = Vec::with_capacity(3);
-    let prompt_slot = if need_prompt {
-        let s = proj_indices.len();
-        proj_indices.push(18);
-        Some(s)
-    } else {
-        None
-    };
-    let comp_slot = if need_completion {
-        let s = proj_indices.len();
-        proj_indices.push(19);
-        Some(s)
-    } else {
-        None
-    };
-    let tool_slot = if need_tool {
-        let s = proj_indices.len();
-        proj_indices.push(20);
-        Some(s)
-    } else {
-        None
-    };
-
-    let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
-    let mut page_meta = PageMetaLoader::new(io, run, routes);
-    let mut out = Vec::with_capacity(sorted_ords.len());
-
-    for rg in &routes.row_groups {
-        let lo_idx = sorted_ords.partition_point(|&o| o < rg.row_start);
-        let hi_idx = sorted_ords.partition_point(|&o| o < rg.row_end);
-        if lo_idx >= hi_idx {
-            continue;
+    fn footer(&mut self) -> Result<(ArrowReaderMetadata, Bytes)> {
+        if let Some(footer) = &self.footer {
+            return Ok(footer.clone());
         }
-        let rg_ords: Vec<u32> = sorted_ords[lo_idx..hi_idx].to_vec();
-        let mut intervals: Vec<(u32, u32)> = Vec::new();
-        for &o in &rg_ords {
-            if let Some(last) = intervals.last_mut() {
-                if last.1 == o {
-                    last.1 = o + 1;
-                    continue;
-                }
+        let footer_bytes = Bytes::copy_from_slice(&self.routes.parquet_footer_bytes);
+        let md = Arc::new(decode_footer_metadata(&self.routes.parquet_footer_bytes)?);
+        let meta = ArrowReaderMetadata::try_new(md, ArrowReaderOptions::default())
+            .map_err(|e| KuraError::CorruptData(format!("parquet verify footer: {e}")))?;
+        Ok(self.footer.insert((meta, footer_bytes)).clone())
+    }
+
+    /// Decode `ordinals` and keep what `map_row(ordinal, prompt, completion, tool_io)` returns.
+    /// `map_row` runs inside the decode task, so only its output outlives one row group.
+    pub(crate) async fn filter_map_ordinals<T, F>(
+        &mut self,
+        ordinals: &[u32],
+        map_row: F,
+    ) -> Result<Vec<T>>
+    where
+        T: Send + 'static,
+        F: Fn(u32, Option<&str>, Option<&str>, Option<&str>) -> Option<T> + Clone + Send + 'static,
+    {
+        if ordinals.is_empty() || self.columns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted_ords = ordinals.to_vec();
+        sorted_ords.sort_unstable();
+        sorted_ords.dedup();
+
+        let (footer_meta, footer_bytes) = self.footer()?;
+        let routes = self.routes;
+        let (prompt_slot, comp_slot, tool_slot) =
+            (self.prompt_slot, self.comp_slot, self.tool_slot);
+
+        let mut out = Vec::new();
+        for rg in &routes.row_groups {
+            let lo_idx = sorted_ords.partition_point(|&o| o < rg.row_start);
+            let hi_idx = sorted_ords.partition_point(|&o| o < rg.row_end);
+            if lo_idx >= hi_idx {
+                continue;
             }
-            intervals.push((o, o + 1));
-        }
+            let rg_ords: Vec<u32> = sorted_ords[lo_idx..hi_idx].to_vec();
+            let mut intervals: Vec<(u32, u32)> = Vec::new();
+            for &o in &rg_ords {
+                if let Some(last) = intervals.last_mut() {
+                    if last.1 == o {
+                        last.1 = o + 1;
+                        continue;
+                    }
+                }
+                intervals.push((o, o + 1));
+            }
 
-        let abs_off = run.parquet.offset + rg.byte_offset;
-        let rg_bytes = page_meta
-            .fetch_with(io.get_range_uncached(&run.object_key, abs_off, rg.byte_len))
-            .await?;
-        let parquet_len = routes.parquet_len;
-        let footer_offset = routes.parquet_footer_offset;
-        let footer_clone = footer_bytes.clone();
-        let rg_owned = rg.clone();
-        let proj_clone = proj_indices.clone();
-        let page_meta_job = page_meta.meta();
-
-        let rg_rows = tokio::task::spawn_blocking(move || {
+            let (win_start, win_len) =
+                column_chunk_window(footer_meta.metadata(), rg, &self.columns)?;
+            let win_bytes = self
+                .page_meta
+                .fetch_with(self.io.get_range_uncached(
+                    &self.run.object_key,
+                    self.run.parquet.offset + win_start,
+                    win_len,
+                ))
+                .await?;
             let reader = SingleRowGroupReader {
-                parquet_len,
-                rg_offset: rg_owned.byte_offset,
-                rg_bytes,
-                footer_offset,
-                footer_bytes: footer_clone,
+                parquet_len: routes.parquet_len,
+                rg_offset: win_start,
+                rg_bytes: win_bytes,
+                footer_offset: routes.parquet_footer_offset,
+                footer_bytes: footer_bytes.clone(),
             };
-            let builder = rg_reader_builder(reader, page_meta_job.as_ref()).map_err(|e| {
-                KuraError::CorruptData(format!("parquet verify open rg {}: {e}", rg_owned.rg_index))
-            })?;
-            let mask = ProjectionMask::roots(builder.parquet_schema(), proj_clone);
-            let mut builder = builder.with_projection(mask);
-            if let Some(sel) = build_row_selection(&rg_owned, &intervals) {
-                builder = builder.with_row_selection(sel);
-            }
-            let batch_reader = builder
-                .with_row_groups(vec![rg_owned.rg_index])
-                .with_batch_size(2048)
-                .build()
-                .map_err(|e| KuraError::CorruptData(format!("parquet verify reader: {e}")))?;
+            let rg_owned = rg.clone();
+            let meta_clone = self
+                .page_meta
+                .meta()
+                .unwrap_or_else(|| footer_meta.clone());
+            let columns = self.columns.clone();
+            let map_row = map_row.clone();
 
-            let mut decoded = Vec::with_capacity(rg_ords.len());
-            let mut ord_cursor = 0usize;
-            for batch_res in batch_reader {
-                let batch = batch_res
-                    .map_err(|e| KuraError::CorruptData(format!("parquet verify batch: {e}")))?;
-                let c_prompt = prompt_slot.map(|s| {
-                    batch
-                        .column(s)
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .expect("prompt LargeStringArray")
-                });
-                let c_comp = comp_slot.map(|s| {
-                    batch
-                        .column(s)
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .expect("completion LargeStringArray")
-                });
-                let c_tool = tool_slot.map(|s| {
-                    batch
-                        .column(s)
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .expect("tool_io LargeStringArray")
-                });
-                for i in 0..batch.num_rows() {
-                    let ord = *rg_ords.get(ord_cursor).ok_or_else(|| {
-                        KuraError::CorruptData("parquet verify row count mismatch".into())
-                    })?;
-                    ord_cursor += 1;
-                    decoded.push((
-                        ord,
-                        c_prompt.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
-                        c_comp.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
-                        c_tool.and_then(|c| (!c.is_null(i)).then(|| c.value(i).to_string())),
-                    ));
+            let rg_rows = tokio::task::spawn_blocking(move || {
+                let builder =
+                    ParquetRecordBatchReaderBuilder::new_with_metadata(reader, meta_clone);
+                let mask = ProjectionMask::roots(builder.parquet_schema(), columns);
+                let mut builder = builder.with_projection(mask);
+                if let Some(sel) = build_row_selection(&rg_owned, &intervals) {
+                    builder = builder.with_row_selection(sel);
                 }
-            }
-            Ok::<_, KuraError>(decoded)
-        })
-        .await
-        .map_err(|e| KuraError::Internal(format!("parquet verify join: {e}")))??;
-        out.extend(rg_rows);
+                let batch_reader = builder
+                    .with_row_groups(vec![rg_owned.rg_index])
+                    .with_batch_size(2048)
+                    .build()
+                    .map_err(|e| KuraError::CorruptData(format!("parquet verify reader: {e}")))?;
+
+                let mut kept = Vec::new();
+                let mut ord_cursor = 0usize;
+                for batch_res in batch_reader {
+                    let batch = batch_res.map_err(|e| {
+                        KuraError::CorruptData(format!("parquet verify batch: {e}"))
+                    })?;
+                    let c_prompt = prompt_slot.map(|s| {
+                        batch
+                            .column(s)
+                            .as_any()
+                            .downcast_ref::<LargeStringArray>()
+                            .expect("prompt LargeStringArray")
+                    });
+                    let c_comp = comp_slot.map(|s| {
+                        batch
+                            .column(s)
+                            .as_any()
+                            .downcast_ref::<LargeStringArray>()
+                            .expect("completion LargeStringArray")
+                    });
+                    let c_tool = tool_slot.map(|s| {
+                        batch
+                            .column(s)
+                            .as_any()
+                            .downcast_ref::<LargeStringArray>()
+                            .expect("tool_io LargeStringArray")
+                    });
+                    for i in 0..batch.num_rows() {
+                        let ord = *rg_ords.get(ord_cursor).ok_or_else(|| {
+                            KuraError::CorruptData("parquet verify row count mismatch".into())
+                        })?;
+                        ord_cursor += 1;
+                        kept.extend(map_row(
+                            ord,
+                            c_prompt.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
+                            c_comp.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
+                            c_tool.and_then(|c| (!c.is_null(i)).then(|| c.value(i))),
+                        ));
+                    }
+                }
+                Ok::<_, KuraError>(kept)
+            })
+            .await
+            .map_err(|e| KuraError::Internal(format!("parquet verify join: {e}")))??;
+            out.extend(rg_rows);
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Write-through admit freshly written WAL sidecars & row groups into cache for instant freshness!
@@ -2138,4 +2220,110 @@ pub(crate) fn admit_built_run_to_cache(io: &RunIo, built: &BuiltRun) {
 fn _assert_cursor_read(_c: &mut Cursor<Bytes>) -> usize {
     let mut buf = [0u8; 1];
     _c.read(&mut buf).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+
+    fn text_span(i: usize) -> Span {
+        Span {
+            trace_id: TraceId(i as u128 + 1),
+            span_id: SpanId(i as u128 + 1),
+            parent_span_id: None,
+            thread_id: ThreadId(format!("thread-{i:05}")),
+            turn_index: 0,
+            agent: "agent".into(),
+            name: "llm.chat".into(),
+            span_type: "llm".into(),
+            status: "ok".into(),
+            model: None,
+            provider: None,
+            tool_name: None,
+            start_time_ms: i as i64,
+            end_time_ms: i as i64 + 1,
+            arrival_time_ms: i as i64 + 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            prompt: Some(format!("prompt {i}")),
+            completion: (i % 3 != 0).then(|| format!("completion {i}")),
+            tool_io_text: (i % 2 != 0).then(|| format!("tool {i}")),
+            attributes_json: "{}".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn text_column_reads_fetch_only_selected_chunks_across_row_groups() {
+        let rows = MAX_ROW_GROUP_ROWS + 52;
+        let spans: Vec<Span> = (0..rows).map(text_span).collect();
+        let built =
+            build_run(spans, RunKind::Compacted, |id| format!("runs/{id}.krun"), 3).unwrap();
+        let run = &built.run_ref;
+        let io =
+            RunIo::in_memory("", 16 * 1024 * 1024, None, 0, Arc::new(Metrics::default())).unwrap();
+        io.put_if_absent(&run.object_key, built.object_bytes.clone())
+            .await
+            .unwrap();
+        let routes = load_routes(&io, run).await.unwrap();
+        assert_eq!(routes.row_groups.len(), 2);
+        let expected = read_all_run_spans_uncached(&io, run).await.unwrap();
+
+        let last = rows as u32 - 1;
+        let ords = [0, 1, 1_024, 2_047, 2_048, 2_050, last];
+        let row = |o: u32, p: Option<&str>, c: Option<&str>, t: Option<&str>| {
+            Some((
+                o,
+                p.map(str::to_owned),
+                c.map(str::to_owned),
+                t.map(str::to_owned),
+            ))
+        };
+        for mask in 1..8u8 {
+            let (p, c, t) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let mut reader = TextColumnReader::new(&io, run, &routes, p, c, t);
+            // Two reads cover the footer reuse between calls.
+            let mut got = reader.filter_map_ordinals(&ords[..2], row).await.unwrap();
+            got.extend(reader.filter_map_ordinals(&ords[2..], row).await.unwrap());
+            let want: Vec<_> = ords
+                .iter()
+                .map(|&o| {
+                    let s = &expected[o as usize];
+                    (
+                        o,
+                        s.prompt.clone().filter(|_| p),
+                        s.completion.clone().filter(|_| c),
+                        s.tool_io_text.clone().filter(|_| t),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "prompt={p} completion={c} tool={t}");
+        }
+
+        let footer = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+        let meta = ParquetMetaDataReader::new()
+            .parse_and_finish(&footer)
+            .unwrap();
+        let completion = meta.row_group(1).column(19).byte_range();
+        assert_eq!(
+            column_chunk_window(&meta, &routes.row_groups[1], &[19]).unwrap(),
+            completion
+        );
+        // The truncated object ends with the completion chunk, so a whole-row-group GET fails.
+        let mut cut = run.clone();
+        cut.object_key = "runs/cut.krun".into();
+        let cut_end = (completion.0 + completion.1) as usize;
+        io.put_if_absent(&cut.object_key, built.object_bytes.slice(..cut_end))
+            .await
+            .unwrap();
+        let got = TextColumnReader::new(&io, &cut, &routes, false, true, false)
+            .filter_map_ordinals(&[last], row)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![(last, None, expected[last as usize].completion.clone(), None)]
+        );
+    }
 }

@@ -25,7 +25,7 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 
 ## Benchmarks
 
-All numbers below use a frozen synthetic AI agent workload (multi-turn threads, 50 KB–5 MB prompts/tool outputs, 4–8h late-arriving eval spans) over S3 with **20 ms simulated network RTT**. Every query result is verified for exact row, order, and payload SHA-256 parity against DuckDB.
+The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 50 KB–5 MB prompts/tool outputs, 4–8h late-arriving eval spans) with **20 ms simulated network RTT**. Every query result is verified for exact row, order, and payload SHA-256 parity against DuckDB.
 
 ### 1. Head-to-head at 50,000 spans (1.27 GB raw)
 

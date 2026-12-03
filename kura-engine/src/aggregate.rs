@@ -8,23 +8,22 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use roaring::RoaringBitmap;
 
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
-use crate::index::{fetch_postings_batch, lower_like_duckdb};
+use crate::index::fetch_postings_batch;
 use crate::model::{
     AggregateBucketRow, AggregateGrain, AggregateRequest, AggregateResponse, Annotation,
     KuraError, Result, SpanId, TraceId,
 };
+use crate::query::phrase_candidate_matcher;
 use crate::run::{
-    hash_span_id64, load_cols, load_fts, load_routes, read_text_columns_for_ordinals_uncached,
-    ColsSidecar, RoutesSidecar,
+    hash_span_id64, load_cols, load_fts, load_routes, ColsSidecar, RoutesSidecar, TextColumnReader,
 };
 use crate::search::{
     eval_expr_in_run, expr_needs_annotations, expr_requires_v3_fts, expr_verify_columns,
-    parse_annotations_once, parse_query, run_may_match_time_bounds, verify_row_resolved, Expr,
+    parse_annotations_once, parse_query, run_may_match_time_bounds, Expr,
 };
 use crate::store::RunIo;
 
@@ -642,7 +641,8 @@ async fn matched_ordinals_in_run(
     let mut matched = eval.surely;
     if !eval.maybe.is_empty() {
         let (need_p, need_c, need_t) = expr_verify_columns(expr);
-        let resolved = Arc::new(eval.resolved);
+        let mut text_reader = TextColumnReader::new(io, run, routes, need_p, need_c, need_t);
+        let confirm = phrase_candidate_matcher(eval.resolved);
         let mut maybe_iter = eval.maybe.iter().peekable();
         for rg in &routes.row_groups {
             check_cancelled(cancelled)?;
@@ -665,31 +665,9 @@ async fn matched_ordinals_in_run(
             if rg_ords.is_empty() {
                 continue;
             }
-            let text_rows = read_text_columns_for_ordinals_uncached(
-                io, run, routes, &rg_ords, need_p, need_c, need_t,
-            )
-            .await?;
-            let res_clone = resolved.clone();
-            let confirmed: Vec<u32> = tokio::task::spawn_blocking(move || {
-                let mut ok = Vec::new();
-                for (ord, p, c, t) in text_rows {
-                    let p_lo = p.as_deref().map(lower_like_duckdb);
-                    let c_lo = c.as_deref().map(lower_like_duckdb);
-                    let t_lo = t.as_deref().map(lower_like_duckdb);
-                    if verify_row_resolved(
-                        &res_clone,
-                        ord,
-                        p_lo.as_deref(),
-                        c_lo.as_deref(),
-                        t_lo.as_deref(),
-                    ) {
-                        ok.push(ord);
-                    }
-                }
-                ok
-            })
-            .await
-            .map_err(|e| KuraError::Internal(format!("aggregate verify join: {e}")))?;
+            let confirmed = text_reader
+                .filter_map_ordinals(&rg_ords, confirm.clone())
+                .await?;
             for ord in confirmed {
                 matched.insert(ord);
             }
