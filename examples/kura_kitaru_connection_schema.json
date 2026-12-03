@@ -1,0 +1,21 @@
+{
+  "title": "KuraConnection",
+  "description": "Kura connection for the Kura importer's API imports.",
+  "type": "object",
+  "properties": {
+    "KURA_READ_TOKEN": {
+      "title": "Kura read token",
+      "description": "Bearer token with Kura's read role (--read-token, or a read entry in --tokens-file).",
+      "type": "string",
+      "format": "password",
+      "writeOnly": true
+    },
+    "KURA_URL": {
+      "title": "Kura URL",
+      "description": "Base URL of the Kura HTTP server the worker can reach.",
+      "type": "string",
+      "default": "http://127.0.0.1:18095"
+    }
+  },
+  "required": ["KURA_READ_TOKEN"]
+}

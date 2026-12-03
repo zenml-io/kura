@@ -18,6 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+    # Contract tests for examples/kura_kitaru_importer.py (ImportedSession, flatten_nodes).
+    "kitaru>=0.27.0",
 ]
 
 [project.scripts]
