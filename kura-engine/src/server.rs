@@ -207,9 +207,18 @@ async fn shutdown_signal() {
 }
 
 pub async fn serve(engine: Arc<Kura>, listen_addr: &str, auth_cfg: AuthConfig) -> std::io::Result<()> {
+    let prepared = Authenticator::prepare(&auth_cfg)?;
+    serve_with_prepared_auth(engine, listen_addr, prepared).await
+}
+
+pub async fn serve_with_prepared_auth(
+    engine: Arc<Kura>,
+    listen_addr: &str,
+    prepared: crate::auth::PreparedAuth,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     let is_loopback = listener.local_addr().is_ok_and(|a| crate::auth::listener_is_loopback(&a));
-    let auth = Authenticator::new(&auth_cfg, is_loopback)?;
+    let auth = prepared.into_authenticator(is_loopback);
     crate::auth::log_startup(&auth, listen_addr, engine.is_read_only(), is_loopback);
     let eng_for_sig = engine.clone();
     let eng_for_shutdown = engine.clone();

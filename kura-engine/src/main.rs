@@ -138,16 +138,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_token: cli.admin_token,
     };
 
-    // Check token flags before `Kura::open`: opening writes a new fencing nonce to `CURRENT`,
-    // so a typo in `--tokens-file` must abort before it fences out a healthy writer.
-    if !cli.mcp_stdio {
-        kura_engine::auth::Authenticator::validate(&auth_cfg)?;
-    }
+    // Load and validate token flags / `--tokens-file` once before `Kura::open`: opening writes a
+    // new fencing nonce to `CURRENT`, so a bad config must abort before it fences out a healthy
+    // writer and startup never reads `--tokens-file` a second time.
+    let prepared_auth = if cli.mcp_stdio {
+        None
+    } else {
+        Some(kura_engine::auth::Authenticator::prepare(&auth_cfg)?)
+    };
     let engine = Arc::new(Kura::open(cfg).await?);
     if cli.mcp_stdio {
         kura_engine::mcp::serve_stdio(engine).await?;
     } else {
-        kura_engine::server::serve(engine, &cli.listen, auth_cfg).await?;
+        kura_engine::server::serve_with_prepared_auth(
+            engine,
+            &cli.listen,
+            prepared_auth.expect("prepared auth loaded for HTTP mode"),
+        )
+        .await?;
     }
     Ok(())
 }

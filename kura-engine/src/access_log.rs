@@ -12,9 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Query, Request};
+use axum::extract::{Query, Request};
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
 use serde_json::{Map, Value};
 
 use crate::auth::{Caller, Denial, Role};
@@ -131,15 +132,15 @@ fn path_params<'a>(route: &'a str, path: &'a str) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
-/// Gather log identifiers. For `POST` read routes the JSON body is buffered (read bodies are
-/// small queries), scanned for the fields in [`LOGGED_FIELDS`] when it is at most
-/// [`MAX_INSPECTED_BODY_BYTES`], and handed back unchanged. A body whose `Content-Length` is
-/// already over that cap is passed through unread.
+/// Gather log identifiers. For `POST` read routes the JSON body is read incrementally up to
+/// [`MAX_INSPECTED_BODY_BYTES`] bytes and scanned for the fields in [`LOGGED_FIELDS`]. Bodies with
+/// a `Content-Length` over that cap are passed through unread; chunked bodies that cross the cap
+/// stop buffering immediately and stream the buffered prefix plus remaining body untouched.
 pub async fn collect_details(
     req: Request,
     route: &str,
     needed: Role,
-) -> Result<(Request, Details), Response> {
+) -> Result<(Request, Details), (StatusCode, Details, Response)> {
     let mut details = Details::default();
     for (name, value) in path_params(route, req.uri().path()) {
         details.record_path(name, value);
@@ -160,19 +161,44 @@ pub async fn collect_details(
     if declared_len.is_some_and(|n| n > MAX_INSPECTED_BODY_BYTES as u64) {
         return Ok((req, details));
     }
-    // `Bytes::from_request` applies the router's `DefaultBodyLimit` and maps failures the way
-    // axum's own extractors do: `413` only for an over-limit body, `400` for any other read
-    // failure (client hung up, broken chunked encoding).
     let (parts, body) = req.into_parts();
-    let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), &())
-        .await
-        .map_err(IntoResponse::into_response)?;
-    if bytes.len() <= MAX_INSPECTED_BODY_BYTES {
-        if let Ok(json) = serde_json::from_slice::<Value>(&bytes) {
-            details.record_body(route, &json);
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut total = 0usize;
+    let mut exceeded = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(chunk) => {
+                total = total.saturating_add(chunk.len());
+                chunks.push(chunk);
+                if total > MAX_INSPECTED_BODY_BYTES {
+                    exceeded = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                let status = if err.to_string().contains("length limit exceeded") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return Err((status, details, (status, "failed to read request body").into_response()));
+            }
         }
     }
-    Ok((Request::from_parts(parts, Body::from(bytes)), details))
+    if exceeded {
+        let prefix = futures::stream::iter(chunks.into_iter().map(Ok::<Bytes, axum::Error>));
+        let restored = Body::from_stream(prefix.chain(stream));
+        return Ok((Request::from_parts(parts, restored), details));
+    }
+    let mut full = Vec::with_capacity(total);
+    for c in chunks {
+        full.extend_from_slice(&c);
+    }
+    if let Ok(json) = serde_json::from_slice::<Value>(&full) {
+        details.record_body(route, &json);
+    }
+    Ok((Request::from_parts(parts, Body::from(full)), details))
 }
 
 fn base_line(token: Option<&str>, role: Option<Role>, method: &Method, route: &str, status: StatusCode, outcome: &str) -> Map<String, Value> {

@@ -444,6 +444,10 @@ fn tokens_file_errors_never_echo_values() {
         r#"{"tokens": [{"name": "LEAKED SECRET 2", "role": "read", "token": "x1"}]}"#,
         // A secret used as an unknown field name.
         r#"{"tokens": [{"name": "a", "role": "read", "token": "x1", "LEAKED-SECRET-3": 1}]}"#,
+        // A secret pasted into `name` with valid characters, paired with an empty `token`.
+        r#"{"tokens": [{"name": "LEAKED-SECRET-5", "role": "read", "token": ""}]}"#,
+        // A secret pasted into `name` twice (duplicate name check must use positions, not names).
+        r#"{"tokens": [{"name": "LEAKED-SECRET-6", "role": "read", "token": "x1"}, {"name": "LEAKED-SECRET-6", "role": "read", "token": "x2"}]}"#,
         // Syntax error right after a secret value.
         r#"{"tokens": [{"name": "a", "role": "read", "token": "LEAKED-SECRET-4" "#,
     ];
@@ -452,7 +456,7 @@ fn tokens_file_errors_never_echo_values() {
         let cfg = AuthConfig { tokens_file: Some(path.clone()), ..AuthConfig::default() };
         let msg = Authenticator::new(&cfg, true).err().expect("must be rejected").to_string();
         assert!(!msg.contains("LEAKED"), "error echoed a value: {msg}");
-        assert!(msg.contains("line") || msg.contains("tokens[0].name"), "error should say where: {msg}");
+        assert!(msg.contains("line") || msg.contains("tokens[0]"), "error should say where: {msg}");
     }
     std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
     let cfg = AuthConfig { tokens_file: Some(path.clone()), ..AuthConfig::default() };

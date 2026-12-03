@@ -216,17 +216,19 @@ fn entry(name: &str, role: Role, token: &str) -> TokenEntry {
 /// Build the fixed token list from the single-token CLI flags.
 fn cli_entries(cfg: &AuthConfig) -> Result<Vec<TokenEntry>, String> {
     let mut out = Vec::new();
-    for (token, role) in [
-        (&cfg.admin_token, Role::Admin),
-        (&cfg.read_token, Role::Read),
-        (&cfg.ingest_token, Role::Ingest),
+    let mut labels = Vec::new();
+    for (token, role, flag) in [
+        (&cfg.admin_token, Role::Admin, "--admin-token"),
+        (&cfg.read_token, Role::Read, "--read-token"),
+        (&cfg.ingest_token, Role::Ingest, "--ingest-token"),
     ] {
         if let Some(token) = token {
-            validate_secret(role.as_str(), token)?;
+            validate_secret(flag, token)?;
             out.push(entry(role.as_str(), role, token));
+            labels.push(flag.to_owned());
         }
     }
-    reject_duplicates(&out)?;
+    reject_duplicates(&out, &labels)?;
     Ok(out)
 }
 
@@ -235,27 +237,30 @@ fn cli_entries(cfg: &AuthConfig) -> Result<Vec<TokenEntry>, String> {
 fn parse_tokens_file(body: &[u8], cli: &[TokenEntry]) -> Result<Vec<TokenEntry>, String> {
     let doc: TokensFileDoc = serde_json::from_slice(body).map_err(|e| json_error_summary(&e))?;
     let mut out = Vec::with_capacity(doc.tokens.len());
+    let mut labels: Vec<String> = cli.iter().map(|e| format!("--{}-token", e.role.as_str())).collect();
     for (i, t) in doc.tokens.iter().enumerate() {
         validate_name(&t.name, i)?;
-        validate_secret(&t.name, &t.token)?;
+        validate_secret(&format!("tokens[{i}]"), &t.token)?;
         out.push(entry(&t.name, t.role, &t.token));
+        labels.push(format!("tokens[{i}]"));
     }
     let mut all = cli.to_vec();
     all.extend(out.iter().cloned());
-    reject_duplicates(&all)?;
+    reject_duplicates(&all, &labels)?;
     Ok(out)
 }
 
-fn reject_duplicates(entries: &[TokenEntry]) -> Result<(), String> {
+fn reject_duplicates(entries: &[TokenEntry], labels: &[String]) -> Result<(), String> {
     for (i, a) in entries.iter().enumerate() {
-        for b in &entries[i + 1..] {
+        for (j, b) in entries[i + 1..].iter().enumerate() {
+            let k = i + 1 + j;
             if a.name == b.name {
-                return Err(format!("token name '{}' is used more than once", a.name));
+                return Err(format!("{} and {} use the same token name", labels[i], labels[k]));
             }
             if a.digest == b.digest {
                 return Err(format!(
-                    "tokens '{}' and '{}' have the same secret; every token must be unique",
-                    a.name, b.name
+                    "{} and {} have the same secret; every token must be unique",
+                    labels[i], labels[k]
                 ));
             }
         }
@@ -389,45 +394,30 @@ pub struct Authenticator {
     access_sink: Option<access_log::AccessSink>,
 }
 
+/// Token set already read and validated from flags and `--tokens-file`, ready to be bound to a
+/// listener's loopback state without reading `--tokens-file` a second time.
+pub struct PreparedAuth {
+    cli: Vec<TokenEntry>,
+    file: Option<TokensFile>,
+}
+
+impl PreparedAuth {
+    pub fn into_authenticator(self, is_loopback: bool) -> Arc<Authenticator> {
+        Arc::new(Authenticator {
+            is_loopback,
+            cli: self.cli,
+            file: self.file,
+            check_interval: TOKENS_FILE_CHECK_INTERVAL,
+            access_sink: None,
+        })
+    }
+}
+
 impl Authenticator {
-    /// Build an authenticator. Fails (so the server refuses to start) on an invalid CLI token
-    /// or a missing/invalid tokens file.
-    pub fn new(cfg: &AuthConfig, is_loopback: bool) -> std::io::Result<Arc<Self>> {
-        Self::build(cfg, is_loopback, TOKENS_FILE_CHECK_INTERVAL, None)
-    }
-
-    /// Check the token flags and tokens file without starting anything. `main` calls this
-    /// before opening the engine, because opening the engine writes a new fencing nonce to
-    /// `CURRENT`: a typo in a token flag must abort before it fences out a healthy writer.
-    pub fn validate(cfg: &AuthConfig) -> std::io::Result<()> {
-        Self::new(cfg, true).map(drop)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_check_interval(
-        cfg: &AuthConfig,
-        is_loopback: bool,
-        check_interval: Duration,
-    ) -> std::io::Result<Arc<Self>> {
-        Self::build(cfg, is_loopback, check_interval, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_access_sink(
-        cfg: &AuthConfig,
-        is_loopback: bool,
-        check_interval: Duration,
-        sink: access_log::AccessSink,
-    ) -> std::io::Result<Arc<Self>> {
-        Self::build(cfg, is_loopback, check_interval, Some(sink))
-    }
-
-    fn build(
-        cfg: &AuthConfig,
-        is_loopback: bool,
-        check_interval: Duration,
-        access_sink: Option<access_log::AccessSink>,
-    ) -> std::io::Result<Arc<Self>> {
+    /// Load and validate all configured tokens once, before opening the engine (which writes a new
+    /// fencing nonce to `CURRENT`), so a bad flag or `--tokens-file` aborts before fencing a live
+    /// writer and startup never reads `--tokens-file` twice.
+    pub fn prepare(cfg: &AuthConfig) -> std::io::Result<PreparedAuth> {
         let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
         let cli = cli_entries(cfg).map_err(invalid)?;
         let file = match &cfg.tokens_file {
@@ -451,7 +441,54 @@ impl Authenticator {
                 })
             }
         };
-        Ok(Arc::new(Self { is_loopback, cli, file, check_interval, access_sink }))
+        Ok(PreparedAuth { cli, file })
+    }
+
+    /// Build an authenticator. Fails (so the server refuses to start) on an invalid CLI token
+    /// or a missing/invalid tokens file.
+    pub fn new(cfg: &AuthConfig, is_loopback: bool) -> std::io::Result<Arc<Self>> {
+        Self::prepare(cfg).map(|p| p.into_authenticator(is_loopback))
+    }
+
+    /// Check the token flags and tokens file without starting anything.
+    pub fn validate(cfg: &AuthConfig) -> std::io::Result<()> {
+        Self::prepare(cfg).map(drop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_check_interval(
+        cfg: &AuthConfig,
+        is_loopback: bool,
+        check_interval: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::build(cfg, is_loopback, check_interval, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_access_sink(
+        cfg: &AuthConfig,
+        is_loopback: bool,
+        check_interval: Duration,
+        sink: access_log::AccessSink,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::build(cfg, is_loopback, check_interval, Some(sink))
+    }
+
+    #[cfg(test)]
+    fn build(
+        cfg: &AuthConfig,
+        is_loopback: bool,
+        check_interval: Duration,
+        access_sink: Option<access_log::AccessSink>,
+    ) -> std::io::Result<Arc<Self>> {
+        let prepared = Self::prepare(cfg)?;
+        Ok(Arc::new(Self {
+            is_loopback,
+            cli: prepared.cli,
+            file: prepared.file,
+            check_interval,
+            access_sink,
+        }))
     }
 
     pub(crate) fn access_sink(&self) -> Option<&access_log::AccessSink> {
@@ -646,7 +683,10 @@ async fn enforce(State(auth): State<Arc<Authenticator>>, req: Request, next: Nex
     let grant = TokenGrant { auth, digest, needed };
     let (mut req, details) = match access_log::collect_details(req, &route, needed).await {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err((status, details, resp)) => {
+            access_log::emit_allowed(sink.as_ref(), &caller, &method, &route, status, details);
+            return resp;
+        }
     };
     req.extensions_mut().insert(caller.clone());
     req.extensions_mut().insert(grant);

@@ -254,15 +254,34 @@ async fn access_log_records_who_and_what_but_never_payload_text_or_secrets() {
 #[tokio::test]
 async fn access_log_skips_body_inspection_for_large_bodies() {
     let (eng, addr, srv, sink) = logged_server(&crate::auth_tests::cli_tokens(), false).await;
-    // Valid search body padded past the 1 MiB inspection cap: the request still works, but
-    // the access log does not parse it for fields.
+    // Valid search body padded past the 1 MiB inspection cap (declared Content-Length path).
     let big = json!({"q": "agent:nobody", "pad": "x".repeat(1024 * 1024 + 16)}).to_string();
     let (status, resp) = send(addr, "POST", "/v1/search", Some(READ), Some(&big), true).await;
     assert_eq!(status, 200, "{}", &resp[..resp.len().min(300)]);
+
+    // Chunked transfer-encoding (no Content-Length) past 1 MiB: streams without buffering all bytes.
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let hdr = format!(
+        "POST /v1/search HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {READ}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(hdr.as_bytes()).await.unwrap();
+    for chunk in big.as_bytes().chunks(64 * 1024) {
+        s.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await.unwrap();
+        s.write_all(chunk).await.unwrap();
+        s.write_all(b"\r\n").await.unwrap();
+    }
+    s.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut chunked_resp = Vec::new();
+    s.read_to_end(&mut chunked_resp).await.unwrap();
+    let head = String::from_utf8_lossy(&chunked_resp);
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", &head[..head.len().min(300)]);
+
     stop(eng, srv).await;
     let (raw, lines) = sink_lines(&sink);
-    assert_eq!(lines.len(), 1, "{raw}");
-    assert!(lines[0].get("query").is_none(), "large body must not be parsed: {raw}");
+    assert_eq!(lines.len(), 2, "{raw}");
+    for line in &lines {
+        assert!(line.get("query").is_none(), "large body must not be parsed: {raw}");
+    }
 }
 
 #[tokio::test]
