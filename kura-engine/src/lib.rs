@@ -24,6 +24,10 @@ mod wire;
 #[cfg(test)]
 mod dst;
 #[cfg(test)]
+mod dst_conform;
+#[cfg(test)]
+mod dst_workloads;
+#[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
 mod gdpr_delete_tests;
