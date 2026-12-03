@@ -36,11 +36,9 @@ BASELINE: dict[str, int] = {
     "kura-engine/src/search.rs": 1640,
     "kura-engine/src/trajectory.rs": 1364,
     "kura-engine/src/query.rs": 1312,
-    "kura-engine/src/dst.rs": 1226,
     "kura-engine/src/index.rs": 1147,
     "src/kura_bench/generator.py": 1049,
     "src/kura_bench/cli.py": 1034,
-    "kura-engine/src/server.rs": 1006,
     "kura-engine/src/fuzz_tests.rs": 1001,
 }
 

@@ -77,6 +77,16 @@ export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
 ```
 
+If Kura enforces tokens (it listens off loopback, or any token is configured), send an `ingest` or `admin` token with every export. The standard header variable is:
+
+```bash
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20${KURA_INGEST_TOKEN}"
+```
+
+The `%20` is a URL-encoded space: the OpenTelemetry spec defines the values in this variable as URL-encoded, so SDKs decode `%20` into the space that `Bearer <token>` needs. A literal space is not portable across SDKs. Use `OTEL_EXPORTER_OTLP_TRACES_HEADERS` instead to send the header only to the traces endpoint. In code, pass `headers={"Authorization": f"Bearer {token}"}` to `OTLPSpanExporter`.
+
+Without a valid token, Kura answers `401 Unauthorized`; with a `read`-only token, `403 Forbidden`. See [Lock down authentication](operations.md#lock-down-authentication).
+
 When Kura receives a protobuf request, it returns a standard `ExportTraceServiceResponse` with `Content-Type: application/x-protobuf` plus two response headers: `x-kura-run-id` and `x-kura-spans-accepted`.
 
 ## Map OpenTelemetry attributes into Kura columns
@@ -126,7 +136,7 @@ Kura sorts Parquet row groups by `(thread_id, turn_index, trace_id, start_time_m
 
 ## Send canonical JSON batches directly
 
-If you are not using an OpenTelemetry SDK, post canonical JSON directly to `POST /v1/ingest`. Provide an optional `batch_id` to make retries idempotent (Kura tracks the last 1,000 committed `batch_id` values in `CURRENT`).
+If you are not using an OpenTelemetry SDK, post canonical JSON directly to `POST /v1/ingest`. Provide an optional `batch_id` to make retries idempotent (Kura tracks the last 1,000 committed `batch_id` values in `CURRENT`). When Kura enforces tokens, add `-H "Authorization: Bearer $KURA_INGEST_TOKEN"`.
 
 ```bash
 curl -s http://127.0.0.1:18095/v1/ingest \

@@ -44,6 +44,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// Local grace start for a persisted `CURRENT.retired_runs` entry a handle has not tracked yet.
+/// When `floor_at_now` is true, grace starts no earlier than `now_ms`: entries are stamped before
+/// their `CURRENT` PUT is sent, so a PUT delayed past `deletion_grace` would otherwise land already
+/// expired and either be deleted immediately by a writer or evicted immediately from a replica's
+/// HTTP Range metadata. Revoked GDPR runs are never floored so pending physical purge finishes on
+/// the next reclaim sweep without waiting an extra grace window.
+fn local_retired_at_ms(floor_at_now: bool, persisted_ms: i64, now_ms: i64) -> i64 {
+    if floor_at_now { persisted_ms.max(now_ms) } else { persisted_ms }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BatchReceipt {
     pub batch_id: String,
@@ -332,8 +342,11 @@ impl Catalog {
         // Seed local retirement tracking from persisted `CURRENT.retired_runs` so a failover or
         // restarted writer protects in-grace retired objects from orphan GC and finishes reclaiming
         // them cleanly once grace elapses.
+        let now_ms = clock.now_ms();
+        let revoked: HashSet<&str> = manifest.revoked_run_ids.iter().map(String::as_str).collect();
         let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
         for entry in &manifest.retired_runs {
+            let floor = !read_only && !revoked.contains(entry.id.as_str());
             let runs = if entry.parquet_http_len > 0 {
                 vec![RetiredRunMeta {
                     id: entry.id.clone(),
@@ -345,7 +358,7 @@ impl Catalog {
             };
             initial_retired.push(RetiredBatch {
                 retired_at_gen: entry.retired_at_gen,
-                retired_at_ms: entry.retired_at_ms,
+                retired_at_ms: local_retired_at_ms(floor, entry.retired_at_ms, now_ms),
                 keys: vec![entry.object_key.clone()],
                 runs,
             });
@@ -430,6 +443,7 @@ impl Catalog {
         let next_ann_ids: HashSet<String> =
             next.annotation_runs.iter().map(|a| a.id.clone()).collect();
         let persisted_retired = next.retired_runs.clone();
+        let revoked_ids: HashSet<String> = next.revoked_run_ids.iter().cloned().collect();
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
 
@@ -475,6 +489,8 @@ impl Catalog {
         // Merge any persisted `CURRENT.retired_runs` we hadn't recorded locally yet.
         for entry in persisted_retired {
             if already_tracked.insert(entry.object_key.clone()) {
+                let floor = !revoked_ids.contains(&entry.id)
+                    && (!self.read_only || seen_keys.contains(&entry.object_key));
                 let runs = if entry.parquet_http_len > 0 {
                     vec![RetiredRunMeta {
                         id: entry.id,
@@ -486,7 +502,7 @@ impl Catalog {
                 };
                 state.retired.push(RetiredBatch {
                     retired_at_gen: entry.retired_at_gen,
-                    retired_at_ms: entry.retired_at_ms,
+                    retired_at_ms: local_retired_at_ms(floor, entry.retired_at_ms, now_ms),
                     keys: vec![entry.object_key],
                     runs,
                 });
@@ -679,107 +695,107 @@ impl Catalog {
         Ok(self.protected_keys_for_manifest(&gate.manifest))
     }
 
-    /// Perform a fencing no-op CAS on `CURRENT` (advancing `generation` & ETag) after listing
-    /// candidate orphans and BEFORE deleting any S3 object.
-    /// Guarantees:
-    /// 1. We STILL own `fence_nonce` right before deletion (no stale-writer takeover).
-    /// 2. Any earlier delayed conditional PUT against an older ETag is now permanently invalidated
-    ///    and can never publish a key we are about to delete.
-    /// Returns the refreshed set of protected keys after the CAS commits so GC re-filters safely.
+    /// Orphan GC's fencing CAS, run after listing candidate orphans and BEFORE deleting any S3
+    /// object. Returns the refreshed set of protected keys after the CAS commits so GC re-filters.
     pub(crate) async fn confirm_gc_ownership_cas(&self) -> Result<HashSet<String>> {
+        let fenced = self.fencing_cas(None).await?;
+        fenced.map(|(_, keys)| keys).ok_or_else(|| KuraError::Internal("GC fence skipped".into()))
+    }
+
+    /// Zero-match GDPR delete's fencing CAS. A bare GET of `CURRENT` would leave its ETag
+    /// unchanged, so a delayed WAL/annotation PUT (still holding that ETag in `If-Match`) could
+    /// land AFTER the delete was acknowledged and resurrect the erased trace. Returns
+    /// `Some(new_generation)` once `CURRENT` advanced while still holding exactly the runs and
+    /// annotations scanned at `scanned_gen`, or `None` when same-owner state moved (rescan).
+    pub(crate) async fn fence_zero_match_delete(&self, scanned_gen: u64) -> Result<Option<u64>> {
+        Ok(self.fencing_cas(Some(scanned_gen)).await?.map(|(generation, _)| generation))
+    }
+
+    /// Fencing no-op CAS on `CURRENT` (advancing `generation` & ETag). Guarantees:
+    /// 1. We STILL own `fence_nonce` when it commits (no stale-writer takeover).
+    /// 2. Any earlier delayed conditional PUT against an older ETag is now permanently invalidated.
+    /// With `expected_gen`, returns `Ok(None)` instead of committing unless our view is still at
+    /// that generation, and only accepts a reconciled commit whose runs/annotations match ours.
+    async fn fencing_cas(&self, expected_gen: Option<u64>) -> Result<Option<(u64, HashSet<String>)>> {
         if self.read_only {
-            return Err(KuraError::ReadOnly(
-                "read-only replica cannot run GC".into(),
-            ));
+            return Err(KuraError::ReadOnly("read-only replica cannot fence CURRENT".into()));
         }
+        let fenced_err = || KuraError::ManifestConflict("writer fenced out by another owner".into());
+        let ids = |m: &Manifest| {
+            let runs: Vec<String> = m.live_runs.iter().map(|r| r.id.clone()).collect();
+            (runs, m.annotation_runs.iter().map(|a| a.id.clone()).collect::<Vec<_>>())
+        };
         let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
-                return Err(KuraError::ManifestConflict(
-                    "writer fenced out by another owner".into(),
-                ));
+                return Err(fenced_err());
+            }
+            if expected_gen.is_some_and(|g| g != gate.manifest.generation) {
+                return Ok(None);
             }
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();
             let target_gen = gate.manifest.generation + 1;
             let mut next = gate.manifest.clone();
             next.generation = target_gen;
-            self.prune_manifest_retired(&mut next);
+            // Zero-match delete advances only the generation so it never prunes or caps
+            // `revoked_run_ids` while an earlier revoked run is still pinned on disk.
+            if expected_gen.is_none() {
+                self.prune_manifest_retired(&mut next);
+            }
             let body = encode_manifest(&next)?;
+            let ours = expected_gen.map(|_| ids(&next));
+            let landed = |m: &Manifest| {
+                m.generation >= target_gen && ours.as_ref().is_none_or(|o| ids(m) == *o)
+            };
 
-            match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
+            let reconciled = match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
                 Ok(PutOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
-                    return Ok(self.protected_keys_for_manifest(&gate.manifest));
+                    return Ok(Some((target_gen, self.protected_keys_for_manifest(&gate.manifest))));
                 }
                 Ok(PutOutcome::PreconditionFailed) => {
-                    match self
-                        .reconcile_current(&our_nonce, &expected_etag, |m| {
-                            m.generation >= target_gen
-                        })
-                        .await?
-                    {
-                        ReconcileState::Committed { etag, manifest } => {
-                            gate.etag = etag;
-                            gate.manifest = manifest.clone();
-                            self.install_view(manifest, Vec::new());
-                            return Ok(self.protected_keys_for_manifest(&gate.manifest));
-                        }
-                        ReconcileState::SameOwnerAdvanced { etag, manifest } => {
-                            gate.etag = etag;
-                            gate.manifest = manifest.clone();
-                            self.install_view(manifest, Vec::new());
-                            continue;
-                        }
-                        ReconcileState::CommittedThenFenced { .. }
-                        | ReconcileState::FencedOut => {
-                            return Err(KuraError::ManifestConflict(
-                                "writer fenced out by another owner during GC".into(),
-                            ));
-                        }
+                    match self.reconcile_current(&our_nonce, &expected_etag, landed).await? {
                         ReconcileState::UnchangedAtExpectedEtag => {
                             return Err(KuraError::ManifestConflict(
-                                "CURRENT unchanged after 412 during GC CAS".into(),
+                                "CURRENT unchanged after 412 during fencing CAS".into(),
                             ));
                         }
+                        state => state,
                     }
                 }
-                Err(orig_err) => {
-                    match self
-                        .reconcile_current(&our_nonce, &expected_etag, |m| {
-                            m.generation >= target_gen
-                        })
-                        .await
-                    {
-                        Ok(ReconcileState::Committed { etag, manifest }) => {
-                            gate.etag = etag;
-                            gate.manifest = manifest.clone();
-                            self.install_view(manifest, Vec::new());
-                            return Ok(self.protected_keys_for_manifest(&gate.manifest));
-                        }
-                        Ok(ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
-                            gate.etag = etag;
-                            gate.manifest = manifest.clone();
-                            self.install_view(manifest, Vec::new());
-                            continue;
-                        }
-                        Ok(ReconcileState::CommittedThenFenced { .. } | ReconcileState::FencedOut) => {
-                            return Err(KuraError::ManifestConflict(
-                                "writer fenced out by another owner during GC".into(),
-                            ));
-                        }
-                        Ok(ReconcileState::UnchangedAtExpectedEtag) | Err(_) => {
-                            return Err(orig_err);
-                        }
+                // Ambiguous transport error: if `CURRENT` still holds `expected_etag`, a delayed
+                // PUT may still land against it, so NEVER report the fence as done.
+                Err(orig_err) => match self.reconcile_current(&our_nonce, &expected_etag, landed).await {
+                    Ok(ReconcileState::UnchangedAtExpectedEtag) | Err(_) => return Err(orig_err),
+                    Ok(state) => state,
+                },
+            };
+            match reconciled {
+                ReconcileState::Committed { etag, manifest } => {
+                    let generation = manifest.generation;
+                    gate.etag = etag;
+                    gate.manifest = manifest.clone();
+                    self.install_view(manifest, Vec::new());
+                    return Ok(Some((generation, self.protected_keys_for_manifest(&gate.manifest))));
+                }
+                ReconcileState::SameOwnerAdvanced { etag, manifest } => {
+                    gate.etag = etag;
+                    gate.manifest = manifest.clone();
+                    self.install_view(manifest, Vec::new());
+                    if expected_gen.is_some_and(|g| g != gate.manifest.generation) {
+                        return Ok(None);
                     }
                 }
+                ReconcileState::CommittedThenFenced { .. } | ReconcileState::FencedOut => {
+                    return Err(fenced_err());
+                }
+                ReconcileState::UnchangedAtExpectedEtag => unreachable!("handled above"),
             }
         }
-        Err(KuraError::ManifestConflict(
-            "failed to confirm GC ownership CAS after retry".into(),
-        ))
+        Err(KuraError::ManifestConflict("failed to commit fencing CAS on CURRENT after retry".into()))
     }
 
     /// Atomically expire any live runs whose `max_start_ms < cutoff_ms` via `CURRENT` CAS,
@@ -1431,39 +1447,6 @@ impl Catalog {
         Err(KuraError::ManifestConflict(
             "failed to publish annotations into CURRENT after retry".into(),
         ))
-    }
-
-    /// Strongly verify that `CURRENT` on storage still matches `expected_gen` and our fence nonce.
-    /// Used on the zero-match path of GDPR delete so a stale/fenced writer or missed commit cannot
-    /// falsely report zero matches.
-    pub(crate) async fn verify_current_generation(&self, expected_gen: u64) -> Result<bool> {
-        if self.read_only {
-            return Err(KuraError::ReadOnly(
-                "read-only replica cannot perform writer verification".into(),
-            ));
-        }
-        let mut gate = self.publish_gate.lock().await;
-        if self.is_fenced_out() {
-            return Err(KuraError::ManifestConflict(
-                "writer fenced out by another owner".into(),
-            ));
-        }
-        let Some((raw, live_etag)) = self.io.get_with_etag(&self.current_key).await? else {
-            return Err(KuraError::ManifestConflict("CURRENT disappeared".into()));
-        };
-        let live = decode_manifest(&raw)?;
-        if live.fence_nonce != gate.manifest.fence_nonce {
-            self.fenced_out.store(true, Ordering::SeqCst);
-            return Err(KuraError::ManifestConflict(
-                "writer fenced out by another owner".into(),
-            ));
-        }
-        if live_etag != gate.etag || live.generation != gate.manifest.generation {
-            gate.etag = live_etag;
-            gate.manifest = live.clone();
-            self.install_view(live.clone(), Vec::new());
-        }
-        Ok(live.generation == expected_gen)
     }
 
     /// Atomically replace subsets of `live_runs` and `annotation_runs` in ONE `CURRENT` CAS

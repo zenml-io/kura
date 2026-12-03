@@ -4,20 +4,26 @@ Kura replaces Postgres with a single `CURRENT` manifest file stored on S3 (or lo
 
 We verify Kura's coordination protocol with **two complementary checks**:
 
-1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, reader pins, replicas, and orphan GC within finite bounds (**49,033,886 states generated, 7,713,012 distinct states, depth 31, 0 errors in ~19s**).
-2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
+1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **16,788,589 states generated, 3,289,541 distinct states, depth 25, 0 errors in 34s on 2 workers, 2.77 GB**); two larger configs run locally (the largest checks 16.2M distinct states). See [How to Run](#how-to-run).
+2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs), [`dst_workloads.rs`](../kura-engine/src/dst_workloads.rs), [`dst_conform.rs`](../kura-engine/src/dst_conform.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
 
 ---
 
-## Five Safety Invariants Checked
+## Safety Invariants Checked
 
 | Invariant | Plain-English rule | What breaks if violated |
 |---|---|---|
 | `NoDanglingCurrentRef` | Every run listed in live `CURRENT.live_runs` exists in object storage. | Live queries and compactions fail permanently with `404 NotFound`. |
-| `NoDeletedPinnedOrReplicaRun` | No run pinned by an active reader (`Weak<Manifest>`), no in-grace entry in `CURRENT.retired_runs`, and no read-only replica live/in-grace run is deleted out from under it. | Active trace queries or DuckDB HTTP Range reads fail mid-scan with `404`. |
-| `FencedWriterNeverMutatesOrDeletesLive` | Once Writer B fences `CURRENT` with a new `fence_nonce`, stale Writer A never mutates `CURRENT` and never deletes objects belonging to Writer B. | Split-brain overwrite or silent data loss after failover. |
-| `NoLostCommittedWrites` | Every WAL batch acknowledged with `Ok(CommitReceipt)` (and not expired by retention) remains covered by `CURRENT.live_runs` across failover, compaction, and GC. | Acknowledged agent traces vanish silently. |
+| `NoDeletedPinnedOrReplicaRun` | No run pinned by an active reader (`Weak<Manifest>`), no in-grace entry in `CURRENT.retired_runs`, and no read-only replica live/in-grace run is deleted out from under it. One stated exception: objects a GDPR delete purges immediately (`reclaim_revoked_immediately`) skip the grace window for the in-grace and replica clauses, never for the owner's pins. | Active trace queries or DuckDB HTTP Range reads fail mid-scan with `404`. |
+| `FencedWriterNeverMutatesOrDeletesLive` | Once Writer B fences `CURRENT` with a new `fence_nonce`, stale Writer A never mutates `CURRENT` and never deletes objects belonging to Writer B (live, pinned or in grace). Exact scope for the GDPR immediate reclaim: its deletes, revoked or not, are checked against "live in `CURRENT` or pinned by B's readers" only, because the Rust reclaim deletes every locally retired key (see [open follow-up](#open-follow-up-the-gdpr-reclaim-deletes-non-revoked-runs-early)). | Split-brain overwrite or silent data loss after failover. |
+| `NoLostCommittedWrites` | Every WAL batch acknowledged with `Ok(CommitReceipt)` (and not expired by retention or removed by a GDPR delete) remains covered by `CURRENT.live_runs` across failover, compaction, rewrites, and GC. | Acknowledged agent traces vanish silently. |
 | `OwnerNeverFalselyFenced` | A writer that still owns `CURRENT` (`fence_nonce` matches) is never falsely marked fenced after a lost `CURRENT` PUT response. | A single network blip permanently wedges the sole live writer. |
+| `NoResurrectedDeletedData` | Once a GDPR delete is acknowledged (including a zero-match delete; either kind of ack also covers subject data whose upload call had already returned), no live run holds the deleted spans and no live annotation batch holds the deleted annotations, across failover, delayed PUTs, compaction, retention, and GC. | Erased personal data comes back and is served again. |
+| `NoLostCommittedAnnotations` | Every annotation batch acknowledged with `Ok(AnnotationReceipt)` (and not removed by a GDPR delete) stays in `CURRENT.annotation_runs`, including a batch published while annotation compaction is preparing. The model uses distinct batches with distinct keys; latest-wins supersession of the same `(target, key, source)` is not modelled. | Evaluator scores the client was told were saved silently disappear. |
+| `NoDanglingAnnotationRef` | Every `.kannot` object listed in `CURRENT` exists in storage. | Every annotation query and `kura_annotations` scan fails with `404`. |
+| `GdprEarlyPurgeScope` | The GDPR immediate purge only deletes retired objects: never a live object, never one the owner's readers pin. | The GDPR shortcut deletes data a query is reading right now. |
+| `ReplicaRecoversAfterRevocation` | Once a read-only replica has polled the current generation, everything in its live view exists and it refuses every revoked run id. | A replica keeps serving purged data or fails forever after a GDPR delete. |
+| `AnnotationPublishedAtMostOnce` | A retried annotation batch (same `idempotency_key`) is published at most once, for retries that arrive while the key is still inside the 256-entry `recent_ops` dedup window (`MAX_RECENT_OPS`). | Scores are double-counted in aggregates. |
 
 ---
 
@@ -39,6 +45,59 @@ Two additional hardening fixes landed alongside them: holding `Arc<Manifest>` ac
 
 ---
 
+## Real Bugs Found While Re-Syncing the Model (#8), Fixed in PR #29 and PR #30
+
+Bringing the model back in line with `catalog.rs` (issue #8) turned up two more real bugs. Both are fixed on `main`, and the model is now synced to `ac88cd2`.
+
+1. **A zero-match GDPR delete could be undone by a delayed PUT (fixed in PR #29, `e98ac76`):**
+   - Writer A ingests a batch holding the subject's spans. Its `CURRENT` PUT times out before reaching S3, so `ingest` returns `Uncertain`, but the PUT is still in flight with `If-Match: <etag 5>`.
+   - The user then asks to erase the subject. `delete_data` scans `CURRENT`, finds nothing, and used to only GET-verify `CURRENT` (`verify_current_generation`). `CURRENT` stays at etag 5 and the delete is acknowledged.
+   - The delayed PUT now arrives, its `If-Match: <etag 5>` still matches, and the erased trace becomes live again. The model finds this in 6 steps (mutation M1 below).
+   - **Fix:** the zero-match path now runs `Catalog::fence_zero_match_delete`, a real `If-Match` CAS through the shared `Catalog::fencing_cas` that advances `generation` and the ETag before acking. Every older in-flight PUT then gets `412`. On an ambiguous outcome it reconciles: only a same-owner `CURRENT` that reached the target generation with exactly the scanned runs and annotation batches counts as "our fence landed"; a same-owner advance at a new generation means rescan; `CURRENT` unchanged at our ETag or another owner means return an error, never an ack. The fence copies the manifest unchanged apart from the generation, so it never prunes `revoked_run_ids`.
+2. **A delayed retiring PUT could land with its grace window already used up (fixed in PR #30, `ac88cd2`):**
+   - Writer A compacts `w1` into `c1` and stamps the retired entry for `w1` with `retired_at_ms = now` *before* sending the `CURRENT` PUT. The PUT is delayed for longer than `retired_deletion_grace_secs`, then lands.
+   - Writer A (after a 412 and reconcile) or a failover writer adopts that `CURRENT`. It copied the old stamp, so `w1` looked out of grace at once and `reclaim_drained_retired` deleted it, while a read-only replica still on the previous generation was reading `w1`: `404`.
+   - Found by the seeded DST workload (seed 1150), not by the model: the model measures grace in generations from the moment an entry becomes visible, so it cannot express a stamp taken before the PUT was sent.
+   - **Fix:** a writer that sees a persisted retired entry for the first time starts its local grace no earlier than its own clock (`local_retired_at_ms`, used by `from_initial` and `install_view`). Read-only replicas keep the persisted stamp unless the entry was newly retired in that view. Revoked GDPR runs are never floored, because the GDPR purge ignores grace anyway. This floor is exactly what makes the model's "grace starts when visible" abstraction sound; the spec header records it.
+
+---
+
+## Second Review Round on #8: What Changed and What It Found
+
+A two-model review of the first #8 re-sync found gaps in the drift guard, the CI memory budget, and model fidelity. All are fixed here, with the covered Rust files still identical to `ac88cd2`.
+
+**Drift guard now uses a content digest, not git history.** The old guard checked that the recorded sync commit was an ancestor of the PR. That broke three ways: a squash merge deletes the PR commit, a fresh clone or fork lacks GitHub's hidden PR refs, and a one-commit PR cannot name itself. Now `scripts/check_manifest_sync.py` hashes the four covered files (sorted by path, SHA-256) and requires that exact digest in both `SKILL.md` and the `.tla` header. The commit SHA stays in both files as human provenance and is only format-checked. Any change to a covered file, in any commit or merge, changes the digest and fails CI until someone re-runs the checker and records the new digest.
+
+**Every CI config fits a 2-vCPU / 7 GB runner.** The previous configs peaked at 7.4–10.1 GB, which a private-repo `ubuntu-latest` runner would kill with exit 137. Each CI config is now bounded to at most 4.5 GB with `-workers 2` (measured below). The previous main bounds survive as the local-only `.deep` config.
+
+**Model fidelity fixes:**
+
+1. *GC deletes are separate steps again.* GC's fencing CAS and each `io.delete_object` after it are now different steps (`GcDeleteCandidate`), as in the pre-#8 model. A witness confirms failover between the fence and a delete is explored: `WalUpload(A)` → delayed PUT → reconcile → `GcStartAndList(A)` → `GcConfirmCas(A)` → `WriterBOpen` while A still has candidates to delete.
+2. *Annotation compaction runs concurrently with `add_annotations`.* Each writer now has a second process for `compact_annotations`. Both processes share the writer's view, its in-flight upload set and `publish_gate`; `compact_lock` keeps annotation compaction apart from WAL compaction, GDPR delete and retention, as in the code. Witness (10 states): annotation compaction prepares → `add_annotations`' CAS lands but its response is lost and the reconcile GET fails → the compaction CAS gets 412 → reconcile sees the same owner moved on → the retry carries the new batch forward. A second witness reaches the carry-forward without a 412.
+   - While adding this, the checker found a counterexample that was a gap in the new model, not a Rust bug: compaction published twice while `add_annotations` was still reconciling, then `add_annotations` saw its batch gone and deleted it. In the code `publish_annotations` holds `publish_gate` through its reconcile, so that interleaving cannot happen. The model now treats a process in an ambiguous / 412 phase as holding the gate.
+3. *Mixed GDPR ack.* When a non-zero GDPR delete is acknowledged by the writer that still owns `CURRENT`, its promise now also covers subject data whose upload call already returned (the zero-match rule). Example: the delete removes only the subject's annotation while the subject's WAL batch has a delayed PUT in flight; the delete's CAS moved the ETag, so the PUT can never land, and `NoResurrectedDeletedData` now checks that.
+4. *Scope stated for annotation supersession and the 256-entry dedup window* (see the invariant table).
+
+**Two conform scenarios.** The original scenario (an active writer's reader pin and replica grace across takeover, then the fenced writer's WAL orphan swept by GC) is back as `dst_export_conform_trace_pin_gc`, next to the annotations + GDPR scenario. CI runs `everystate conform` on both. The tracer now panics on any run or annotation ID it cannot map to a spec symbol instead of silently dropping it. Corrupting one observation in the restored trace (dropping an in-grace retired run from storage) makes `everystate conform` exit `20`.
+
+**DST workload fixes (`dst_workloads.rs`):**
+
+- The stale-writer attack used to call the shared retention helper, which widened the oracle's "may be expired" window even though a fenced writer can never expire anything. It now calls `stale.apply_retention` directly, asserts it fails whenever the stale view has something to expire (with nothing to expire the code returns `Ok` without any write), and asserts `CURRENT`'s ETag did not move.
+- The retention oracle now records, per trace, which traces a retention call could expire: older than the cutoff and not protected by an acknowledged, still-live annotation (`keep_annotated: true`). Annotated old traces stay under the lost-write check.
+- After an acknowledged GDPR delete the workload now does real Range reads on the replica: its old view still serves every object that exists; after `refresh_replica()` it reaches the new generation, `run_object_size` and `read_run_range` refuse every revoked run, and every live run is readable.
+- Seed 14 is in the default seed list: if `add_annotations` deletes an upload whose publish was uncertain, seed 14 fails with `DANGLING CURRENT REF ... .kannot` (verified with a scratch mutation of `engine.rs`, reverted).
+
+### Open follow-up: the GDPR reclaim deletes non-revoked runs early
+
+`Catalog::reclaim_revoked_immediately` (`catalog.rs:1649-1718`) deletes the delete's replaced keys **plus every key in the local retirement queue** (`catalog.rs:1650-1659`), skipping the replica grace window. So a GDPR delete also deletes ordinary compaction inputs and retention-expired runs that are still in grace. Two consequences:
+
+- *Stale writer, 10 states in the model:* A expires `w2` (retired, in grace, not revoked). A's GDPR delete of `w1` commits. B takes over. A has not noticed yet, runs its reclaim, and deletes `w2`, which is still in grace in B's `CURRENT`. A replica or B's own range reader on `w2` gets a 404. This fails `FencedWriterNeverMutatesOrDeletesLive` if non-revoked keys are checked against the in-grace clause.
+- *Owner, seen in DST:* seed 3, step 35: a lagging replica's live run that was never revoked vanished during a GDPR delete.
+
+The model keeps checking the reclaim's deletes against "live or pinned by the new owner" (which holds) and documents the wider exception; it does not weaken any other check. Fixing this needs a Rust change (restrict the immediate reclaim to revoked keys, or keep grace for non-revoked keys) in `catalog.rs`, which this change does not touch.
+
+---
+
 ## Mutation Proofs (Proving the Checker Can Fail)
 
 Before checking in the skill, we applied two scratch mutations in both real Rust code and `formal/KuraManifestProtocol.tla` and verified `everystate` caught both immediately:
@@ -48,25 +107,65 @@ Before checking in the skill, we applied two scratch mutations in both real Rust
 
 Both scratch mutations were reverted and `everystate` re-verified exit code `0` across all 7.71M distinct states.
 
+### Re-sync at `ac88cd2` (issue #8)
+
+Each mutation below was applied to a scratch copy (model) or the working tree (Rust), checked, and reverted. The covered Rust files have zero diff against `ac88cd2`. M1–M5 were re-run against the final spec and CI configs of the second review round.
+
+| # | Mutation | Checker | Result |
+|---|---|---|---|
+| M1 | Model: zero-match delete acks after a GET only, leaving `CURRENT` unchanged (the pre-#29 behaviour) | `everystate` main config | exit `12`, `NoResurrectedDeletedData` violated in 6 states: `WalUpload(A, w1)` → `WalPutDelayedTimeout(A)` → `WalReconcile(A)` (Uncertain) → `ZmPutSuccess(A)` (ack) → delayed PUT lands |
+| M2 | Model: `fencing_cas` reconcile accepts any same-owner `CURRENT` at the target generation (drops the "same runs and annotations" match) | `everystate` main config | exit `12`, `NoResurrectedDeletedData` violated in 6 states: lost WAL response + failed reconcile GET, then the fence's 412 reconcile mistakes the WAL commit for the fence |
+| M3 | Model: `add_annotations` deletes its upload when the publish outcome is uncertain (transport error, `CURRENT` unchanged) | `everystate` main config | exit `12`, `NoDanglingAnnotationRef` violated in 5 states: `AnnUpload` → `RwPutDelayed` → `RwReconcile` (deletes upload) → delayed PUT lands |
+| M4 | Model: annotation compaction replaces the batch list with its own output instead of carrying forward batches published after its snapshot | `everystate` `.annotations` | exit `12`, `NoLostCommittedAnnotations` violated in 9 states: two batches published, `add_annotations(k3)` uploads, compaction prepares, k3 commits, compaction lands and drops k3 |
+| M5 | Model: GC's fencing CAS does not advance `CURRENT` (no fence before deleting) | `everystate` main config | exit `12`, `NoDanglingCurrentRef` violated in 8 states: delayed WAL PUT → `GcStartAndList` → `GcConfirmCas` → delayed PUT lands → `GcDeleteCandidate` deletes the now-live WAL |
+| R1 | Rust: zero-match `delete_data` acks from its snapshot with no fence | `cargo test gdpr_delete_tests`, `dst_` | 7 of 8 `gdpr_delete_tests` fail; `dst_workload_annotations_gdpr_retention` fails |
+| R2 | Rust: `fencing_cas`'s `landed` closure ignores the runs/annotations match | `cargo test gdpr_delete_tests` | `delayed_put_landing_before_fence_is_found_and_deleted` and `zero_match_fence_timeout_never_falsely_acknowledges` fail |
+| R3 | Rust: `add_annotations` deletes its upload when `publish_annotations` returns an error | `cargo test dst_` + seed sweep | `dst_export_conform_trace` fails (GC finds 0 orphans instead of 1); `dst_workload` seed 14 fails with `DANGLING CURRENT REF ... .kannot` |
+
+As a check on the conform trace itself, removing the six `Zm*` actions from the spec makes `everystate conform` reject the exported trace (exit `20`), so the trace really exercises the zero-match fence.
+
 ---
 
 ## How to Run
 
 ```bash
-# 1. Exhaustive TLA+ model check (everystate 0.4.2; ~19s, 49.0M states)
-everystate -workers 4 -deadlock \
-  -config formal/KuraManifestProtocol.cfg \
-  formal/KuraManifestProtocol.tla
+# 1. Exhaustive TLA+ model checks (everystate 0.4.2). CI configs, 2 workers, measured with
+#    /usr/bin/time -l on an ARM64 laptop (peak RSS must stay <= 4.5 GB for a 7 GB CI runner):
+#    main (every feature, 2 writers):  16.79M generated / 3.29M distinct, depth 25, 34s, 2.77 GB
+#    .annotations (1 writer, deep):     8.37M generated / 2.23M distinct, depth 26, 16s, 1.54 GB
+#    .spans (2 writers, two rewrites): 26.12M generated / 4.68M distinct, depth 27, 49s, 3.81 GB
+#    .core (pre-annotation scope):      9.66M generated / 1.82M distinct, depth 25, 18s, 1.48 GB
+for c in "" .annotations .spans .core; do
+  /usr/bin/time -l everystate -workers 2 -deadlock \
+    -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
+done
+#    Local-only deep configs, 4 workers (too big for CI):
+#    .deep (previous main bounds):          71.61M generated / 14.02M distinct, depth 30, 81s, 6.41 GB
+#    .annotations_deep (2 lost responses):  64.90M generated / 16.22M distinct, depth 30, 68s, 8.68 GB
+for c in .deep .annotations_deep; do
+  everystate -workers 4 -deadlock -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
+done
 
-# 2. Seeded FaultyCasStore DST in Rust (8 seeds by default, <1s)
+# 2. Seeded FaultyCasStore DST in Rust (fixed seed lists by default, ~1s)
 CARGO_BUILD_JOBS=6 cargo test --manifest-path kura-engine/Cargo.toml --locked dst_
 
 # Reproduce any single seed deterministically:
 KURA_DST_SEED=42 cargo test --manifest-path kura-engine/Cargo.toml --locked dst_manifest_protocol_simulation -- --nocapture
 
-# 3. Export real Rust DST trace and cross-check against the TLA+ spec via everystate conform
-KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl CARGO_BUILD_JOBS=6 cargo test --manifest-path kura-engine/Cargo.toml --locked dst_export_conform_trace
+# 3. Export both real Rust DST traces and cross-check them against the TLA+ spec
+KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl KURA_DST_TRACE_PIN_GC=/tmp/kura_dst_trace_pin_gc.jsonl \
+  CARGO_BUILD_JOBS=6 cargo test --manifest-path kura-engine/Cargo.toml --locked dst_export_conform_trace
 everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4 -trace /tmp/kura_dst_trace.jsonl formal/KuraManifestProtocol.tla
+everystate conform -config formal/KuraManifestProtocol.conform_pin_gc.cfg -hidden 4 -trace /tmp/kura_dst_trace_pin_gc.jsonl formal/KuraManifestProtocol.tla
+
+# 4. Drift guard: the covered-files digest recorded in SKILL.md and the .tla header matches the code
+uv run scripts/check_manifest_sync.py                 # working tree
+uv run scripts/check_manifest_sync.py --rev HEAD      # committed state only
+uv run scripts/check_manifest_sync.py --print-digest  # the digest to record after re-verifying
 ```
+
+## Continuous Integration
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) installs `everystate 0.4.2` (cached per OS and CPU architecture; the version is checked on cache hits too) and runs three checks. The `formal-model` matrix job runs the four CI configs in parallel with `-workers 2`. The `rust` job exports both DST traces after the unit tests and runs `everystate conform` on each. The `manifest-sync` job runs `scripts/check_manifest_sync.py`; on a pull request the checkout is GitHub's merge commit, so a PR or stale branch that changes `kura-engine/src/{catalog,engine,store,local_store}.rs` without recording the new digest in both `SKILL.md` and the `.tla` header fails.
 
 See [`.agents/skills/verify-kura-manifest-protocol/SKILL.md`](../.agents/skills/verify-kura-manifest-protocol/SKILL.md) for the full agent maintenance workflow, bounds, assumptions, and sync commit record.

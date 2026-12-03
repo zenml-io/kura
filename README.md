@@ -8,15 +8,18 @@ AI agent traces don't look like normal web logs. One trace can hold multi-megaby
 
 Before writing engine code, we built a realistic agent-trace benchmark and tested the two obvious options on S3:
 
-- **[Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store): fast once data is in RAM, *but* it inflated 1.27 GB of traces into **634 MB** (30× bigger than Parquet), downloaded the entire 634 MB file just to show 9 spans (**2.2 s** cold), required Postgres, rejected binary OTLP (`HTTP 415`), and returned empty reads for ~1 s right after compaction.
-- **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**5.3–6.3 s** at 1M spans), warm queries still hit S3 to check headers (~50–80 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
+- **[Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store): fast once data is in RAM, *but* it inflated 1.27 GB of traces into **622 MB** (29× bigger than Parquet), downloaded the entire file just to show 9 spans (**3.0 s** cold), required Postgres, rejected binary OTLP (`HTTP 415`), and returned empty reads for ~1 s right after compaction.
+- **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**19–21 s** at 1M spans), warm queries still hit S3 to check headers (~70–110 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
 
 **What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**36 MB** at 50k spans and **746 MB** for 1M spans / 26.7 GB raw, of which Parquet is 19 MB / 386 MB and the rest is the search sidecars), packs 4 Zstd-compressed sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
-- **18× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
-- **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
-- **Zero S3 calls after a container restart** with local NVMe caching (**6–48 ms** across all 4 queries at 1M spans).
-- **943 QPS sustained concurrent reads** (16 readers across writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while committing live gzipped OTLP/protobuf writes (`p95 = 66.9 ms`, **0 errors**).
+- **17× smaller S3 storage than Zenith** and **30–83× faster cold reads** (37–108 ms vs. 3.0–3.5 s).
+- **82× faster cold and 460× faster warm full-text search than DuckDB** at 1M spans (**42 ms** warm RAM / **91 ms** NVMe restart / **252 ms** cold vs. **19–21 s**).
+- **Zero S3 calls after a container restart** with local NVMe caching (**53–95 ms** across all 4 queries at 1M spans).
+- **232 QPS sustained concurrent reads** (16 readers across writer + stateless `--read-only` replica, `p50 = 49 ms`, `p99 = 257 ms`) while committing live gzipped OTLP/protobuf writes (`p95 = 156 ms`, **0 errors**).
+- **Where Kura loses today:** once everything is in RAM, Zenith loads a trace faster (**5 ms** vs. Kura's **29 ms**, because Kura decompresses a whole Parquet row group per trace) and is slightly ahead on thread reconstruction (36 ms vs. 50 ms).
+
+All numbers above were measured on one machine: a 4-vCPU Intel Xeon 2.1 GHz / 16 GB cloud VM with VersityGW S3, Postgres 16 (for Zenith), DuckDB 2.0.1, and 20 ms injected S3 round-trip time. Absolute latencies scale with hardware; compare engines within this table, not against other machines.
 
 ## Key innovations
 
@@ -37,7 +40,7 @@ Before writing engine code, we built a realistic agent-trace benchmark and teste
 
 ## Benchmarks
 
-The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 50 KB–5 MB prompts/tool outputs, 4–8h late-arriving eval spans) with **20 ms simulated network RTT**. Every query result is verified for exact row, order, and payload SHA-256 parity against DuckDB.
+The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 50 KB–5 MB prompts/tool outputs, 4–8h late-arriving eval spans) with **20 ms simulated network RTT**, run on a 4-vCPU Intel Xeon 2.1 GHz / 16 GB cloud VM (VersityGW S3, Postgres 16, DuckDB 2.0.1; Zenith built from `dd0c71a` plus a one-line fix for a temp-directory race in its FTS build, without which compaction fails on this machine). Every query result is verified for exact row, order, and payload SHA-256 parity against DuckDB.
 
 ### 1. Head-to-head at 50,000 spans (1.27 GB raw)
 
@@ -47,7 +50,7 @@ The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 
 
 ### 2. Scaling to 1,000,000 spans (26.7 GB raw)
 
-At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search slows to **5.3–6.3 seconds** and needs **1.5–1.7 GB RAM** per query. Kura lazily decodes matching FTS postings in parallel (**1.94 ms** warm RAM, **48 ms** NVMe restart, **278 ms** cold S3), prunes runs with per-run Bloom filters (**71–76 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
+At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search slows to **19–21 seconds** and needs **1.0–2.2 GB RAM** per query. Kura fetches only matching FTS postings (**42 ms** warm RAM, **91 ms** NVMe restart, **252 ms** cold S3), prunes runs with per-run Bloom filters (**106–127 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
 
 ![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
 
@@ -83,12 +86,13 @@ Storage is similar (Kura 15.79 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB 
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
 | :--- | :---: | :---: | :---: | :---: |
-| **Storage on S3** (50k / 1M spans) | 35.6 MB / 746 MB | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
-| **Cold trace load** (50k / 1M) | **61 ms / 71 ms** | 166 ms / 288 ms | 159 ms / — | 2,199 ms / — |
-| **Warm keyword search** (50k / 1M) | **0.9 ms / 1.94 ms** | 222 ms / 5,339 ms | 868 ms / — | 4.2 ms / — |
-| **Post-restart NVMe (1M, 0 S3 calls)** | **6–48 ms** | 65–5,339 ms (27 HEADs) | — | — |
-| **Concurrent mixed load (16 clients + live OTLP)** | **943 QPS (`p99 63 ms`, 0 err)** | — | — | — |
-| **OTLP/protobuf (`gzip`) + `tool_io_text`** | **Yes (51 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
+| **Storage on S3** (50k / 1M spans) | 35.6 MB / 746 MB | 21.3 MB / 434 MB | 175.2 MB / — | 621.7 MB / — |
+| **Cold trace load** (50k / 1M) | **84 ms / 106 ms** | 235 ms / 364 ms | 143 ms / — | 2,974 ms / — |
+| **Warm trace load** (50k / 1M) | 29 ms / 40 ms | 69 ms / 142 ms | 129 ms / — | **5.0 ms** / — |
+| **Warm keyword search** (50k / 1M) | **2.9 ms / 42 ms** | 1,110 ms / 19,479 ms | 1,586 ms / — | 4.6 ms / — |
+| **Post-restart NVMe (1M, 0 S3 calls)** | **53–95 ms** | 142–19,479 ms (27 HEADs) | — | — |
+| **Concurrent mixed load (16 clients + live OTLP)** | **232 QPS (`p99 257 ms`, 0 err)** | — | — | — |
+| **OTLP/protobuf (`gzip`) + `tool_io_text`** | **Yes (57 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
 | **Extra database needed** | **None (S3 only)** | None | None | Postgres |
 | **Fault & `SIGKILL` recovery** | **Pass (3/3, 0 ms gap)** | N/A | N/A | 1s empty-read bug |
 
@@ -114,7 +118,7 @@ flowchart LR
 - **Bounded-RAM background compaction + Bloom pruning:** As traces arrive, a background worker merges WAL files in 55k-span batches without rewriting older compacted files. Compact per-run Bloom filters inside `CURRENT` let trace and thread queries skip non-matching files without making S3 requests.
 - **Two-tier immutable cache (RAM + optional NVMe):** Because every `.krun` file has a unique ULID name and never changes, cached byte ranges never go stale — warm queries and NVMe restarts make **0 S3 GETs and 0 S3 HEADs**.
 
-- **Formally verified manifest protocol & DST:** Kura's `CURRENT` CAS fencing, lost-response reconciliation, persisted `retired_runs` grace window, multi-generation reader pins, and orphan GC are modeled in TLA+ ([`formal/KuraManifestProtocol.tla`](formal/KuraManifestProtocol.tla) — **49.0M states / 7.71M distinct states, depth 31, 0 errors** in `everystate 0.4.2`) and cross-checked against real Rust execution via a seeded `FaultyCasStore` deterministic simulation suite and `everystate conform`. See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).
+- **Formally verified manifest protocol & DST:** Kura's `CURRENT` CAS fencing, lost-response reconciliation, persisted `retired_runs` grace window, multi-generation reader pins, late annotations, GDPR deletes (including the zero-match fencing CAS), and orphan GC are modeled in TLA+ ([`formal/KuraManifestProtocol.tla`](formal/KuraManifestProtocol.tla) — four CI configs, up to **4.68M distinct states each, 0 errors** in `everystate 0.4.2`, each under 4.5 GB so it fits a standard CI runner, plus two larger local configs up to 16.2M distinct states) and cross-checked against real Rust execution via a seeded `FaultyCasStore` deterministic simulation suite and two `everystate conform` traces. CI runs all of it on every PR, and a drift guard (a SHA-256 digest of the manifest code recorded next to the model) fails PRs that change manifest code without re-verifying the model. The re-sync caught two real bugs, fixed in PR #29 (zero-match GDPR delete undone by a delayed PUT) and PR #30 (delayed retiring PUT losing its grace window). See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).
 - **Fuzzed & differentially tested search:** deterministic stable-toolchain fuzzing of the query parser, OTLP/protobuf, OTLP/JSON, bulk JSON and `Content-Encoding` decoders (no panics, decompression bombs capped); a differential test that checks `POST /v1/search` counts and hit order against an independent in-test reference evaluator of the documented token/phrase/metadata semantics (incl. Unicode lowercasing and near-miss identifiers); a metamorphic test that the same spans give identical answers as many WAL runs or one compacted run; and a stateful model check of random ingest / compact / GDPR-delete sequences (`kura-engine/src/fuzz_tests.rs`, scale with `KURA_FUZZ_ITERS`).
 
 - **Known scaling limit:** every commit rewrites the whole `CURRENT` manifest, which carries per-run Bloom filters (~10–25 KB per compacted run), so commit cost grows linearly with retained data: ~66 ms locally at 1,200 runs / 12.6 MB. That is comfortable to tens of millions of retained spans per `--s3-prefix`; see [docs/MANIFEST_SCALING.md](docs/MANIFEST_SCALING.md) for measurements and mitigation options.
@@ -125,7 +129,7 @@ See [docs/README.md](docs/README.md) for the full user documentation, or jump st
 - [Send traces to Kura](docs/instrumentation.md) — OpenTelemetry SDK setup, GenAI/OpenInference attribute mapping, multi-turn threads, and JSON ingest.
 - [Query, analyze, and export](docs/querying.md) — `POST /v1/search`, `POST /v1/aggregate`, trajectory pattern queries, SSE `/v1/tail`, annotations, exports, and DuckDB views.
 - [Connect coding agents over MCP](docs/mcp.md) — Claude Code, Cursor, Codex (`--mcp-stdio`), and HTTP `POST /mcp`.
-- [Operate Kura in production](docs/operations.md) — S3 deployment, `--read-only` replicas, NVMe cache, `--admin-token`, retention, GDPR delete, and `/metrics`.
+- [Operate Kura in production](docs/operations.md) — S3 deployment, `--read-only` replicas, NVMe cache, role-based `ingest` / `read` / `admin` tokens with an access log, retention, GDPR delete, and `/metrics`.
 - [CLI, HTTP API, and schema reference](docs/reference.md) — exact flags, endpoints, search grammar, and 22-column Parquet schema.
 - **Agent skills ([`skills/kura-setup`](skills/kura-setup/SKILL.md), [`skills/kura-debug`](skills/kura-debug/SKILL.md))** — installable skills (`npx skills add zenml-io/kura`) for onboarding agents to Kura and debugging traces via MCP/HTTP.
 - [Architecture](docs/ARCHITECTURE.md), [Formal verification](docs/FORMAL_VERIFICATION.md), and [Manifest scaling](docs/MANIFEST_SCALING.md) — internal storage layout, TLA+ protocol proofs, and measured `CURRENT` scaling limits.
