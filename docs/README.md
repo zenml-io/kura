@@ -30,4 +30,5 @@ Install them into another repo with `npx skills add zenml-io/kura` or copy the `
 
 - [Architecture overview](ARCHITECTURE.md) — File layout, `CURRENT` manifest protocol, sidecar design, and benchmark comparisons.
 - [Formal verification](FORMAL_VERIFICATION.md) — TLA+ specification and deterministic simulation testing for single-writer fencing, retirement grace windows, and orphan garbage collection.
+- [Sustained ingest with read-only replicas](INGEST_SCALING.md) — Achieved spans/s, read latency and replica lag at 2k–20k spans/s with 0–4 replicas.
 - [`CURRENT` manifest scaling](MANIFEST_SCALING.md) — Measured commit and query latency as live runs accumulate, plus retention/sharding guidance.

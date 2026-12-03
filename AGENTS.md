@@ -24,6 +24,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
+- `scripts/bench_ingest_replicas.py` — Paced ingest at target spans/s into one writer with N `--read-only` replicas on the local S3 gateway; reports achieved rate, ingest/read latency, replica lag and live runs. Results in `docs/INGEST_SCALING.md`.
 - `scripts/check_file_length.py` — CI check that no non-ignored `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
