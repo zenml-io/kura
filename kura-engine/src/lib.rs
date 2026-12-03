@@ -23,6 +23,8 @@ mod trajectory;
 mod wire;
 #[cfg(test)]
 mod dst;
+#[cfg(test)]
+mod fuzz_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
