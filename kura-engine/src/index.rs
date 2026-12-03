@@ -25,7 +25,7 @@ use serde_json::Value;
 use crate::infix::InfixArena;
 use crate::model::{AgentCount, KuraError, Result, Span};
 use crate::run::RunRef;
-use crate::sidecar_guard::{decode_sidecar_zstd, open_verified_fst};
+use crate::sidecar_guard::{decode_sidecar_zstd, open_verified_fst, postings_window_offset};
 use crate::store::RunIo;
 
 const MAX_WINDOW_BYTES: usize = 128;
@@ -827,13 +827,11 @@ pub(crate) async fn fetch_postings_union(
         windows.push((off, end, vec![(off, len)]));
     }
 
-    let blob_base = run.fts.offset + u64::from(run.fts_dict_len);
     let mut acc = RoaringBitmap::new();
     for (win_start, win_end, items) in windows {
         let win_len = u64::from(win_end - win_start);
-        let bytes = io
-            .get_range_cached(&run.object_key, blob_base + u64::from(win_start), win_len)
-            .await?;
+        let abs_off = postings_window_offset(run.fts, run.fts_dict_len, win_start, win_end)?;
+        let bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
         for (off, len) in items {
             let s = (off - win_start) as usize;
             let e = s + (len as usize);
@@ -907,12 +905,10 @@ pub(crate) async fn fetch_postings_batch(
         windows.push((off, end, vec![(off, len, idx)]));
     }
 
-    let blob_base = run.fts.offset + u64::from(run.fts_dict_len);
     for (win_start, win_end, win_items) in windows {
         let win_len = u64::from(win_end - win_start);
-        let bytes = io
-            .get_range_cached(&run.object_key, blob_base + u64::from(win_start), win_len)
-            .await?;
+        let abs_off = postings_window_offset(run.fts, run.fts_dict_len, win_start, win_end)?;
+        let bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
         for (off, len, idx) in win_items {
             let s = (off - win_start) as usize;
             let e = s + (len as usize);

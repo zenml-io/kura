@@ -15,7 +15,7 @@ use ulid::Ulid;
 use crate::aggregate::execute_aggregate_query;
 use crate::catalog::{
     effective_annotations, encode_annotations_parquet, encode_annotations_zstd,
-    load_all_annotations, stamped_annotation_batch, AnnotationRunRef, Catalog, WalPublishError,
+    load_all_annotations, stamped_annotation_batches, AnnotationRunRef, Catalog, WalPublishError,
     WalPublishResult,
 };
 use crate::metrics::Metrics;
@@ -1808,7 +1808,7 @@ impl Kura {
             // - Span-level annotations (`span_id == Some(sid)`) are deleted if `sid` was deleted OR its trace was completely deleted.
             // - Thread-level annotations (`thread_id == Some(th)`) are deleted if the entire thread was deleted.
             let mut replaced_ann_ids = Vec::new();
-            let mut pending_ann_upload: Option<(AnnotationRunRef, bytes::Bytes)> = None;
+            let mut pending_ann_upload: Vec<(AnnotationRunRef, bytes::Bytes)> = Vec::new();
             let mut annotations_deleted = 0usize;
             if (!completely_deleted_traces.is_empty()
                 || !completely_deleted_threads.is_empty()
@@ -1842,14 +1842,13 @@ impl Kura {
                     replaced_ann_ids = snap.annotation_runs.iter().map(|a| a.id.clone()).collect();
                     if !kept_anns.is_empty() {
                         // v3 rewrite: each kept record keeps its original commit position.
-                        let (ann_ref, bytes) = stamped_annotation_batch(
+                        pending_ann_upload = stamped_annotation_batches(
                             &self.io,
                             &kept_anns,
                             self.cfg.compact_zstd_level,
                             self.catalog.now_ms(),
                         )?;
-                        upload_keys.push(ann_ref.object_key.clone());
-                        pending_ann_upload = Some((ann_ref, bytes));
+                        upload_keys.extend(pending_ann_upload.iter().map(|(r, _)| r.object_key.clone()));
                     }
                 }
             }
@@ -1882,7 +1881,7 @@ impl Kura {
                 new_runs.push(built.run_ref.clone());
             }
             let mut new_anns = Vec::new();
-            if let Some((ann_ref, ann_bytes)) = pending_ann_upload {
+            for (ann_ref, ann_bytes) in pending_ann_upload {
                 self.io
                     .put_if_absent(&ann_ref.object_key, ann_bytes.clone())
                     .await?;
@@ -2478,22 +2477,20 @@ async fn compact_annotations(
     }
     let replaced_ids: Vec<String> = snap.annotation_runs.iter().map(|a| a.id.clone()).collect();
     let raw = load_all_annotations(io, &snap).await?;
-    let merged = effective_annotations(&raw);
-    let mut new_anns = Vec::new();
-    let mut upload_keys = Vec::new();
-    let mut merged_bytes = None;
-    if !merged.is_empty() {
-        // v3 object: every winner keeps its original commit position, so re-merging is a no-op.
-        let (ann_ref, bytes) = stamped_annotation_batch(io, &merged, zstd_level, catalog.now_ms())?;
-        upload_keys.push(ann_ref.object_key.clone());
-        new_anns.push(ann_ref);
-        merged_bytes = Some(bytes);
+    // v3 objects: every winner keeps its original commit position, so re-merging is a no-op.
+    // Survivors too large for one readable object span several; stop once that gains nothing.
+    let merged = stamped_annotation_batches(io, &effective_annotations(&raw), zstd_level, catalog.now_ms())?;
+    if merged.len() >= replaced_ids.len() {
+        return Ok(false);
     }
+    let upload_keys = merged.iter().map(|(r, _)| r.object_key.clone()).collect();
     let _upload_guard = InFlightUploadGuard::register_many(in_flight_uploads.clone(), upload_keys);
     drop(snap);
-    if let (Some(ann_ref), Some(bytes)) = (new_anns.first(), merged_bytes) {
+    let mut new_anns = Vec::with_capacity(merged.len());
+    for (ann_ref, bytes) in merged {
         io.put_if_absent(&ann_ref.object_key, bytes.clone()).await?;
         io.admit_range(&ann_ref.object_key, 0, bytes);
+        new_anns.push(ann_ref);
     }
     catalog
         .replace_runs_and_annotations(&[], Vec::new(), &replaced_ids, new_anns, None, false)

@@ -48,8 +48,8 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `a9682f4fefa0f55f85a8463650a49f5df55acc8b993ecde48ae2c1809783eee7`
-- **Last confirmed sync commit:** `64b646c357913590637e5d6e91810ad070d77d2b` (`64b646c`, human provenance only)
+- **Covered-files digest (SHA-256):** `0995df4a7818f33e7e34173e2c2953cd7c0fdea7eae86eb5f3bcab81963ce556`
+- **Last confirmed sync commit:** `b7b2f04af2cec22c6550de9f1dbfc893c66c80fb` (`b7b2f04`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**
   - `formal/KuraManifestProtocol.tla`
@@ -61,13 +61,14 @@ everystate -workers 2 -deadlock \
   - `kura-engine/src/engine.rs`: `Kura::ingest_with_permit`, `Kura::read_run_range`, `Kura::add_annotations`, `Kura::delete_data`, `compact_one_batch`, `compact_annotations`, `run_content_retention`, `run_gc_and_retention`
   - `kura-engine/src/store.rs`: `RunIo::put_if_absent`, `RunIo::put_if_match`, `RunIo::get_with_etag`, `RunIo::head_etag`, `RunIo::list_direct_keys`, `RunIo::delete_object`, `RunIo::invalidate_key`
   - `kura-engine/src/local_store.rs`: `LocalCasStore::open` (`.kura.lock`), `put_opts`, `get_opts`, `delete`
-  - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batch`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order).
+  - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batches`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order).
+  - `compact_annotations` and the GDPR rewrite in `Kura::delete_data` can publish several `.kannot` objects when the survivors would encode past 512 MiB (`stamped_annotation_batches`). The model's single annotation-compaction / rewrite output stands for that set: every object is uploaded under one `InFlightUploadGuard` before the one `replace_runs_and_annotations` CAS that publishes them all, so they are written, protected from GC, published and retired together. `compact_annotations` now also returns without publishing when the split would not reduce the number of objects; skipping a compaction is always allowed in the model.
 
 Check whether a branch touched any covered file since the model was last verified:
 
 ```bash
 uv run scripts/check_manifest_sync.py            # fails and prints the new digest if so
-git diff fff8e4e0d89accbef299a8085d960b9f9aab88ab -- kura-engine/src/{catalog,engine,store,local_store}.rs
+git diff b7b2f04af2cec22c6550de9f1dbfc893c66c80fb -- kura-engine/src/{catalog,engine,store,local_store}.rs
 ```
 
 ## Properties Verified (Plain English)

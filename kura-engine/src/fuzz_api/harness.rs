@@ -10,8 +10,13 @@ use tokio::runtime::Runtime;
 
 use super::{
     apply_edits, check_admin_bearer, decode_section, parse_byte_range, parse_query,
-    query_corrupted_run, seed_spans, valid_run, ObjectRegion, Section,
+    query_corrupted_run, query_stored_run, seed_spans, valid_object_and_manifest, valid_run,
+    ObjectRegion, Section,
 };
+use crate::bloom::CompactBloom;
+use crate::annotation_order::{decode_annotations_zstd, encode_annotations_zstd, encode_stamped_annotations_zstd};
+use crate::catalog::{decode_manifest, encode_manifest};
+use crate::model::{Annotation, KuraError};
 use crate::engine::{Config, Kura};
 use crate::mcp::handle_rpc_value_with_auth;
 use crate::model::{
@@ -34,6 +39,7 @@ pub const TARGETS: &[(&str, fn(&[u8]))] = &[
     ("krun_sidecars", krun_sidecars),
     ("krun_object", krun_object),
     ("http_headers", http_headers),
+    ("storage_metadata", storage_metadata),
 ];
 
 /// Name of the runtime's blocking-pool threads (`spawn_blocking`); see [`contain_engine_panics`].
@@ -264,6 +270,66 @@ pub fn http_headers(data: &[u8]) {
         let header = String::from_utf8_lossy(value);
         if let Ok((start, end)) = parse_byte_range(&header, total) {
             assert!(start <= end && end < total, "range {start}-{end} outside 0..{total}");
+        }
+    }
+}
+
+/// A fixed annotation batch: trace-only (written as `.kannot` v1) or with a thread target (v2).
+fn seed_annotations(v2: bool) -> Vec<Annotation> {
+    let json = serde_json::json!([
+        {"id": "01SEED0", "trace_id": "000000000000000000000000Z9", "key": "correctness", "score": 0.4,
+         "source": "evaluator", "created_at_ms": 1_700_000_000_000_i64},
+        {"id": "01SEED1", "trace_id": "000000000000000000000000ZA", "span_id": "0000000000000000000000ZB",
+         "key": "swarm", "label": "user_frustrated", "comment": "c", "source": "api", "created_at_ms": 7},
+    ]);
+    let mut anns: Vec<Annotation> = serde_json::from_value(json).expect("seed annotations");
+    if v2 {
+        anns[1].trace_id = None;
+        anns[1].thread_id = Some("thread-01".into());
+    }
+    anns
+}
+
+/// Target 9: storage metadata outside `.krun` objects: `.kannot` annotation batches (v1 and v2),
+/// the `CURRENT` manifest, and the per-run Bloom filters inside it, decoded directly and (for the
+/// manifest) served to a read-only engine. Layout: `[selector, layer, payload-or-edit-script...]`.
+/// Whatever decodes must re-encode to the same value; a decoded Bloom filter must answer lookups.
+pub fn storage_metadata(data: &[u8]) {
+    let [sel, layer, rest @ ..] = data else { return };
+    let _ = runtime();
+    let (object, manifest) = valid_object_and_manifest();
+    match sel % 5 {
+        kind @ (0 | 1) => {
+            let valid = encode_annotations_zstd(&seed_annotations(kind == 1), 1).expect("encode");
+            if let Ok((anns, _)) = decode_annotations_zstd(&corrupt(&valid, true, *layer, rest)) {
+                // v3 stores each record's commit position, so a stamped re-encode keeps all of it.
+                let again = encode_stamped_annotations_zstd(&anns, 1).expect("re-encode");
+                let back = decode_annotations_zstd(&again).expect("re-encoded batch decodes").0;
+                assert_eq!(serde_json::to_value(&back).ok(), serde_json::to_value(&anns).ok());
+                let pos = |v: &[Annotation]| v.iter().map(|a| (a.commit_gen, a.batch_index)).collect::<Vec<_>>();
+                assert_eq!(pos(&back), pos(&anns));
+            }
+        }
+        2 => {
+            if let Ok(m) = decode_manifest(&corrupt(&manifest, false, *layer, rest)) {
+                let back = decode_manifest(&encode_manifest(&m).expect("re-encode")).expect("decodes");
+                assert_eq!(serde_json::to_value(&back).ok(), serde_json::to_value(&m).ok());
+            }
+        }
+        3 => {
+            let m: Value = serde_json::from_slice(&manifest).expect("manifest json");
+            let bloom = serde_json::to_vec(&m["live_runs"][0]["trace_bloom"]).expect("bloom json");
+            let parsed = serde_json::from_slice::<CompactBloom>(&corrupt(&bloom, false, *layer, rest))
+                .map_err(|e| KuraError::CorruptData(e.to_string()));
+            if let Ok(mut bloom) = parsed {
+                let _ = bloom.might_contain_bytes(rest);
+                bloom.insert_bytes(rest);
+                assert!(bloom.might_contain_bytes(rest), "Bloom filter lost an inserted item");
+            }
+        }
+        _ => {
+            let bytes = corrupt(&manifest, false, *layer, rest);
+            let _ = runtime().block_on(query_stored_run(object, bytes));
         }
     }
 }

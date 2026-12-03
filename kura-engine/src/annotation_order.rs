@@ -17,6 +17,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -224,7 +225,7 @@ fn decode_annotations_zstd_inner(raw: &[u8]) -> Result<(DecodedAnnotations, usiz
 /// Decode any `.kannot` version. v1/v2 records come back with `commit_gen = 0` and their index
 /// in the object as `batch_index`; `load_all_annotations` then applies the ref's `commit_gen`
 /// (or preserves legacy manifest order across pre-#19 v1/v2 batches).
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
     let (decoded, weight) = decode_annotations_zstd_inner(raw)?;
     Ok((decoded.anns, weight))
@@ -257,6 +258,8 @@ pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Res
                 decode_annotations_zstd_inner,
             )
             .await?;
+        // After the cache, so a warm entry is still checked against this `CURRENT`'s count.
+        crate::sidecar_guard::check_count("annotations batch", batch.anns.len(), u64::from(ann_ref.count))?;
         let start = out.len();
         out.extend(batch.anns.iter().cloned());
         if ann_ref.commit_gen.is_some() {
@@ -279,9 +282,59 @@ pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Res
     Ok(out)
 }
 
-/// Build the v3 object and its `AnnotationRunRef` for a compaction or GDPR rewrite. The ref has
-/// no `commit_gen`: every record already carries its own position.
-pub(crate) fn stamped_annotation_batch(
+/// Largest uncompressed v3 body one compaction or GDPR rewrite object may hold: half of what
+/// `decode_sidecar_zstd` accepts, so every object a rewrite publishes stays readable.
+pub(crate) const MAX_STAMPED_OBJECT_BYTES: u64 = (crate::sidecar_guard::MAX_SIDECAR_DECODED_BYTES / 2) as u64;
+
+/// Build the v3 objects and their `AnnotationRunRef`s for a compaction or GDPR rewrite: one
+/// object normally, more when the surviving annotations would encode past
+/// [`MAX_STAMPED_OBJECT_BYTES`]. Records keep their positions, so the split changes no winner.
+pub(crate) fn stamped_annotation_batches(
+    io: &RunIo,
+    anns: &[Annotation],
+    zstd_level: i32,
+    now_ms: i64,
+) -> Result<Vec<(AnnotationRunRef, Bytes)>> {
+    stamped_batches_with_limit(io, anns, zstd_level, now_ms, MAX_STAMPED_OBJECT_BYTES)
+}
+
+pub(crate) fn stamped_batches_with_limit(
+    io: &RunIo,
+    anns: &[Annotation],
+    zstd_level: i32,
+    now_ms: i64,
+    max_object_bytes: u64,
+) -> Result<Vec<(AnnotationRunRef, Bytes)>> {
+    chunk_by_encoded_size(anns, max_object_bytes)?
+        .into_iter()
+        .map(|chunk| stamped_annotation_batch(io, chunk, zstd_level, now_ms))
+        .collect()
+}
+
+/// Split `anns` into runs whose framed v3 encoding (magic, bincode length prefix, records) stays
+/// within `max_bytes`. A single record larger than that still gets an object of its own.
+fn chunk_by_encoded_size(anns: &[Annotation], max_bytes: u64) -> Result<Vec<&[Annotation]>> {
+    const OVERHEAD: u64 = (ANNOT_V3_MAGIC.len() + size_of::<u64>()) as u64;
+    let (mut chunks, mut start, mut size) = (Vec::new(), 0, OVERHEAD);
+    for (i, a) in anns.iter().enumerate() {
+        let rec = RecordV3 { rec: RecordV2::from(a), commit_gen: a.commit_gen, batch_index: a.batch_index };
+        let rec_bytes = bincode::serialized_size(&rec)
+            .map_err(|e| KuraError::Internal(format!("annotations v3 size: {e}")))?;
+        if i > start && size.saturating_add(rec_bytes) > max_bytes {
+            chunks.push(&anns[start..i]);
+            (start, size) = (i, OVERHEAD);
+        }
+        size = size.saturating_add(rec_bytes);
+    }
+    if start < anns.len() {
+        chunks.push(&anns[start..]);
+    }
+    Ok(chunks)
+}
+
+/// Build one v3 object and its `AnnotationRunRef`. The ref has no `commit_gen`: every record
+/// already carries its own position.
+fn stamped_annotation_batch(
     io: &RunIo,
     anns: &[Annotation],
     zstd_level: i32,

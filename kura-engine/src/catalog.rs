@@ -20,7 +20,7 @@ use ulid::Ulid;
 
 pub(crate) use crate::annotation_order::{
     effective_annotations, encode_annotations_zstd, load_all_annotations,
-    stamped_annotation_batch,
+    stamped_annotation_batches,
 };
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
@@ -1868,13 +1868,13 @@ pub(crate) fn encode_annotations_parquet(anns: &[Annotation], zstd_level: i32) -
     Ok(buf)
 }
 
-fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {
+pub(crate) fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {
     let json = serde_json::to_vec(manifest)
         .map_err(|e| KuraError::Internal(format!("manifest json encode: {e}")))?;
     Ok(Bytes::from(json))
 }
 
-fn decode_manifest(raw: &[u8]) -> Result<Manifest> {
+pub(crate) fn decode_manifest(raw: &[u8]) -> Result<Manifest> {
     let m: Manifest = serde_json::from_slice(raw)
         .map_err(|e| KuraError::CorruptData(format!("manifest json decode: {e}")))?;
     if m.version == 0 || m.version > MANIFEST_FORMAT_VERSION {

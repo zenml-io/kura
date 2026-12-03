@@ -79,3 +79,10 @@ path = "fuzz_targets/http_headers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "storage_metadata"
+path = "fuzz_targets/storage_metadata.rs"
+test = false
+doc = false
+bench = false

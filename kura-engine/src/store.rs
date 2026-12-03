@@ -453,7 +453,9 @@ impl RunIo {
             return Ok(Bytes::new());
         }
         let path = ObjPath::from(key);
-        let end = start + len;
+        let end = start.checked_add(len).ok_or_else(|| {
+            KuraError::CorruptData(format!("range overflow for {key}: {start}+{len}"))
+        })?;
         let bytes = self
             .store
             .get_range(&path, start..end)

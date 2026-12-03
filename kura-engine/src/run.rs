@@ -36,8 +36,10 @@ use crate::model::{
     ThreadSummary, TraceId, TraceSpan,
 };
 use crate::pagesize::{choose_page_layout, PageLayout};
+use crate::parquet_guard::{validate_offset_indexes, validate_parquet_footer};
 use crate::sidecar_guard::{
-    catch_decoder_panic, decode_sidecar_zstd, validate_routes, validate_thrift_compact,
+    catch_decoder_panic, check_count, checked_offset, decode_sidecar_zstd,
+    parquet_footer_len_matches, routes_row_count, validate_routes,
 };
 use crate::store::RunIo;
 
@@ -177,7 +179,7 @@ pub(crate) struct RoutesSidecar {
 
 fn routes_footer_valid(parquet_len: u64, footer_offset: u64, footer_bytes: &[u8]) -> bool {
     parquet_len >= 8
-        && footer_bytes.len() >= 8
+        && parquet_footer_len_matches(footer_bytes)
         && footer_offset.checked_add(footer_bytes.len() as u64) == Some(parquet_len)
         && footer_bytes.ends_with(b"PAR1")
 }
@@ -1087,7 +1089,7 @@ impl ChunkReader for SingleRowGroupReader {
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        let end = start + length as u64;
+        let end = checked_read_end(start, length)?;
         if start >= self.footer_offset && end <= self.footer_offset + self.footer_bytes.len() as u64
         {
             let s = (start - self.footer_offset) as usize;
@@ -1109,6 +1111,14 @@ impl ChunkReader for SingleRowGroupReader {
             self.footer_offset + self.footer_bytes.len() as u64,
         )))
     }
+}
+
+/// `start + length` for a read `parquet` asks for. Offsets come from the (untrusted) footer and
+/// offset indexes, where a negative `i64` arrives as a `u64` near `u64::MAX`.
+fn checked_read_end(start: u64, length: usize) -> parquet::errors::Result<u64> {
+    start
+        .checked_add(length as u64)
+        .ok_or_else(|| ParquetError::General(format!("parquet read {start}+{length} overflows")))
 }
 
 /// Sparse `ChunkReader` exposing only the Parquet page-index byte region of a run, so offset
@@ -1140,7 +1150,7 @@ impl ChunkReader for PageIndexRegion {
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        let end = start + length as u64;
+        let end = checked_read_end(start, length)?;
         let region_end = self.start + self.bytes.len() as u64;
         if start >= self.start && end <= region_end {
             let s = (start - self.start) as usize;
@@ -1155,11 +1165,11 @@ impl ChunkReader for PageIndexRegion {
 
 /// Decode the Thrift `FileMetaData` from cached footer bytes (`metadata | len | PAR1`).
 pub(crate) fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaData> {
-    if footer_bytes.len() < 8 {
-        return Err(KuraError::CorruptData("parquet footer shorter than 8 bytes".into()));
+    if !parquet_footer_len_matches(footer_bytes) {
+        return Err(KuraError::CorruptData("parquet footer length field mismatch".into()));
     }
     let thrift = &footer_bytes[..footer_bytes.len() - 8];
-    validate_thrift_compact(thrift, "parquet footer decode")?;
+    validate_parquet_footer(thrift, "parquet footer decode")?;
     catch_decoder_panic("parquet footer decode", || {
         ParquetMetaDataReader::decode_metadata(thrift)
             .map_err(|e| KuraError::CorruptData(format!("parquet footer decode: {e}")))
@@ -1176,11 +1186,12 @@ fn offset_index_range(md: &ParquetMetaData) -> Option<(u64, u64)> {
             else {
                 return None;
             };
-            if off < 0 || len <= 0 {
+            if len <= 0 {
                 return None;
             }
-            lo = lo.min(off as u64);
-            hi = hi.max(off as u64 + len as u64);
+            let (Ok(off), Ok(len)) = (u64::try_from(off), u64::try_from(len)) else { return None };
+            lo = lo.min(off);
+            hi = hi.max(off.checked_add(len)?);
         }
     }
     (lo < hi).then_some((lo, hi))
@@ -1211,7 +1222,8 @@ pub(crate) async fn load_page_skip_metadata(
         .checked_add(start)
         .ok_or_else(|| KuraError::CorruptData("page index offset overflow".into()))?;
     let res = io
-        .get_decoded_cached(&run.object_key, abs_off, end - start, move |raw| {
+        .get_decoded_cached(&run.object_key, abs_off, end - start, move |raw| catch_decoder_panic("parquet offset index", || {
+            validate_offset_indexes(&md, start, raw)?;
             let region = PageIndexRegion {
                 file_len: parquet_len,
                 start,
@@ -1233,7 +1245,7 @@ pub(crate) async fn load_page_skip_metadata(
             .map_err(|e| KuraError::CorruptData(format!("parquet arrow metadata: {e}")))?;
             // Rough RAM estimate: decoded page locations are ~4x their Thrift encoding.
             Ok((meta, raw.len().saturating_mul(4).max(4096)))
-        })
+        }))
         .await;
     match res {
         Ok(meta) => Ok(Some((*meta).clone())),
@@ -1283,11 +1295,14 @@ impl<'a> PageMetaLoader<'a> {
     }
 }
 
+// Count checks run on the cached value, after `get_decoded_cached` returns, so a warm cache entry
+// read under a `CURRENT` whose `row_count` changed is still compared against that `row_count`.
 pub(crate) async fn load_routes(io: &RunIo, run: &RunRef) -> Result<Arc<RoutesSidecar>> {
-    io.get_decoded_cached(&run.object_key, run.routes.offset, run.routes.len, |raw| {
-        decode_routes_sidecar(raw)
-    })
-    .await
+    let routes = io
+        .get_decoded_cached(&run.object_key, run.routes.offset, run.routes.len, decode_routes_sidecar)
+        .await?;
+    check_count("routes sidecar", routes_row_count(&routes) as usize, u64::from(run.row_count))?;
+    Ok(routes)
 }
 
 pub(crate) async fn load_filter(io: &RunIo, run: &RunRef) -> Result<Arc<FilterSidecar>> {
@@ -1315,33 +1330,33 @@ pub(crate) fn decode_filter_sidecar(raw: &[u8]) -> Result<(FilterSidecar, usize)
 }
 
 pub(crate) async fn load_fts(io: &RunIo, run: &RunRef) -> Result<Arc<FtsIndex>> {
-    if run.fts_dict_len > 0 {
+    let checked = |idx: FtsIndex, raw: &[u8]| -> Result<(FtsIndex, usize)> { Ok((idx, (raw.len() * 4).max(4096))) };
+    let idx: Arc<FtsIndex> = if run.fts_dict_len > 0 {
         let dict_len = u64::from(run.fts_dict_len);
-        io.get_decoded_cached(&run.object_key, run.fts.offset, dict_len, |raw| {
-            let idx = decode_fts_v3_dict(raw)?;
-            let est = (raw.len() * 4).max(4096);
-            Ok((idx, est))
+        if dict_len > run.fts.len {
+            let len = run.fts.len;
+            return Err(KuraError::CorruptData(format!("fts_dict_len {dict_len} > fts len {len}")));
+        }
+        io.get_decoded_cached(&run.object_key, run.fts.offset, dict_len, move |raw| {
+            checked(decode_fts_v3_dict(raw)?, raw)
         })
-        .await
+        .await?
     } else {
-        io.get_decoded_cached(&run.object_key, run.fts.offset, run.fts.len, |raw| {
-            let idx = decode_fts_bytes(raw)?;
-            let est = (raw.len() * 4).max(4096);
-            Ok((idx, est))
+        io.get_decoded_cached(&run.object_key, run.fts.offset, run.fts.len, move |raw| {
+            checked(decode_fts_bytes(raw)?, raw)
         })
-        .await
-    }
+        .await?
+    };
+    check_count("fts index", idx.row_count() as usize, u64::from(run.row_count))?;
+    Ok(idx)
 }
 
 pub(crate) async fn load_cols(io: &RunIo, run: &RunRef) -> Result<Option<Arc<ColsSidecar>>> {
     let Some(ext) = run.cols else {
         return Ok(None);
     };
-    let cols = io
-        .get_decoded_cached(&run.object_key, ext.offset, ext.len, |raw| {
-            decode_cols_sidecar(raw)
-        })
-        .await?;
+    let cols = io.get_decoded_cached(&run.object_key, ext.offset, ext.len, decode_cols_sidecar).await?;
+    check_count("cols sidecar", cols.start_time_ms.len(), u64::from(run.row_count))?;
     Ok(Some(cols))
 }
 
@@ -1541,7 +1556,7 @@ async fn read_row_groups_trace_spans_impl(
         let footer_offset = routes.parquet_footer_offset;
         let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
         let intervals_owned = row_intervals.to_vec();
-        let decoded = tokio::task::spawn_blocking(move || {
+        let decoded = tokio::task::spawn_blocking(move || catch_decoder_panic("parquet trace decode", || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
                 batch_out.extend(crate::par_decode::decode_row_group_trace_spans(
@@ -1554,7 +1569,7 @@ async fn read_row_groups_trace_spans_impl(
                 )?);
             }
             Ok::<_, KuraError>(batch_out)
-        })
+        }))
         .await
         .map_err(|e| KuraError::Internal(format!("parquet decode join: {e}")))??;
         out.extend(decoded);
@@ -1620,7 +1635,7 @@ pub(crate) async fn read_row_groups_full_spans(
         let footer_offset = routes.parquet_footer_offset;
         let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
         let intervals_owned = row_intervals.to_vec();
-        let decoded = tokio::task::spawn_blocking(move || {
+        let decoded = tokio::task::spawn_blocking(move || catch_decoder_panic("parquet detail decode", || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
                 let reader = SingleRowGroupReader {
@@ -1659,7 +1674,7 @@ pub(crate) async fn read_row_groups_full_spans(
                 }
             }
             Ok::<_, KuraError>(batch_out)
-        })
+        }))
         .await
         .map_err(|e| KuraError::Internal(format!("parquet detail join: {e}")))??;
         out.extend(decoded);
@@ -1677,7 +1692,7 @@ pub(crate) async fn scan_row_group_fts_fallback_uncached(
     rg: &RowGroupRange,
     row_intervals: Option<&[(u32, u32)]>,
 ) -> Result<Vec<(String, Option<String>, Option<String>, Option<String>)>> {
-    let abs_off = run.parquet.offset + rg.byte_offset;
+    let abs_off = checked_offset(run.parquet.offset, rg.byte_offset, "row group")?;
     let rg_bytes = io
         .get_range_uncached(&run.object_key, abs_off, rg.byte_len)
         .await?;
@@ -1687,7 +1702,7 @@ pub(crate) async fn scan_row_group_fts_fallback_uncached(
     let rg_owned = rg.clone();
     let intervals_owned = row_intervals.map(|s| s.to_vec());
 
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || catch_decoder_panic("parquet fts fallback decode", || {
         let reader = SingleRowGroupReader {
             parquet_len,
             rg_offset: rg_owned.byte_offset,
@@ -1753,7 +1768,7 @@ pub(crate) async fn scan_row_group_fts_fallback_uncached(
             }
         }
         Ok(out)
-    })
+    }))
     .await
     .map_err(|e| KuraError::Internal(format!("fts fallback decode join: {e}")))?
 }
@@ -1767,11 +1782,13 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
     let (routes, _) = tokio::task::spawn_blocking(move || decode_routes_sidecar(raw_routes.as_ref()))
         .await
         .map_err(|e| KuraError::Internal(format!("routes decode join: {e}")))??;
+    check_count("routes sidecar", routes_row_count(&routes) as usize, u64::from(run.row_count))?;
 
-    let mut all = Vec::with_capacity(run.row_count as usize);
+    // `row_count` is checked against what decodes below; never pre-allocate on its word alone.
+    let mut all = Vec::with_capacity(run.row_count.min(65_536) as usize);
     let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
     for rg in &routes.row_groups {
-        let abs_off = run.parquet.offset + rg.byte_offset;
+        let abs_off = checked_offset(run.parquet.offset, rg.byte_offset, "row group")?;
         let rg_bytes = io
             .get_range_uncached(&run.object_key, abs_off, rg.byte_len)
             .await?;
@@ -1779,7 +1796,7 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
         let footer_offset = routes.parquet_footer_offset;
         let footer_clone = footer_bytes.clone();
         let rg_owned = rg.clone();
-        let decoded = tokio::task::spawn_blocking(move || {
+        let decoded = tokio::task::spawn_blocking(move || catch_decoder_panic("parquet compaction decode", || {
             let reader = SingleRowGroupReader {
                 parquet_len,
                 rg_offset: rg_owned.byte_offset,
@@ -1809,19 +1826,12 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
                 rg_spans.extend(record_batch_to_spans(&batch)?);
             }
             Ok::<_, KuraError>(rg_spans)
-        })
+        }))
         .await
         .map_err(|e| KuraError::Internal(format!("compact decode join: {e}")))??;
         all.extend(decoded);
     }
-    if all.len() as u32 != run.row_count {
-        return Err(KuraError::CorruptData(format!(
-            "run {} decoded {} rows, expected {} from manifest",
-            run.id,
-            all.len(),
-            run.row_count
-        )));
-    }
+    check_count(&format!("run {} spans", run.id), all.len(), u64::from(run.row_count))?;
     Ok(all)
 }
 
@@ -2008,7 +2018,7 @@ impl<'a> TextColumnReader<'a> {
                 .page_meta
                 .fetch_with(self.io.get_range_uncached(
                     &self.run.object_key,
-                    self.run.parquet.offset + win_start,
+                    checked_offset(self.run.parquet.offset, win_start, "column window")?,
                     win_len,
                 ))
                 .await?;
@@ -2027,7 +2037,7 @@ impl<'a> TextColumnReader<'a> {
             let columns = self.columns.clone();
             let map_row = map_row.clone();
 
-            let rg_rows = tokio::task::spawn_blocking(move || {
+            let rg_rows = tokio::task::spawn_blocking(move || catch_decoder_panic("parquet verify decode", || {
                 let builder =
                     ParquetRecordBatchReaderBuilder::new_with_metadata(reader, meta_clone);
                 let mask = ProjectionMask::roots(builder.parquet_schema(), columns);
@@ -2082,7 +2092,7 @@ impl<'a> TextColumnReader<'a> {
                     }
                 }
                 Ok::<_, KuraError>(kept)
-            })
+            }))
             .await
             .map_err(|e| KuraError::Internal(format!("parquet verify join: {e}")))??;
             out.extend(rg_rows);
