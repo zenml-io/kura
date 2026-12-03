@@ -20,6 +20,8 @@ dev = [
     "pytest>=8.3.0",
     # Contract tests for examples/kura_kitaru_importer.py (ImportedSession, flatten_nodes).
     "kitaru>=0.27.0",
+    # Kitaru's real deterministic evaluators, so the write-back/rules tests compare against them.
+    "kitaru-evaluator>=0.3.1",
 ]
 
 [project.scripts]
