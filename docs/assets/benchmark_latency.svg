@@ -32,8 +32,8 @@
   <line x1="257.5" y1="116" x2="257.5" y2="434" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="257.5" y="448" text-anchor="middle" class="tick">1,000 ms</text>
   <text x="26" y="125" class="group-label">Trace Load (9 spans)</text>
-  <rect x="26" y="131" width="158.3" height="13" rx="3" fill="#0F766E"/>
-  <text x="189.3" y="141" class="val-kura">84.2 ms</text>
+  <rect x="26" y="131" width="153.1" height="13" rx="3" fill="#0F766E"/>
+  <text x="184.1" y="141" class="val-kura">70.7 ms</text>
   <rect x="26" y="147" width="188.6" height="13" rx="3" fill="#475569"/>
   <text x="219.6" y="157" class="val">235 ms</text>
   <rect x="26" y="163" width="173.9" height="13" rx="3" fill="#94A3B8"/>
@@ -41,8 +41,8 @@
   <rect x="26" y="179" width="263.7" height="13" rx="3" fill="#D97706"/>
   <text x="294.7" y="189" class="val">2,974 ms</text>
   <text x="26" y="207" class="group-label">Metadata Filter (top-50)</text>
-  <rect x="26" y="213" width="133.9" height="13" rx="3" fill="#0F766E"/>
-  <text x="164.9" y="223" class="val-kura">36.9 ms</text>
+  <rect x="26" y="213" width="132.5" height="13" rx="3" fill="#0F766E"/>
+  <text x="163.5" y="223" class="val-kura">35.2 ms</text>
   <rect x="26" y="229" width="229.9" height="13" rx="3" fill="#475569"/>
   <text x="260.9" y="239" class="val">948 ms</text>
   <rect x="26" y="245" width="201.2" height="13" rx="3" fill="#94A3B8"/>
@@ -50,8 +50,8 @@
   <rect x="26" y="261" width="264.6" height="13" rx="3" fill="#D97706"/>
   <text x="295.6" y="271" class="val">3,064 ms</text>
   <text x="26" y="289" class="group-label">FTS Count by Agent</text>
-  <rect x="26" y="295" width="165.8" height="13" rx="3" fill="#0F766E"/>
-  <text x="196.8" y="305" class="val-kura">108 ms</text>
+  <rect x="26" y="295" width="164.1" height="13" rx="3" fill="#0F766E"/>
+  <text x="195.1" y="305" class="val-kura">102 ms</text>
   <rect x="26" y="311" width="240.7" height="13" rx="3" fill="#475569"/>
   <text x="271.7" y="321" class="val">1,367 ms</text>
   <rect x="26" y="327" width="246.0" height="13" rx="3" fill="#94A3B8"/>
@@ -59,8 +59,8 @@
   <rect x="26" y="343" width="268.9" height="13" rx="3" fill="#D97706"/>
   <text x="299.9" y="353" class="val">3,544 ms</text>
   <text x="26" y="371" class="group-label">Thread Reconstruct (135)</text>
-  <rect x="26" y="377" width="164.6" height="13" rx="3" fill="#0F766E"/>
-  <text x="195.6" y="387" class="val-kura">104 ms</text>
+  <rect x="26" y="377" width="159.1" height="13" rx="3" fill="#0F766E"/>
+  <text x="190.1" y="387" class="val-kura">86.7 ms</text>
   <rect x="26" y="393" width="194.5" height="13" rx="3" fill="#475569"/>
   <text x="225.5" y="403" class="val">286 ms</text>
   <rect x="26" y="409" width="179.3" height="13" rx="3" fill="#94A3B8"/>
@@ -77,8 +77,8 @@
   <line x1="645.5" y1="116" x2="645.5" y2="434" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="645.5" y="448" text-anchor="middle" class="tick">1,000 ms</text>
   <text x="414" y="125" class="group-label">Trace Load (9 spans)</text>
-  <rect x="414" y="131" width="126.9" height="13" rx="3" fill="#0F766E"/>
-  <text x="545.9" y="141" class="val-kura">29.2 ms</text>
+  <rect x="414" y="131" width="106.9" height="13" rx="3" fill="#0F766E"/>
+  <text x="525.9" y="141" class="val-kura">14.8 ms</text>
   <rect x="414" y="147" width="152.2" height="13" rx="3" fill="#475569"/>
   <text x="571.2" y="157" class="val">68.6 ms</text>
   <rect x="414" y="163" width="170.8" height="13" rx="3" fill="#94A3B8"/>
@@ -86,8 +86,8 @@
   <rect x="414" y="179" width="74.7" height="13" rx="3" fill="#D97706"/>
   <text x="493.7" y="189" class="val">5.00 ms</text>
   <text x="414" y="207" class="group-label">Metadata Filter (top-50)</text>
-  <rect x="414" y="213" width="29.7" height="13" rx="3" fill="#0F766E"/>
-  <text x="448.7" y="223" class="val-kura">1.09 ms</text>
+  <rect x="414" y="213" width="24.3" height="13" rx="3" fill="#0F766E"/>
+  <text x="443.3" y="223" class="val-kura">0.91 ms</text>
   <rect x="414" y="229" width="156.9" height="13" rx="3" fill="#475569"/>
   <text x="575.9" y="239" class="val">80.3 ms</text>
   <rect x="414" y="245" width="200.8" height="13" rx="3" fill="#94A3B8"/>
@@ -95,8 +95,8 @@
   <rect x="414" y="261" width="93.3" height="13" rx="3" fill="#D97706"/>
   <text x="512.3" y="271" class="val">9.35 ms</text>
   <text x="414" y="289" class="group-label">FTS Count by Agent</text>
-  <rect x="414" y="295" width="58.1" height="13" rx="3" fill="#0F766E"/>
-  <text x="477.1" y="305" class="val-kura">2.85 ms</text>
+  <rect x="414" y="295" width="31.8" height="13" rx="3" fill="#0F766E"/>
+  <text x="450.8" y="305" class="val-kura">1.17 ms</text>
   <rect x="414" y="311" width="234.6" height="13" rx="3" fill="#475569"/>
   <text x="653.6" y="321" class="val">1,110 ms</text>
   <rect x="414" y="327" width="245.1" height="13" rx="3" fill="#94A3B8"/>
@@ -104,8 +104,8 @@
   <rect x="414" y="343" width="72.0" height="13" rx="3" fill="#D97706"/>
   <text x="491.0" y="353" class="val">4.56 ms</text>
   <text x="414" y="371" class="group-label">Thread Reconstruct (135)</text>
-  <rect x="414" y="377" width="142.6" height="13" rx="3" fill="#0F766E"/>
-  <text x="561.6" y="387" class="val-kura">49.6 ms</text>
+  <rect x="414" y="377" width="124.2" height="13" rx="3" fill="#0F766E"/>
+  <text x="543.2" y="387" class="val-kura">26.6 ms</text>
   <rect x="414" y="393" width="166.6" height="13" rx="3" fill="#475569"/>
   <text x="585.6" y="403" class="val">112 ms</text>
   <rect x="414" y="409" width="175.4" height="13" rx="3" fill="#94A3B8"/>

@@ -9,15 +9,15 @@ AI agent traces don't look like normal web logs. One trace can hold multi-megaby
 Before writing engine code, we built a realistic agent-trace benchmark and tested the two obvious options on S3:
 
 - **[Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store): fast once data is in RAM, *but* it inflated 1.27 GB of traces into **622 MB** (29× bigger than Parquet), downloaded the entire file just to show 9 spans (**3.0 s** cold), required Postgres, rejected binary OTLP (`HTTP 415`), and returned empty reads for ~1 s right after compaction.
-- **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**19–21 s** at 1M spans), warm queries still hit S3 to check headers (~70–110 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
+- **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**20–22 s** at 1M spans), warm queries still hit S3 to check headers (~70–110 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
 
 **What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**36 MB** at 50k spans and **746 MB** for 1M spans / 26.7 GB raw, of which Parquet is 19 MB / 386 MB and the rest is the search sidecars), packs 4 Zstd-compressed sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
-- **17× smaller S3 storage than Zenith** and **30–83× faster cold reads** (37–108 ms vs. 3.0–3.5 s).
-- **82× faster cold and 460× faster warm full-text search than DuckDB** at 1M spans (**42 ms** warm RAM / **91 ms** NVMe restart / **252 ms** cold vs. **19–21 s**).
-- **Zero S3 calls after a container restart** with local NVMe caching (**53–95 ms** across all 4 queries at 1M spans).
+- **17× smaller S3 storage than Zenith** and **35–87× faster cold reads** (35–102 ms vs. 3.0–3.5 s).
+- **86× faster cold and about 9,600× faster warm full-text search than DuckDB** at 1M spans (**2.1 ms** warm RAM / **94 ms** NVMe restart / **257 ms** cold vs. **20–22 s**).
+- **Zero S3 calls after a container restart** with local NVMe caching (**48–100 ms** across all 4 queries at 1M spans).
 - **232 QPS sustained concurrent reads** (16 readers across writer + stateless `--read-only` replica, `p50 = 49 ms`, `p99 = 257 ms`) while committing live gzipped OTLP/protobuf writes (`p95 = 156 ms`, **0 errors**).
-- **Where Kura loses today:** once everything is in RAM, Zenith loads a trace faster (**5 ms** vs. Kura's **29 ms**, because Kura decompresses a whole Parquet row group per trace) and is slightly ahead on thread reconstruction (36 ms vs. 50 ms).
+- **Where Kura loses today:** once everything is in RAM, Zenith loads a trace faster (**5 ms** vs. Kura's **15 ms**, because Kura decompresses a whole Parquet row group per trace). Kura is ahead on the other three warm queries (thread reconstruction 27 ms vs. 36 ms).
 
 All numbers above were measured on one machine: a 4-vCPU Intel Xeon 2.1 GHz / 16 GB cloud VM with VersityGW S3, Postgres 16 (for Zenith), DuckDB 2.0.1, and 20 ms injected S3 round-trip time. Absolute latencies scale with hardware; compare engines within this table, not against other machines.
 
@@ -50,7 +50,7 @@ The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 
 
 ### 2. Scaling to 1,000,000 spans (26.7 GB raw)
 
-At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search slows to **19–21 seconds** and needs **1.0–2.2 GB RAM** per query. Kura fetches only matching FTS postings (**42 ms** warm RAM, **91 ms** NVMe restart, **252 ms** cold S3), prunes runs with per-run Bloom filters (**106–127 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
+At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search slows to **20–22 seconds** and needs **1.0–2.2 GB RAM** per query. Kura fetches only matching FTS postings (**2.1 ms** warm RAM, **94 ms** NVMe restart, **257 ms** cold S3), prunes runs with per-run Bloom filters (**105–134 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
 
 ![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
 
@@ -106,10 +106,10 @@ Read it honestly: Parquet compresses the repeated context about 9–10×, but on
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
 | :--- | :---: | :---: | :---: | :---: |
 | **Storage on S3** (50k / 1M spans) | 35.6 MB / 746 MB | 21.3 MB / 434 MB | 175.2 MB / — | 621.7 MB / — |
-| **Cold trace load** (50k / 1M) | **84 ms / 106 ms** | 235 ms / 364 ms | 143 ms / — | 2,974 ms / — |
-| **Warm trace load** (50k / 1M) | 29 ms / 40 ms | 69 ms / 142 ms | 129 ms / — | **5.0 ms** / — |
-| **Warm keyword search** (50k / 1M) | **2.9 ms / 42 ms** | 1,110 ms / 19,479 ms | 1,586 ms / — | 4.6 ms / — |
-| **Post-restart NVMe (1M, 0 S3 calls)** | **53–95 ms** | 142–19,479 ms (27 HEADs) | — | — |
+| **Cold trace load** (50k / 1M) | **71 ms / 105 ms** | 235 ms / 343 ms | 143 ms / — | 2,974 ms / — |
+| **Warm trace load** (50k / 1M) | 15 ms / 36 ms | 69 ms / 121 ms | 129 ms / — | **5.0 ms** / — |
+| **Warm keyword search** (50k / 1M) | **1.2 ms / 2.1 ms** | 1,110 ms / 20,482 ms | 1,586 ms / — | 4.6 ms / — |
+| **Post-restart NVMe (1M, 0 S3 calls)** | **48–100 ms** | 121–20,482 ms (27 HEADs) | — | — |
 | **Concurrent mixed load (16 clients + live OTLP)** | **232 QPS (`p99 257 ms`, 0 err)** | — | — | — |
 | **OTLP/protobuf (`gzip`) + `tool_io_text`** | **Yes (57 ms fresh)** | No native ingest | No native ingest | No (HTTP 415) |
 | **Extra database needed** | **None (S3 only)** | None | None | Postgres |

@@ -35,49 +35,49 @@
   <line x1="637.2" y1="92" x2="637.2" y2="392" stroke="#E2E8F0" stroke-dasharray="3,3"/>
   <text x="637.2" y="406" text-anchor="middle" class="tick">10s</text>
   <text x="26" y="136" class="group-label">Trace Load (24 spans)</text>
-  <rect x="220" y="104.0" width="189.5" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="414.5" y="112.5" class="val-kura">39.8 ms</text>
-  <rect x="220" y="116.5" width="201.7" height="10" rx="2.5" fill="#14B8A6"/>
-  <text x="426.7" y="125.0" class="val-kura">53.5 ms</text>
-  <rect x="220" y="129.0" width="229.9" height="10" rx="2.5" fill="#0284C7"/>
-  <text x="454.9" y="137.5" class="val-kura">106 ms</text>
-  <rect x="220" y="141.5" width="241.9" height="10" rx="2.5" fill="#475569"/>
-  <text x="466.9" y="150.0" class="val">142 ms</text>
-  <rect x="220" y="154.0" width="280.7" height="10" rx="2.5" fill="#94A3B8"/>
-  <text x="505.7" y="162.5" class="val">364 ms</text>
+  <rect x="220" y="104.0" width="184.9" height="10" rx="2.5" fill="#0F766E"/>
+  <text x="409.9" y="112.5" class="val-kura">35.6 ms</text>
+  <rect x="220" y="116.5" width="197.1" height="10" rx="2.5" fill="#14B8A6"/>
+  <text x="422.1" y="125.0" class="val-kura">47.8 ms</text>
+  <rect x="220" y="129.0" width="229.4" height="10" rx="2.5" fill="#0284C7"/>
+  <text x="454.4" y="137.5" class="val-kura">105 ms</text>
+  <rect x="220" y="141.5" width="235.2" height="10" rx="2.5" fill="#475569"/>
+  <text x="460.2" y="150.0" class="val">121 ms</text>
+  <rect x="220" y="154.0" width="278.3" height="10" rx="2.5" fill="#94A3B8"/>
+  <text x="503.3" y="162.5" class="val">343 ms</text>
   <text x="26" y="210" class="group-label">Metadata Filter (top-50)</text>
-  <rect x="220" y="178.0" width="55.8" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="280.8" y="186.5" class="val-kura">1.55 ms</text>
-  <rect x="220" y="190.5" width="203.9" height="10" rx="2.5" fill="#14B8A6"/>
-  <text x="428.9" y="199.0" class="val-kura">56.3 ms</text>
-  <rect x="220" y="203.0" width="233.1" height="10" rx="2.5" fill="#0284C7"/>
-  <text x="458.1" y="211.5" class="val-kura">115 ms</text>
-  <rect x="220" y="215.5" width="250.2" height="10" rx="2.5" fill="#475569"/>
-  <text x="475.2" y="224.0" class="val">173 ms</text>
-  <rect x="220" y="228.0" width="395.2" height="10" rx="2.5" fill="#94A3B8"/>
-  <text x="620.2" y="236.5" class="val">5,861 ms</text>
+  <rect x="220" y="178.0" width="59.9" height="10" rx="2.5" fill="#0F766E"/>
+  <text x="284.9" y="186.5" class="val-kura">1.71 ms</text>
+  <rect x="220" y="190.5" width="204.5" height="10" rx="2.5" fill="#14B8A6"/>
+  <text x="429.5" y="199.0" class="val-kura">57.2 ms</text>
+  <rect x="220" y="203.0" width="236.2" height="10" rx="2.5" fill="#0284C7"/>
+  <text x="461.2" y="211.5" class="val-kura">124 ms</text>
+  <rect x="220" y="215.5" width="244.3" height="10" rx="2.5" fill="#475569"/>
+  <text x="469.3" y="224.0" class="val">150 ms</text>
+  <rect x="220" y="228.0" width="394.5" height="10" rx="2.5" fill="#94A3B8"/>
+  <text x="619.5" y="236.5" class="val">5,757 ms</text>
   <text x="26" y="284" class="group-label">FTS Count by Agent (1M spans)</text>
-  <rect x="220" y="252.0" width="191.7" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="416.7" y="260.5" class="val-kura">42.0 ms</text>
-  <rect x="220" y="264.5" width="223.7" height="10" rx="2.5" fill="#14B8A6"/>
-  <text x="448.7" y="273.0" class="val-kura">91.2 ms</text>
-  <rect x="220" y="277.0" width="265.6" height="10" rx="2.5" fill="#0284C7"/>
-  <text x="490.6" y="285.5" class="val-kura">252 ms</text>
-  <rect x="220" y="289.5" width="444.7" height="10" rx="2.5" fill="#475569"/>
-  <text x="669.7" y="298.0" class="val">19,479 ms</text>
-  <rect x="220" y="302.0" width="447.1" height="10" rx="2.5" fill="#94A3B8"/>
-  <text x="672.1" y="310.5" class="val">20,660 ms</text>
+  <rect x="220" y="252.0" width="68.9" height="10" rx="2.5" fill="#0F766E"/>
+  <text x="293.9" y="260.5" class="val-kura">2.13 ms</text>
+  <rect x="220" y="264.5" width="225.0" height="10" rx="2.5" fill="#14B8A6"/>
+  <text x="450.0" y="273.0" class="val-kura">94.1 ms</text>
+  <rect x="220" y="277.0" width="266.3" height="10" rx="2.5" fill="#0284C7"/>
+  <text x="491.3" y="285.5" class="val-kura">257 ms</text>
+  <rect x="220" y="289.5" width="446.8" height="10" rx="2.5" fill="#475569"/>
+  <text x="671.8" y="298.0" class="val">20,482 ms</text>
+  <rect x="220" y="302.0" width="449.8" height="10" rx="2.5" fill="#94A3B8"/>
+  <text x="674.8" y="310.5" class="val">22,010 ms</text>
   <text x="26" y="358" class="group-label">Thread Reconstruct (118 spans)</text>
-  <rect x="220" y="326.0" width="212.4" height="10" rx="2.5" fill="#0F766E"/>
-  <text x="437.4" y="334.5" class="val-kura">69.3 ms</text>
-  <rect x="220" y="338.5" width="225.4" height="10" rx="2.5" fill="#14B8A6"/>
-  <text x="450.4" y="347.0" class="val-kura">95.1 ms</text>
-  <rect x="220" y="351.0" width="237.4" height="10" rx="2.5" fill="#0284C7"/>
-  <text x="462.4" y="359.5" class="val-kura">127 ms</text>
-  <rect x="220" y="363.5" width="258.5" height="10" rx="2.5" fill="#475569"/>
-  <text x="483.5" y="372.0" class="val">212 ms</text>
-  <rect x="220" y="376.0" width="294.4" height="10" rx="2.5" fill="#94A3B8"/>
-  <text x="519.4" y="384.5" class="val">507 ms</text>
+  <rect x="220" y="326.0" width="215.3" height="10" rx="2.5" fill="#0F766E"/>
+  <text x="440.3" y="334.5" class="val-kura">74.3 ms</text>
+  <rect x="220" y="338.5" width="227.6" height="10" rx="2.5" fill="#14B8A6"/>
+  <text x="452.6" y="347.0" class="val-kura">100 ms</text>
+  <rect x="220" y="351.0" width="239.7" height="10" rx="2.5" fill="#0284C7"/>
+  <text x="464.7" y="359.5" class="val-kura">134 ms</text>
+  <rect x="220" y="363.5" width="255.2" height="10" rx="2.5" fill="#475569"/>
+  <text x="480.2" y="372.0" class="val">196 ms</text>
+  <rect x="220" y="376.0" width="294.3" height="10" rx="2.5" fill="#94A3B8"/>
+  <text x="519.3" y="384.5" class="val">506 ms</text>
   <rect x="26" y="418" width="728" height="30" rx="8" class="pill-bg"/>
   <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 746 MB on S3 (36× smaller than raw) · Query RSS: 34–117 MB (DuckDB: 1.0–2.2 GB) · 50k concurrent load: 232 QPS (0 errors)</text>
 </svg>
