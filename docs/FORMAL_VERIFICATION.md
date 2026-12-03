@@ -2,10 +2,13 @@
 
 Kura replaces Postgres with a single `CURRENT` manifest file stored on S3 (or local disk via `LocalCasStore`). Getting that protocol right under crashes, dropped HTTP responses, delayed conditional PUTs, writer failovers, read-only replica lag, and orphan garbage collection is where normal unit tests miss subtle interleavings.
 
-We verify Kura's coordination protocol with **two complementary checks**:
+We verify Kura's coordination protocol with **three complementary checks**:
 
 1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **16,788,589 states generated, 3,289,541 distinct states, depth 25, 0 errors in 34s on 2 workers, 2.77 GB**); two larger configs run locally (the largest checks 16.2M distinct states). See [How to Run](#how-to-run).
 2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs), [`dst_workloads.rs`](../kura-engine/src/dst_workloads.rs), [`dst_conform.rs`](../kura-engine/src/dst_conform.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
+3. **Crash after every storage write** ([`kura-engine/src/crash_tests.rs`](../kura-engine/src/crash_tests.rs), [`crash_harness.rs`](../kura-engine/src/crash_harness.rs), [`crash_checks.rs`](../kura-engine/src/crash_checks.rs)) — kills the real writer right after (or right before) each single storage write of seven fixed workloads, in S3 mode and `--data-dir` mode, then reopens it and compares what it serves with a plain in-memory reference. See [Crash After Every Storage Write](#crash-after-every-storage-write).
+
+The three fail in different ways. The TLA+ model checks every ordering of protocol steps, but on a simplified description of the code. The seeded simulation runs the real code, but random seeds reach some crash moments and not others. The crash suite runs the real code at every crash moment, but only for fixed workloads.
 
 ---
 
@@ -126,6 +129,74 @@ As a check on the conform trace itself, removing the six `Zm*` actions from the 
 
 ---
 
+## Crash After Every Storage Write
+
+Kura promises that a write it acknowledged is never lost and a delete it acknowledged stays deleted, even if the process is killed at any moment. The crash suite checks that promise at every single storage write, not at the moments a random seed happens to reach.
+
+**How one workload is tested.** A wrapper store (`CrashStore`) sits between `Kura` and the backend and numbers every write that changes something: `put_if_absent`, `put_if_match` on `CURRENT`, and `delete`. The suite runs the workload once and counts its writes, say N. Then for every i from 1 to N it replays the workload from scratch and kills the writer at write i, once for each state that write can leave behind:
+
+| Crash state | What storage looks like | Backends |
+|---|---|---|
+| `applied` | Write i landed (the real backend call must succeed, or the case fails); the writer died before it saw the reply | S3, `--data-dir` |
+| `lost` | The writer died before write i reached storage | S3, `--data-dir` |
+| `tmp_partial` | `LocalCasStore::put_opts` had written half the payload to its `.tmp/<ulid>.tmp` file; no `sync_all`, nothing linked or renamed | `--data-dir` puts |
+| `tmp_synced` | `put_opts` had written the whole temp file and `sync_all` returned, but had not linked or renamed it into place (also what a power cut leaves when the rename was not yet durable) | `--data-dir` puts |
+| `linked_tmp_left` | `put_opts`'s `hard_link` into place succeeded; it never removed the temp file | `--data-dir` creates |
+
+The three `--data-dir` file states come from the real `LocalCasStore::put_opts`, not from files the test writes itself. `LocalCasStore` has a test-only crash point (`PutCrash`, compiled only under `#[cfg(test)]`): the wrapper arms it for one object key and calls the real `put_opts`, which runs its normal code and stops at that point (half-way through writing the temp file, right after `sync_all`, or right after `hard_link`) and returns an injected error without running any of its cleanup. The wrapper checks that the crash point actually fired.
+
+"Killed" means: write i and every later storage call from that engine (reads too) fail at once, and the test drops the engine without `shutdown()`. In S3 mode the wrapper also copies the NVMe disk-cache directory at the moment of death, and the reopened engine uses that copy, so it sees exactly the stale cache files a killed process would leave. In `--data-dir` mode the reopen goes through `LocalCasStore::open` on the same directory, which must take over `.kura.lock` and sweep `.tmp/`. (`--data-dir` mode has no disk cache, so the cache checks are S3-only.)
+
+**The seven workloads** (each runs after a setup that ingests data, compacts, annotates, and restarts the writer so the live objects are on NVMe):
+
+| Workload | Call under test | Writes (default) |
+|---|---|---|
+| `ingest` | `ingest` of a WAL batch | 2 |
+| `annotate` | `add_annotations`, trace-level and thread-level | 4 |
+| `compact` | `compact_all` in several small batches (2n+1 WAL runs) | 6 |
+| `compact_annotations` | `compact_all` merging `.kannot` batches | 2 |
+| `content_retention` | `apply_retention` with `keep_errors` and `keep_annotated` (rewrites and drops runs) | 2 |
+| `gdpr_delete` | `delete_data` by trace, then by thread: rewrites, annotation pruning, immediate revocation and purge | 26 |
+| `gc` | `gc_and_retention`: retention expiry, reclaim of retired runs, orphan GC over `runs/` and `annotations/` | 6 |
+
+**What must hold after every reopen:**
+
+1. Every object `CURRENT` lists (`live_runs`, `annotation_runs`) exists in storage.
+2. Search, every trace and every thread (every span field, read through the full-detail queries) and the annotation list (target, key, source, score, label, comment) match the reference exactly. Which reference depends on whether a `CURRENT` CAS landed during the interrupted call. If it did not, the result must be the acknowledged state. If it did, it must be the acknowledged state plus that call fully applied. A call during which the store died counts as unacknowledged even if the engine returned `Ok` (for example `delete_data` swallowing a failed best-effort purge after its commit).
+3. Search reports the exact `total_matches`, and its bounded hit list (at most 500) holds distinct reference spans with the right trace, thread and status, so a large `KURA_CRASH_ITERS` does not trip the hit cap.
+4. `CURRENT` holds exactly one row per reference span and one annotation per reference key. For the compaction workloads, the runs and annotation batches that left `CURRENT` hold exactly as many rows as the ones that arrived: each publication kept its inputs or installed its whole replacement.
+5. Once a GDPR delete committed, the run range API (`GET /v1/runs/{id}.krun`, `Kura::read_run_range`) refuses every run that was live before the delete and is no longer live, before any GC runs. The suite reads a range of every live run before the crash, so in S3 mode the NVMe cache frozen at the crash may still hold those bytes. No NVMe cache file holds bytes of an object an acknowledged GDPR delete took out of `CURRENT`.
+6. Before GC, every grace-retained run the range API still advertises is served from its object if the object exists, and serves no bytes (not even from stale cache files) if it does not. After GC with both grace windows elapsed, every reference `CURRENT` held before GC is still referenced and stored, storage holds exactly the objects `CURRENT` references, queries are unchanged, `.tmp/` is empty, and the disk cache holds no range of any unreferenced object.
+7. The reopened writer is not wedged: a new ingest commits and reads back.
+
+The default budget runs 48 writes per backend: 258 crash points (96 in S3 mode, 162 in `--data-dir` mode, where each put has up to five states) in about 10 seconds. No real bug turned up when the suite landed.
+
+**Proof the checks can fail.** Each of these temporary changes to the engine makes the suite fail with the message shown, and passes again once reverted:
+
+| Mutation | Fails with |
+|---|---|
+| `replace_runs_and_annotations` stops adding replaced runs to `revoked_run_ids` | `crash_s3_gdpr_delete` / `crash_local_gdpr_delete` clean run: `range HEAD still serves revoked run` |
+| `LocalCasStore::put_opts` truncates `CURRENT` in place before writing the new version | `crash_local_ingest` op 2 `tmp_partial`: `reopen failed: corrupt data: manifest json decode` |
+| A GDPR rewrite drops the `completion` text of the spans it keeps | `crash_s3_gdpr_delete` clean run: `reopened state is not the acknowledged state` (a check on span IDs alone passes) |
+| `add_annotations` publishes to `CURRENT` before uploading the `.kannot` | `crash_s3_annotate` op 1 `applied`: `DANGLING CURRENT REF after reopen` |
+| Orphan GC ignores the keys `CURRENT` protects | `crash_s3_ingest` clean run: `after GC, storage != objects CURRENT references` |
+| `reclaim_revoked_immediately` skips the RAM/NVMe cache purge | `crash_s3_gdpr_delete` clean run: `NVMe cache still holds ranges of GDPR-erased objects` |
+| `LocalCasStore::open` stops sweeping `.tmp/` | `crash_local_ingest` op 1 `tmp_partial`: `reopen did not sweep leftover temp files` |
+
+**Reproducing a failure.** Every failure message names the workload, backend, write index, the kind of write (`Create crash/runs/*.krun`, `Update crash/CURRENT`, ...) and the crash state, followed by the command that reruns just that crash point:
+
+```bash
+KURA_CRASH_ITERS=1 KURA_CRASH_OP=4 KURA_CRASH_MODE=applied cargo test --manifest-path kura-engine/Cargo.toml --locked crash_s3_gdpr_delete -- --nocapture
+```
+
+`KURA_CRASH_ITERS=<n>` (default 1) makes every workload larger (more batches, runs and subjects), so N grows: `compact`, for example, goes from 6 writes at n=1 to 8 at n=2 and 10 at n=3. `KURA_CRASH_WORKLOAD=<name>` and `KURA_CRASH_BACKEND=s3|local` skip the other tests. A value that does not parse, a mode that is not one of the five names, `KURA_CRASH_OP=0`, or filters that select no crash point of the test fail the test instead of letting it pass with nothing checked. With `--nocapture` each test prints its write count, crash-point count and the kind of every write.
+
+**Known gaps the suite does not fail on (open follow-ups):**
+
+- Kura deletes a reclaimed retired object before a later commit prunes it from `CURRENT.retired_runs`, and `reclaim_revoked_immediately` purges compaction-retired copies after a GDPR delete without pruning them at all. A writer reopened in between advertises those runs through the range API again (`HEAD` returns their size; `GET` fails because the object is gone). The suite checks only that no bytes are served.
+- A GDPR delete revokes the live runs it rewrites, not older compaction-retired copies of the same rows. If the writer dies after the delete's `CURRENT` commit and before `reclaim_revoked_immediately` deletes those copies (for example `crash_s3_gdpr_delete` op 4 `applied`), the reopened writer serves them through the range API, erased rows included, until recovery GC.
+
+
 ## How to Run
 
 ```bash
@@ -158,7 +229,11 @@ KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl KURA_DST_TRACE_PIN_GC=/tmp/kura_dst_tra
 everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4 -trace /tmp/kura_dst_trace.jsonl formal/KuraManifestProtocol.tla
 everystate conform -config formal/KuraManifestProtocol.conform_pin_gc.cfg -hidden 4 -trace /tmp/kura_dst_trace_pin_gc.jsonl formal/KuraManifestProtocol.tla
 
-# 4. Drift guard: the covered-files digest recorded in SKILL.md and the .tla header matches the code
+# 4. Crash after every storage write (7 workloads x S3 and --data-dir, ~10s); scale with KURA_CRASH_ITERS
+CARGO_BUILD_JOBS=6 cargo test --manifest-path kura-engine/Cargo.toml --locked crash_
+KURA_CRASH_ITERS=3 cargo test --manifest-path kura-engine/Cargo.toml --locked crash_
+
+# 5. Drift guard: the covered-files digest recorded in SKILL.md and the .tla header matches the code
 uv run scripts/check_manifest_sync.py                 # working tree
 uv run scripts/check_manifest_sync.py --rev HEAD      # committed state only
 uv run scripts/check_manifest_sync.py --print-digest  # the digest to record after re-verifying
