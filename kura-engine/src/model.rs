@@ -358,6 +358,8 @@ pub struct SpanPredicate {
     #[serde(default)]
     pub min_duration_ms: Option<i64>,
     #[serde(default)]
+    pub max_duration_ms: Option<i64>,
+    #[serde(default)]
     pub min_input_tokens: Option<i32>,
     #[serde(default)]
     pub min_cost_usd: Option<f64>,
@@ -456,6 +458,9 @@ pub struct TracePatternQuery {
     pub min_handoff_depth: Option<usize>,
     #[serde(default)]
     pub sequence: Vec<SpanPredicate>,
+    /// Ordered step pattern with quantifiers, gaps, back-references, and absence rules.
+    #[serde(default)]
+    pub step_pattern: Option<crate::step_pattern::StepPattern>,
     #[serde(default)]
     pub ordering: Option<OrderingRule>,
     #[serde(default)]
@@ -491,6 +496,9 @@ pub struct TracePatternHit {
     pub total_tokens: i64,
     pub total_cost_usd: f64,
     pub matched_reasons: Vec<String>,
+    /// Witness for `step_pattern` (absent unless the request set one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_match: Option<crate::step_pattern::StepMatch>,
     pub annotations: Vec<Annotation>,
 }
 

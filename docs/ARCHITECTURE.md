@@ -29,7 +29,7 @@ POST /v1/admin/delete           Targeted GDPR/PII erasure by trace_id, thread_id
 POST /v1/search                 Complex text + metadata + score search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y, score.x:<0.5, label.k:v)
 POST /v1/aggregate              Sidecar-only grouped & time-bucketed analytics (grain=spans|traces|threads, bucket, group_by incl. attr.* and label.*, p50/p95/p99, error_rate, cost/tokens, avg_scores; auth off loopback)
 GET  /v1/tail?q=...             Live Server-Sent Events (SSE) tail of newly committed spans filtered by any /v1/search expression (`span` + `gap` + keepalive; auth-protected off loopback)
-POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
+POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, step_pattern, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
 POST /v1/threads/query          Zero-Parquet session frustration & thread-annotation queries (min_repeated_prompts across turns, ended_after_error, min_traces, score_filter)
 POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas)
 GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late evaluator scores/labels/comments on traces, spans, or threads (stored in immutable compacted .kannot objects; auth off loopback)

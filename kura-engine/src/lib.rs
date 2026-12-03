@@ -17,14 +17,20 @@ mod model;
 mod query;
 mod run;
 mod search;
+mod step_pattern;
 pub mod server;
 mod store;
+mod traj_span;
 mod trajectory;
 mod wire;
 #[cfg(test)]
 mod dst;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod step_pattern_engine_tests;
+#[cfg(test)]
+mod step_pattern_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
@@ -41,6 +47,7 @@ pub use model::{
     ThreadSummary, ToolCountRule, TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit,
     TracePatternQuery, TracePatternResponse, TraceSpan, TraceStepSummary,
 };
+pub use step_pattern::{AbsentRule, GapSpec, MatchedStep, StepElement, StepMatch, StepPattern};
 pub use store::S3Config;
 pub use wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,

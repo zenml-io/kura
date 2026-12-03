@@ -54,9 +54,9 @@ curl -sf "$KURA_URL/v1/traces/query" \
   }'
 ```
 
-Other top-level fields (all optional): `agent`, `window_start_ms`, `window_end_ms`, `any_node`, `no_node`, `tool_count: {"tool_name": "...", "min_count": 3, "max_count": 10}`, `min_depth`, `min_handoff_depth`, `sequence: [SpanPredicate...]`, `ordering: {"first": ..., "second": ..., "must_precede": false}`, `min_repeat_tool_loop`, `stuck_agent: {"min_growing_steps": 4, "require_no_final_ok": true}`, `score_filter: {"key": "...", "cmp": "lt|lte|gt|gte|eq", "value": 0.5, "label": "..."}`, `min_total_cost_usd`, `open: {"idle_for_ms": 600000}`.
+Other top-level fields (all optional): `agent`, `window_start_ms`, `window_end_ms`, `any_node`, `no_node`, `tool_count: {"tool_name": "...", "min_count": 3, "max_count": 10}`, `min_depth`, `min_handoff_depth`, `sequence: [SpanPredicate...]`, `step_pattern: {"sequence": [{"step": SpanPredicate, "min": 1, "or_more": false, "same_tool_as_prev": false} | {"gap": {"max_steps": 3}}], "among": SpanPredicate, "anchor_start": false, "anchor_end": false, "absent": [{"step": SpanPredicate, "after": 0, "before": 2}]}` (ordered steps with repeats, gaps, back-references, and absence; hits carry `step_match`), `ordering: {"first": ..., "second": ..., "must_precede": false}`, `min_repeat_tool_loop`, `stuck_agent: {"min_growing_steps": 4, "require_no_final_ok": true}`, `score_filter: {"key": "...", "cmp": "lt|lte|gt|gte|eq", "value": 0.5, "label": "..."}`, `min_total_cost_usd`, `open: {"idle_for_ms": 600000}`.
 
-`SpanPredicate` fields: `agent`, `status`, `span_type`, `tool_name`, `model`, `name`, `min_duration_ms`, `min_input_tokens`, `min_cost_usd`.
+`SpanPredicate` fields: `agent`, `status`, `span_type`, `tool_name`, `model`, `name`, `min_duration_ms`, `max_duration_ms`, `min_input_tokens`, `min_cost_usd`.
 
 ### Thread frustration query (`POST /v1/threads/query`)
 
