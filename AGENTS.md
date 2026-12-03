@@ -25,6 +25,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `scripts/bench_phase1_local.py` — Phase 1 dataset in local `--data-dir` mode: storage breakdown plus `POST /v1/search` count and count + newest-20-hits latency. Run it next to Bench v2 for every Parquet layout or read-path change (shared-context prompts make Phase 1 storage the sensitive one).
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
+- `scripts/bench_regression.py` — Same-machine A/B gate (`.github/workflows/bench-regression.yml`, nightly + engine PRs): runs Bench v2 and `bench_phase1_local.py` with a baseline and a current binary and fails on >5% storage growth, >15% (and >2 ms) latency regression, or a parity mismatch. The nightly baseline commit is pinned in `.github/bench-baseline-ref`; move it forward only after a deliberate, reviewed performance change.
 - `scripts/check_file_length.py` — CI check that no non-ignored `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
@@ -60,6 +61,9 @@ uv run kura-bench run-kura --dataset-dir .data/medium --results .data/results/ku
 
 # Run 1M-span scale benchmark (Kura Cold S3 + NVMe Restart + Warm RAM vs DuckDB Parquet)
 uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/scale_1m.json --preset full --iterations 3 --s3-latency-ms 20.0
+
+# A/B regression gate: baseline binary vs current binary on this machine
+uv run scripts/bench_regression.py --base-bin /path/to/base/kura --new-bin .cache/.bin/kura --dataset-dir .data/medium
 
 # Check the 1000-line file length limit (also runs in CI)
 uv run scripts/check_file_length.py

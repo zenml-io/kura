@@ -1,0 +1,73 @@
+name: Benchmark regression gate
+
+# Same-runner A/B: builds a baseline Kura binary and the current one, runs Bench v2 and the
+# Phase 1 local benchmark with both, and fails on >5% storage growth, >15% latency regression
+# (and >2 ms), or any DuckDB parity mismatch. See scripts/bench_regression.py.
+#
+# - Pull requests that touch the engine or the benchmarks compare against the PR's base commit.
+# - The nightly run compares main against the commit pinned in .github/bench-baseline-ref, so
+#   slow drift across many small PRs is caught too.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "kura-engine/**"
+      - "scripts/bench_*.py"
+      - ".github/workflows/bench-regression.yml"
+      - ".github/bench-baseline-ref"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: A/B vs baseline (storage, latency, parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve baseline commit
+        id: base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then sha="$PR_BASE_SHA"; else sha="$(tr -d '[:space:]' < .github/bench-baseline-ref)"; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git worktree add ../kura-base "$sha"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            kura-engine
+            ../kura-base/kura-engine
+      - name: Build baseline binary
+        working-directory: ../kura-base/kura-engine
+        run: cargo build --release --locked
+      - name: Build current binary
+        working-directory: kura-engine
+        run: cargo build --release --locked
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Sync dependencies and generate the Phase 1 50k dataset
+        run: |
+          uv sync --frozen
+          uv run kura-bench generate --output .data/medium --preset medium
+      - name: Run A/B regression gate
+        run: |
+          uv run scripts/bench_regression.py \
+            --base-bin ../kura-base/kura-engine/target/release/kura \
+            --new-bin kura-engine/target/release/kura \
+            --dataset-dir .data/medium --rounds 3 \
+            --summary "$GITHUB_STEP_SUMMARY"

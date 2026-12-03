@@ -458,7 +458,10 @@ def main() -> None:
                 assert count_ok and hits_ok, f"{label}: {parity}"
             if args.results:
                 args.results.parent.mkdir(parents=True, exist_ok=True)
-                args.results.write_text(json.dumps({"spans": args.spans, "queries": results}, indent=2))
+                storage = {k: stats[k] for k in ("total_object_bytes", "parquet_bytes", "fts_bytes")}
+                args.results.write_text(
+                    json.dumps({"spans": args.spans, "storage": storage, "queries": results}, indent=2)
+                )
             print(
                 f"\nALL {len(queries)} COMPLEX QUERIES PASSED EXACT DUCKDB PARITY "
                 "(counts + newest-20 hit IDs and order)!"
