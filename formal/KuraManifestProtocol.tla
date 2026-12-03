@@ -34,8 +34,8 @@
 \*     generation g leaves grace only after `CURRENT` reached g. The code measures grace in wall
 \*     time from `retired_at_ms`, which a writer stamps BEFORE sending the PUT; a writer that
 \*     adopts a persisted entry it has not tracked yet floors the stamp at its own clock
-\*     (`local_retired_at_ms`, catalog.rs:53-55, used by `from_initial` catalog.rs:349-361 and
-\*     `install_view` catalog.rs:492-505), so grace never starts before the entry is visible. That
+\*     (`local_retired_at_ms`, catalog.rs:54-56, used by `from_initial` catalog.rs:354-366 and
+\*     `install_view` catalog.rs:497-510), so grace never starts before the entry is visible. That
 \*     floor is what makes the watermark a sound abstraction for delayed retiring PUTs. Revoked
 \*     GDPR runs are not floored; GdprReclaim ignores grace anyway.
 \*   - GC's fencing_cas(None) is one atomic step when the CAS lands (stored, or a lost response
@@ -46,13 +46,16 @@
 \*   - Annotations are modelled as distinct batches with distinct keys: NoLostCommittedAnnotations
 \*     does not model latest-wins supersession of the same (target, key, source) by a later batch.
 \*     recent_ops is modelled as an unbounded set; the code keeps only the newest 256 op ids
-\*     (MAX_RECENT_OPS, catalog.rs:27, 121-128), so AnnotationPublishedAtMostOnce holds for
+\*     (MAX_RECENT_OPS, catalog.rs:28, 126-133), so AnnotationPublishedAtMostOnce holds for
 \*     retries that arrive while their key is still inside that 256-entry dedup window.
 \*   - Span dedup (dedup.rs) is modelled at payload level only: WalResendUpload uploads a WAL batch
 \*     that also carries a copy of an earlier batch's payload (a client re-send), and
 \*     CompactDropAll is a compaction whose every input payload has another copy in a live run of
 \*     the writer's view, so dedup drops every row and the compaction publishes NO output run.
 \*     Re-sends never carry the GDPR subject (the zero-match ack bookkeeping tracks PiiRun only).
+\*   - `CURRENT.feed_safe_ms` (change-feed horizon) and the `FeedTicket` bookkeeping that
+\*     `publish_wal` runs under its gate (catalog.rs:1020-1026, changes.rs) are data only: no guard,
+\*     retry, retirement or delete reads them, so the model omits them.
 \*   - reclaim_revoked_immediately deletes EVERY locally retired key whose local readers drained,
 \*     not only the revoked runs (catalog.rs:1666-1675, 1687-1700), and skips deletion grace. See
 \*     GdprReclaim for the exact scope checked by FencedWriterNeverMutatesOrDeletesLive.
@@ -120,7 +123,7 @@ VARIABLES
     ac_rw,              \* [Writers -> rewrite descriptor] of the annotation compaction process
     ac_inflight,        \* [Writers -> SUBSET AnnRuns] its InFlightUploadGuard entries
 
-    \* Local pinned readers & stateless --read-only replica (catalog.rs:391-410, 550-600, 636-661)
+    \* Local pinned readers & stateless --read-only replica (catalog.rs:396-415, 555-605, 641-666)
     reader_pin_gen,     \* [Writers -> -1..MaxGen] (-1 = not pinning)
     reader_pin_runs,    \* [Writers -> SUBSET AllObjs]
     replica_gen,        \* 0..MaxGen
@@ -157,7 +160,7 @@ comp_vars == <<ac_pc, ac_rw, ac_inflight>>
 
 S3Objs == s3_runs \cup s3_anns
 
-\* Retired keys: local retirement queue + persisted CURRENT.retired_runs (catalog.rs:602-625)
+\* Retired keys: local retirement queue + persisted CURRENT.retired_runs (catalog.rs:607-630)
 RetiredKeys(w) == { b.run : b \in w_retired[w] }
 S3RetiredKeys == { b.run : b \in s3_current.retired }
 \* Grace runs on wall-clock time from retired_at_ms; CURRENT generations advance with time, so
@@ -181,7 +184,7 @@ CoveredAnns(objs) == UNION { ann_payload[a] : a \in objs }
 \* InFlightUploadGuard set shared by both processes of a writer (engine.rs:193-216)
 InflAll(w) == w_inflight[w] \cup ac_inflight[w]
 
-\* publish_gate (catalog.rs:227) is held by a CAS AND its reconcile: publish_wal, publish_compaction,
+\* publish_gate (catalog.rs:232) is held by a CAS AND its reconcile: publish_wal, publish_compaction,
 \* publish_annotations, replace_runs_and_annotations and fencing_cas lock it before the PUT and keep
 \* it through reconcile_current (e.g. catalog.rs:1373-1460). A process in an ambiguous / 412 phase
 \* therefore holds the gate, and the writer's other process cannot start a CAS (or GC's ownership
@@ -219,7 +222,7 @@ FreshAnn == CHOOSE a \in AnnRuns \ used_runs : TRUE
 FreshTokAvail == RwToks \ used_runs /= {}
 FreshTok == CHOOSE t \in RwToks \ used_runs : TRUE
 
-\* prune_manifest_retired (catalog.rs:414-434): every synchronous CAS drops retired entries whose
+\* prune_manifest_retired (catalog.rs:419-439): every synchronous CAS drops retired entries whose
 \* grace elapsed and that the writer no longer tracks locally, plus revoked ids without an entry.
 \* Delayed PUTs keep the base list (never drops more than the real code).
 PruneRetired(w, retired) == { b \in retired : ~Elapsed(b) \/ b.run \in RetiredKeys(w) }
@@ -232,7 +235,7 @@ PruneCur(cur, w) ==
 ApplyWal(cur, r, g, w) ==
     [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w, !.live = cur.live \cup {r}]
 
-\* fencing_cas(Some(scanned_gen)) next manifest (catalog.rs:738-745): gate.manifest.clone() with
+\* fencing_cas(Some(scanned_gen)) next manifest (catalog.rs:743-750): gate.manifest.clone() with
 \* generation + 1 and NO prune_manifest_retired, so revoked_run_ids is never pruned or capped.
 ApplyZm(cur, g, w) == [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w]
 
@@ -255,7 +258,7 @@ GdprRemovedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_removed \cup rw.drop ELSE 
 \* Ghost bookkeeping when the caller receives Ok (GDPR: GdprAckedAfter, section 6).
 AckedAnnsAfter(rw) == IF rw.kind = "ann" THEN acked_anns \cup {rw.op} ELSE acked_anns
 
-\* Adopt live CURRENT into the writer's gate + view (install_view, catalog.rs:439-538)
+\* Adopt live CURRENT into the writer's gate + view (install_view, catalog.rs:444-543)
 AdoptView(w) ==
     /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
     /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
@@ -270,8 +273,8 @@ CleanupUploads(w, objs) ==
     /\ s3_anns' = s3_anns \ objs
     /\ fenced_deleted_obj' = (fenced_deleted_obj \/ (s3_current.nonce /= w /\ \E x \in objs : OtherProtected(w, x)))
 
-\* Initial state: Writer A opened empty CURRENT (gen=0, etag=1, nonce="A"; catalog.rs:250-265);
-\* Writer B has not started; read-only replica initialized at gen=0 (catalog.rs:391-410).
+\* Initial state: Writer A opened empty CURRENT (gen=0, etag=1, nonce="A"; catalog.rs:255-270);
+\* Writer B has not started; read-only replica initialized at gen=0 (catalog.rs:396-415).
 Init ==
     /\ s3_runs = {}
     /\ s3_anns = {}
@@ -317,9 +320,9 @@ Init ==
     /\ fenced_deleted_obj = FALSE
 
 \* ---------------------------------------------------------------------------
-\* 1. Writer B Startup Takeover (Catalog::open_with_clock, catalog.rs:242-331)
+\* 1. Writer B Startup Takeover (Catalog::open_with_clock, catalog.rs:247-336)
 \*    Fences CURRENT with nonce="B" and seeds w_retired["B"] from CURRENT.retired_runs
-\*    (from_initial, catalog.rs:342-365).
+\*    (from_initial, catalog.rs:347-370).
 \* ---------------------------------------------------------------------------
 WriterBOpen ==
     /\ "B" \in Writers
@@ -1201,7 +1204,7 @@ ZeroMatch(w) ==
 \* live and never becomes live.
 
 \* A CAS attempt starts from idle after a zero-match scan, or from zm_retry after a same-owner
-\* advance that kept the scanned generation (catalog.rs:729-735, 784-791). Model budget only: a
+\* advance that kept the scanned generation (catalog.rs:734-740, 789-796). Model budget only: a
 \* new zero-match delete spends one RwToks token, so it shares the per-behaviour bound on deletes
 \* and rewrites (the code allocates no op id here; the token never enters CURRENT.recent_ops).
 ZmAttempt(w) ==
@@ -1211,7 +1214,7 @@ ZmAttempt(w) ==
 ZmBudget(w) == used_runs' = IF w_pc[w] = "idle" THEN used_runs \cup {FreshTok} ELSE used_runs
 ZmDesc(w) == [NoRw EXCEPT !.kind = "zero", !.sgen = IF w_pc[w] = "zm_retry" THEN w_rw[w].sgen ELSE w_gen[w]]
 
-\* put_if_match stored (catalog.rs:753-758): install_view(next) and ack the delete.
+\* put_if_match stored (catalog.rs:758-763): install_view(next) and ack the delete.
 ZmPutSuccess(w) ==
     /\ ZmAttempt(w)
     /\ ZmBudget(w)
@@ -1234,7 +1237,7 @@ ZmPutSuccess(w) ==
         lost_resp_count, fenced_deleted_obj
        >>
 
-\* The CAS lands, then the response is lost (catalog.rs:769-774).
+\* The CAS lands, then the response is lost (catalog.rs:774-779).
 ZmPutLostResponse(w) ==
     /\ ZmAttempt(w)
     /\ ZmBudget(w)
@@ -1254,7 +1257,7 @@ ZmPutLostResponse(w) ==
         acked_payloads, expired_payloads, new_ghosts, fenced_deleted_obj
        >>
 
-\* The CAS times out before reaching S3 and stays in flight (catalog.rs:769-774).
+\* The CAS times out before reaching S3 and stays in flight (catalog.rs:774-779).
 ZmPutDelayed(w) ==
     /\ ZmAttempt(w)
     /\ ZmBudget(w)
@@ -1273,7 +1276,7 @@ ZmPutDelayed(w) ==
         acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* The CAS receives 412 PreconditionFailed (catalog.rs:759-768).
+\* The CAS receives 412 PreconditionFailed (catalog.rs:764-773).
 ZmPut412(w) ==
     /\ ZmAttempt(w)
     /\ ZmBudget(w)
@@ -1287,7 +1290,7 @@ ZmPut412(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* change_present for the zero-match fence (catalog.rs:747-750): generation reached the target AND
+\* change_present for the zero-match fence (catalog.rs:752-755): generation reached the target AND
 \* CURRENT lists exactly the runs and annotation batches we scanned. Without the second clause,
 \* any same-owner commit that reached the target generation (for example a delayed WAL PUT that
 \* re-published the subject) would be mistaken for our fence.
@@ -1296,24 +1299,24 @@ ZmLanded(w) ==
     /\ s3_current.live = w_live[w]
     /\ s3_current.anns = w_anns[w]
 
-\* reconcile_current (catalog.rs:967-1008) and fencing_cas's handling of each outcome (catalog.rs:759-795).
+\* reconcile_current (catalog.rs:972-1013) and fencing_cas's handling of each outcome (catalog.rs:764-800).
 ZmReconcile(w) ==
     /\ w_pc[w] \in {"zm_ambig", "zm_412"}
     /\ IF s3_current.nonce /= w THEN
-           \* CommittedThenFenced or FencedOut -> Err, no ack (catalog.rs:792-794)
+           \* CommittedThenFenced or FencedOut -> Err, no ack (catalog.rs:797-799)
            /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
            /\ UNCHANGED <<view_vars, gdpr_acked>>
        ELSE IF ZmLanded(w) THEN
-           \* Committed -> adopt and ack (catalog.rs:777-783)
+           \* Committed -> adopt and ack (catalog.rs:782-788)
            /\ AdoptView(w)
            /\ gdpr_acked' = gdpr_acked \cup ZmAck
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
            /\ UNCHANGED w_state
        ELSE IF s3_current.etag /= w_etag[w] THEN
-           \* SameOwnerAdvanced -> adopt; rescan if the generation moved, else retry (catalog.rs:784-791)
+           \* SameOwnerAdvanced -> adopt; rescan if the generation moved, else retry (catalog.rs:789-796)
            /\ AdoptView(w)
            /\ IF s3_current.gen /= w_rw[w].sgen
                  THEN /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
@@ -1322,8 +1325,8 @@ ZmReconcile(w) ==
                       /\ UNCHANGED w_rw
            /\ UNCHANGED <<w_state, gdpr_acked>>
        ELSE
-           \* UnchangedAtExpectedEtag -> Err after 412 (catalog.rs:761-765) or orig_err after a
-           \* transport error (catalog.rs:772): a delayed PUT may still land, so never ack.
+           \* UnchangedAtExpectedEtag -> Err after 412 (catalog.rs:766-770) or orig_err after a
+           \* transport error (catalog.rs:777): a delayed PUT may still land, so never ack.
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
            /\ UNCHANGED <<w_state, view_vars, gdpr_acked>>
@@ -1334,7 +1337,7 @@ ZmReconcile(w) ==
         lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* reconcile_current's GET fails -> Err, no ack (catalog.rs:760 `?`, 772).
+\* reconcile_current's GET fails -> Err, no ack (catalog.rs:765 `?`, 772).
 ZmReconcileTransientFail(w) ==
     /\ w_pc[w] \in {"zm_ambig", "zm_412"}
     /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
@@ -1362,7 +1365,7 @@ GcStartAndList(w) ==
        ELSE
            LET cands == S3Objs \ GcProtected(w)
            IN
-           \* install_view only when the ETag changed (catalog.rs:690-694)
+           \* install_view only when the ETag changed (catalog.rs:695-699)
            /\ IF s3_current.etag /= w_etag[w] THEN AdoptView(w) ELSE UNCHANGED view_vars
            /\ IF cands = {} THEN
                   /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
@@ -1407,7 +1410,7 @@ GcConfirmCas(w) ==
            /\ UNCHANGED <<s3_current, view_vars, fenced_mutated_cur>>
        ELSE IF s3_current.gen >= w_gen[w] + 1 THEN
            \* 412 -> reconcile Committed (generation >= target): adopt, re-filter
-           \* (catalog.rs:759-768, 777-783)
+           \* (catalog.rs:764-773, 782-788)
            LET post_prot == s3_current.live \cup s3_current.anns \cup S3RetiredKeys
                             \cup RetiredKeys(w) \cup InflAll(w)
                filtered == w_gc_candidates[w] \ post_prot
@@ -1416,7 +1419,7 @@ GcConfirmCas(w) ==
            /\ GcFenced(w, filtered)
            /\ UNCHANGED <<s3_current, w_state, fenced_mutated_cur>>
        ELSE
-           \* 412 -> SameOwnerAdvanced below the target: adopt and retry the CAS (catalog.rs:784-791)
+           \* 412 -> SameOwnerAdvanced below the target: adopt and retry the CAS (catalog.rs:789-796)
            /\ AdoptView(w)
            /\ UNCHANGED <<s3_current, w_state, fenced_mutated_cur, w_gc_candidates, w_pc>>
     /\ UNCHANGED <<
@@ -1449,7 +1452,7 @@ GcDeleteCandidate(w, x) ==
 \* 8. Local Reader Pins, Read-Only Replica Polling, Grace Window, Reclamation
 \* ---------------------------------------------------------------------------
 
-\* Catalog::pin / pin_run_for_range hold an Arc<Manifest> (catalog.rs:571-600, 942-944)
+\* Catalog::pin / pin_run_for_range hold an Arc<Manifest> (catalog.rs:576-605, 947-949)
 ReaderPin(w) ==
     /\ w_state[w] = "active"
     /\ reader_pin_gen[w] = -1
@@ -1473,9 +1476,9 @@ ReaderUnpin(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* Catalog::refresh_from_s3_diff + install_view on a --read-only replica (catalog.rs:636-661,
+\* Catalog::refresh_from_s3_diff + install_view on a --read-only replica (catalog.rs:641-666,
 \* 439-538): removed runs AND annotation batches move into the replica's grace list; revoked
-\* run ids are refused by pin_run_for_range (catalog.rs:573-575).
+\* run ids are refused by pin_run_for_range (catalog.rs:578-580).
 ReplicaRefresh ==
     /\ replica_gen < s3_current.gen
     /\ replica_gen' = s3_current.gen

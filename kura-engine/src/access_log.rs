@@ -43,6 +43,7 @@ const LOGGED_FIELDS: &[(&str, &str)] = &[
     ("run_file", "run_id"),
     ("agent", "agent"),
     ("key", "annotation_key"),
+    ("after", "feed_position"),
 ];
 
 fn truncate(s: &str) -> String {

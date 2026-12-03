@@ -22,6 +22,7 @@ pub(crate) use crate::annotation_order::{
     effective_annotations, encode_annotations_zstd, load_all_annotations,
     stamped_annotation_batches,
 };
+use crate::changes::FeedTicket;
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
@@ -111,6 +112,9 @@ pub(crate) struct Manifest {
     /// even before physical object deletion completes.
     #[serde(default)]
     pub revoked_run_ids: Vec<String>,
+    /// Change-feed horizon (`changes.rs`): rows with arrival <= this have all committed. Only rises.
+    #[serde(default)]
+    pub feed_safe_ms: Option<i64>,
 }
 
 impl Manifest {
@@ -125,6 +129,7 @@ impl Manifest {
             annotation_runs: Vec::new(),
             recent_ops: VecDeque::new(),
             revoked_run_ids: Vec::new(),
+            feed_safe_ms: None,
         }
     }
 
@@ -1020,13 +1025,22 @@ impl Catalog {
     /// Automatically recovers from a stale local ETag when S3 still bears our `fence_nonce`,
     /// never un-fences a fenced writer, and never signals safe WAL deletion while `expected_etag`
     /// remains eligible for a delayed conditional PUT.
-    pub(crate) async fn publish_wal(
+    /// `feed` is settled while `publish_gate` is still held, so the next publish sees it done.
+    pub(crate) async fn publish_wal(&self, run_ref: RunRef, batch_id: Option<String>, digest_hex: String, mut feed: Option<&mut FeedTicket>) -> std::result::Result<WalPublishResult, WalPublishError> {
+        let mut gate = self.publish_gate.lock().await;
+        let res = self.publish_wal_locked(&mut gate, run_ref, batch_id, digest_hex, feed.as_deref_mut()).await;
+        if let Some(f) = feed { f.settle(&res); }
+        res
+    }
+
+    async fn publish_wal_locked(
         &self,
+        gate: &mut tokio::sync::MutexGuard<'_, PublisherState>,
         run_ref: RunRef,
         batch_id: Option<String>,
         digest_hex: String,
+        mut feed: Option<&mut FeedTicket>,
     ) -> std::result::Result<WalPublishResult, WalPublishError> {
-        let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
                 // A fenced writer must never issue S3 DELETEs (leave any unreferenced WAL to the
@@ -1058,6 +1072,8 @@ impl Catalog {
             let our_nonce = gate.manifest.fence_nonce.clone();
             let mut next = gate.manifest.clone();
             next.generation += 1;
+            let safe = feed.as_deref_mut().map_or(i64::MIN, FeedTicket::safe_point);
+            next.feed_safe_ms = Some(next.feed_safe_ms.map_or(safe, |p| p.max(safe)));
             let run_id = run_ref.id.clone();
             let receipt = CommitReceipt {
                 run_id: run_id.clone(),
@@ -1953,7 +1969,7 @@ mod tests {
         io.put_if_match("test/CURRENT", &etag, body).await.unwrap();
 
         let res = catalog
-            .publish_wal(run_lost, None, "d1".into())
+            .publish_wal(run_lost, None, "d1".into(), None)
             .await
             .unwrap_or_else(|_| panic!("expected reconcile to recover committed run"));
         assert!(res.used_uploaded_run);
@@ -1962,7 +1978,7 @@ mod tests {
 
         // Next publish succeeds cleanly using the reconciled ETag.
         let res2 = catalog
-            .publish_wal(dummy_run("run-next"), None, "d2".into())
+            .publish_wal(dummy_run("run-next"), None, "d2".into(), None)
             .await
             .unwrap_or_else(|_| panic!("subsequent publish should succeed"));
         assert!(res2.used_uploaded_run);
@@ -1976,7 +1992,7 @@ mod tests {
         io.put_if_match("test/CURRENT", &etag2, body2).await.unwrap();
 
         let err = catalog
-            .publish_wal(dummy_run("run-blocked"), None, "d3".into())
+            .publish_wal(dummy_run("run-blocked"), None, "d3".into(), None)
             .await;
         assert!(matches!(
             err,
@@ -2015,7 +2031,7 @@ mod tests {
         // Reconcile can acknowledge the proven durable commit, MUST fence A out, and MUST NOT
         // adopt Writer B's ETag/nonce so A's next write cannot succeed under B's fence!
         let res = catalog
-            .publish_wal(run_a, None, "da".into())
+            .publish_wal(run_a, None, "da".into(), None)
             .await
             .unwrap_or_else(|_| panic!("expected proven commit acknowledgment"));
         assert!(res.used_uploaded_run);
@@ -2025,7 +2041,7 @@ mod tests {
         );
 
         let err2 = catalog
-            .publish_wal(dummy_run("run-a-illegal"), None, "db".into())
+            .publish_wal(dummy_run("run-a-illegal"), None, "db".into(), None)
             .await;
         assert!(matches!(
             err2,
@@ -2063,7 +2079,7 @@ mod tests {
         // Next publish gets 412 against our stale local ETag, sees OUR fence_nonce on live CURRENT,
         // adopts the authoritative live ETag, and retries cleanly instead of wedging forever!
         let res = catalog
-            .publish_wal(dummy_run("run-fresh"), None, "df".into())
+            .publish_wal(dummy_run("run-fresh"), None, "df".into(), None)
             .await
             .unwrap_or_else(|_| panic!("writer should self-heal stale same-owner ETag"));
         assert!(res.used_uploaded_run);
@@ -2116,7 +2132,7 @@ mod tests {
             .await
             .unwrap();
         cat_a
-            .publish_wal(run_old.clone(), None, "d-old".into())
+            .publish_wal(run_old.clone(), None, "d-old".into(), None)
             .await
             .unwrap_or_else(|_| panic!("wal publish failed"));
 

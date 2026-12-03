@@ -539,7 +539,7 @@ pub(crate) async fn execute_fts_search_spans(
     })
 }
 
-fn span_to_complex_hit(s: &TraceSpan, snippet_needle: &str) -> SearchSpanHit {
+pub(crate) fn span_to_complex_hit(s: &TraceSpan, snippet_needle: &str) -> SearchSpanHit {
     if !snippet_needle.is_empty() {
         if let Some(hit) = span_to_search_hit(s, snippet_needle) {
             return hit;

@@ -64,6 +64,7 @@ const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
     ("POST", "/v1/spans/filter", 200, [U, F, A, A]),
     ("POST", "/v1/search", 200, [U, F, A, A]),
     ("GET", "/v1/tail", 200, [U, F, A, A]),
+    ("GET", "/v1/changes", 200, [U, F, A, A]),
     ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A]),
     ("GET", "/v1/search/spans", 200, [U, F, A, A]),
 ];

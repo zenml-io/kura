@@ -2,7 +2,7 @@
 //! HTTP (`POST /mcp`) and stdio (`kura --mcp-stdio --data-dir ./traces`).
 //!
 //! Exposes Kura's search, tree/trajectory pattern queries, session frustration queries,
-//! trace/thread inspection, trajectory diffing, annotations, and DuckDB view SQL directly to
+//! trace/thread inspection, trajectory diffing, annotations, the change feed, and DuckDB view SQL directly to
 //! coding agents and monitoring agents.
 
 use std::sync::Arc;
@@ -10,9 +10,11 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::changes::ChangesRequest;
 use crate::engine::Kura;
+use crate::paged_search::PagedSearchRequest;
 use crate::model::{
-    AggregateRequest, AnnotationInput, SearchRequest, SpanDetailWireOut, ThreadId,
+    AggregateRequest, AnnotationInput, SpanDetailWireOut, ThreadId,
     ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery,
 };
 
@@ -119,7 +121,15 @@ fn tool_definitions() -> Value {
                     "limit": { "type": "integer", "default": 20 },
                     "count": { "type": "string", "enum": ["exact", "bound", "none"], "default": "exact" },
                     "group_by": { "type": "string", "enum": ["agent", "status", "model", "provider", "tool_name", "span_type"] },
-                    "return": { "type": "string", "enum": ["spans", "traces"], "default": "spans" }
+                    "return": { "type": "string", "enum": ["spans", "traces"], "default": "spans" },
+                    "cursor": { "type": "string", "description": "next_cursor from the previous page; resend the same query with it to get the next page." },
+                    "sample": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Deterministic sample: the n matching traces with the lowest hash of (seed, trace_id); one hit per trace, same traces after compaction and restarts.",
+                        "properties": { "n": { "type": "integer", "minimum": 1 }, "seed": { "type": "integer", "minimum": 0 } },
+                        "required": ["n"]
+                    }
                 },
                 "required": ["q"]
             }
@@ -222,7 +232,8 @@ fn tool_definitions() -> Value {
                             "idle_for_ms": { "type": "integer" }
                         }
                     },
-                    "limit": { "type": "integer", "default": 25 }
+                    "limit": { "type": "integer", "default": 25 },
+                    "cursor": { "type": "string", "description": "next_cursor from the previous page of the same query." }
                 }
             }
         },
@@ -249,7 +260,8 @@ fn tool_definitions() -> Value {
                             "label": { "type": "string" }
                         }
                     },
-                    "limit": { "type": "integer", "default": 25 }
+                    "limit": { "type": "integer", "default": 25 },
+                    "cursor": { "type": "string", "description": "next_cursor from the previous page of the same query." }
                 }
             }
         },
@@ -310,6 +322,20 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "kura_changes",
+            "description": "Resumable change feed: committed spans after a position, oldest first, with full span content. Pass next_position back as `after` to continue without missing or repeating a span, across compaction and writer failover. settled_for_ms returns only traces with no new spans for that long (whole traces for importers).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "after": { "type": "string", "description": "next_position from the previous call; omit to start from the beginning." },
+                    "q": { "type": "string", "description": "Optional search filter (same grammar as kura_search)." },
+                    "limit": { "type": "integer", "default": 100, "maximum": 1000 },
+                    "settled_for_ms": { "type": "integer", "minimum": 0 }
+                }
+            }
+        },
+        {
             "name": "kura_duckdb_view_sql",
             "description": "Return ready-to-run DuckDB CREATE OR REPLACE VIEW statements for kura_spans, kura_traces, and kura_threads (plus kura_annotations backed by /v1/annotations.parquet when source=http) over the exact live Parquet-polyglot .krun files in CURRENT.",
             "inputSchema": {
@@ -348,9 +374,15 @@ async fn execute_tool(
     match name {
         "kura_stats" => serde_json::to_value(engine.stats().await).map_err(|e| ToolCallErr::Execution(e.to_string())),
         "kura_search" => {
-            let req: SearchRequest = serde_json::from_value(args)
+            let req: PagedSearchRequest = serde_json::from_value(args)
                 .map_err(|e| ToolCallErr::Execution(format!("invalid kura_search args: {e}")))?;
-            let resp = engine.search(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let resp = engine.search_paged(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
+        }
+        "kura_changes" => {
+            let req: ChangesRequest = serde_json::from_value(args)
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_changes args: {e}")))?;
+            let resp = engine.changes(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_aggregate" => {

@@ -12,8 +12,11 @@ pub mod auth;
 mod bloom;
 mod catalog;
 mod dedup;
+mod changes;
+mod cursor;
 mod disk_cache;
 mod engine;
+mod export;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzz_api;
@@ -25,6 +28,7 @@ mod local_store;
 pub mod mcp;
 mod metrics;
 mod model;
+mod paged_search;
 mod pagesize;
 mod par_decode;
 mod parquet_guard;
@@ -70,6 +74,7 @@ mod gdpr_delete_tests;
 mod grace_timer_tests;
 #[cfg(test)]
 mod ref_model;
+mod paging_tests;
 #[cfg(test)]
 mod step_pattern_engine_tests;
 #[cfg(test)]
@@ -81,6 +86,8 @@ mod storage_isolation_tests;
 #[cfg(test)]
 mod trace_align_tests;
 
+pub use changes::{ChangeRow, ChangesRequest, ChangesResponse};
+pub use cursor::SampleSpec;
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
     TailSubscription,
@@ -96,6 +103,8 @@ pub use model::{
     ThreadSummary, ToolCountRule, TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit,
     TracePatternQuery, TracePatternResponse, TraceSpan, TraceStepSummary,
 };
+pub use export::ExportPage;
+pub use paged_search::{PagedSearchRequest, PagedSearchResponse};
 pub use step_pattern::{AbsentRule, GapSpec, MatchedStep, StepElement, StepMatch, StepPattern};
 pub use store::S3Config;
 pub use trace_align::{AlignDivergence, AlignOp, TraceAlignment};

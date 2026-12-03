@@ -92,7 +92,7 @@ A two-model review of the first #8 re-sync found gaps in the drift guard, the CI
 
 ### Open follow-up: the GDPR reclaim deletes non-revoked runs early
 
-`Catalog::reclaim_revoked_immediately` (`catalog.rs:1649-1718`) deletes the delete's replaced keys **plus every key in the local retirement queue** (`catalog.rs:1650-1659`), skipping the replica grace window. So a GDPR delete also deletes ordinary compaction inputs and retention-expired runs that are still in grace. Two consequences:
+`Catalog::reclaim_revoked_immediately` (`catalog.rs:1665-1734`) deletes the delete's replaced keys **plus every key in the local retirement queue** (`catalog.rs:1666-1675`), skipping the replica grace window. So a GDPR delete also deletes ordinary compaction inputs and retention-expired runs that are still in grace. Two consequences:
 
 - *Stale writer, 10 states in the model:* A expires `w2` (retired, in grace, not revoked). A's GDPR delete of `w1` commits. B takes over. A has not noticed yet, runs its reclaim, and deletes `w2`, which is still in grace in B's `CURRENT`. A replica or B's own range reader on `w2` gets a 404. This fails `FencedWriterNeverMutatesOrDeletesLive` if non-revoked keys are checked against the in-grace clause.
 - *Owner, seen in DST:* seed 3, step 35: a lagging replica's live run that was never revoked vanished during a GDPR delete.

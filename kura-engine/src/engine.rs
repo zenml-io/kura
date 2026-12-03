@@ -22,22 +22,21 @@ use crate::catalog::{
 use crate::metrics::Metrics;
 use crate::model::{
     AgentCount, AggregateRequest, AggregateResponse, Annotation, AnnotationInput,
-    AnnotationReceipt, CommitReceipt, DeleteReport, DeleteRequest, ExportFormat, ExportRequest,
-    GcReport, KuraError, MetadataFilter, MetadataRow, Result, RetentionReport, RetentionRequest,
-    SearchCountMode, SearchRequest, SearchResponse, SearchReturnMode, SearchSpansResponse, Span,
-    SpanBatch, SpanDetailWireOut, TailGapEvent, TailSpanEvent, ThreadId, ThreadPatternQuery,
+    AnnotationReceipt, CommitReceipt, DeleteReport, DeleteRequest, GcReport, KuraError,
+    MetadataFilter, MetadataRow, Result, RetentionReport, RetentionRequest, SearchRequest,
+    SearchResponse, SearchSpansResponse, Span, SpanBatch, TailGapEvent, TailSpanEvent, ThreadId,
+    ThreadPatternQuery,
     ThreadPatternResponse, ThreadSummary, TraceDiffRequest, TraceDiffResponse, TraceId,
     TracePatternQuery, TracePatternResponse, TraceSpan,
 };
-use crate::pagesize::PageLayout;
 use crate::query::{
-    eval_tail_run, execute_complex_search, execute_complex_search_with_max_limit,
+    eval_tail_run, execute_complex_search,
     execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
     execute_list_threads, execute_thread_detail_query, execute_thread_query,
     execute_trace_detail_query, execute_trace_query,
 };
 use crate::run::{
-    admit_built_run_to_cache, build_run, encode_spans_parquet, load_cols, load_routes,
+    admit_built_run_to_cache, build_run, load_cols, load_routes,
     read_all_run_spans_uncached, RunKind, RunRef,
 };
 use crate::search::parse_query;
@@ -461,8 +460,8 @@ async fn refresh_replica_and_notify(
 }
 
 pub struct Kura {
-    io: Arc<RunIo>,
-    catalog: Arc<Catalog>,
+    pub(crate) io: Arc<RunIo>,
+    pub(crate) catalog: Arc<Catalog>,
     metrics: Arc<Metrics>,
     in_flight_uploads: Arc<std::sync::Mutex<HashSet<String>>>,
     active_writes: Arc<AtomicUsize>,
@@ -477,7 +476,8 @@ pub struct Kura {
     tail_shutdown_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
-    cfg: Config,
+    feed: Arc<crate::changes::FeedStamper>,
+    pub(crate) cfg: Config,
 }
 
 impl Drop for Kura {
@@ -726,6 +726,7 @@ impl Kura {
             tail_shutdown_tx,
             shutdown_tx,
             shutdown,
+            feed: Arc::default(),
             cfg,
         }
     }
@@ -775,7 +776,7 @@ impl Kura {
 
     /// Guard a read query with `query_sem` (`429 Too Many Requests` when saturated) and
     /// `query_timeout_secs` (`504 Gateway Timeout` on runaway scans).
-    async fn run_guarded_query<T, F>(&self, fut: F) -> Result<T>
+    pub(crate) async fn run_guarded_query<T, F>(&self, fut: F) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>>,
     {
@@ -937,14 +938,14 @@ impl Kura {
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
-        let spans = batch.spans;
+        let (spans, feed) = (batch.spans, self.feed.clone());
         let explicit_batch_id = batch.batch_id;
 
         tokio::spawn(async move {
             let _write_guard = write_guard;
             let _permit = permit;
             // Stream-hash canonical spans on spawn_blocking (zero giant intermediate buffer).
-            let (spans, digest_hex) = tokio::task::spawn_blocking(move || {
+            let (mut spans, digest_hex) = tokio::task::spawn_blocking(move || {
                 let digest = batch_digest_hex(&spans)?;
                 Ok::<_, KuraError>((spans, digest))
             })
@@ -959,7 +960,7 @@ impl Kura {
             if let Some(existing) = catalog.check_receipt(&effective_batch_id, &digest_hex)? {
                 return Ok(existing);
             }
-
+            let mut feed_ticket = feed.stamp(&catalog, &mut spans);
             let io_for_key = io.clone();
             let built = tokio::task::spawn_blocking(move || {
                 build_run(
@@ -990,7 +991,7 @@ impl Kura {
 
             // 2. Atomically publish into CURRENT via If-Match CAS & install new ArcSwap view.
             let res = catalog
-                .publish_wal(built.run_ref.clone(), Some(effective_batch_id), digest_hex)
+                .publish_wal(built.run_ref.clone(), Some(effective_batch_id), digest_hex, Some(&mut feed_ticket))
                 .await;
             let outcome = match res {
                 Ok(WalPublishResult {
@@ -1957,98 +1958,6 @@ impl Kura {
         ))
     }
 
-    /// Wave 5B: Export matching traces as an eval dataset (`jsonl` or `parquet`, `POST /v1/export`).
-    /// Both formats use canonical ULID string IDs and enforce bounded span and byte ceilings.
-    pub async fn export_dataset(&self, req: &ExportRequest) -> Result<(Vec<u8>, &'static str)> {
-        self.run_guarded_query(async {
-        const MAX_EXPORT_SPANS: usize = 50_000;
-        const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
-        let limit = req.limit.clamp(1, 2_000);
-        let snap = self.catalog.pin();
-        let mut trace_ids: Vec<TraceId> = Vec::new();
-        let mut seen = HashSet::new();
-
-        for raw in &req.trace_ids {
-            let tid = TraceId::parse(raw)?;
-            if seen.insert(tid) {
-                trace_ids.push(tid);
-            }
-        }
-        if let Some(ref q) = req.q {
-            if !q.trim().is_empty() {
-                let sreq = SearchRequest {
-                    q: q.clone(),
-                    limit,
-                    count: SearchCountMode::None,
-                    group_by: None,
-                    return_mode: SearchReturnMode::Traces,
-                };
-                let sresp =
-                    execute_complex_search_with_max_limit(&self.io, &snap, &sreq, 2_000).await?;
-                for hit in sresp.hits {
-                    if let Ok(tid) = TraceId::parse(&hit.trace_id) {
-                        if seen.insert(tid) {
-                            trace_ids.push(tid);
-                        }
-                    }
-                }
-            }
-        }
-        trace_ids.truncate(limit);
-
-        let mut spans: Vec<Span> = Vec::new();
-        let mut approx_bytes = 0usize;
-        for tid in trace_ids {
-            let tr_spans = execute_trace_detail_query(&self.io, &snap, tid).await?;
-            for s in tr_spans {
-                approx_bytes += 256
-                    + s.prompt.as_ref().map_or(0, String::len)
-                    + s.completion.as_ref().map_or(0, String::len)
-                    + s.tool_io_text.as_ref().map_or(0, String::len)
-                    + s.attributes_json.len();
-                if spans.len() >= MAX_EXPORT_SPANS || approx_bytes > MAX_EXPORT_BYTES {
-                    return Err(KuraError::InvalidInput(format!(
-                        "export exceeded safety ceiling ({MAX_EXPORT_SPANS} spans / {} MiB); lower limit or narrow query",
-                        MAX_EXPORT_BYTES / (1024 * 1024)
-                    )));
-                }
-                spans.push(s);
-            }
-        }
-        spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
-
-        match req.format {
-            ExportFormat::Jsonl => {
-                let mut buf = Vec::new();
-                for s in spans {
-                    let wire = SpanDetailWireOut::from(s);
-                    let line = serde_json::to_vec(&wire)
-                        .map_err(|e| KuraError::Internal(format!("export jsonl encode: {e}")))?;
-                    if buf.len() + line.len() + 1 > MAX_EXPORT_BYTES {
-                        return Err(KuraError::InvalidInput(format!(
-                            "JSONL export exceeded {} MiB ceiling; lower limit or narrow query",
-                            MAX_EXPORT_BYTES / (1024 * 1024)
-                        )));
-                    }
-                    buf.extend_from_slice(&line);
-                    buf.push(b'\n');
-                }
-                Ok((buf, "application/x-ndjson"))
-            }
-            ExportFormat::Parquet => {
-                let zstd_level = self.cfg.compact_zstd_level;
-                let buf = tokio::task::spawn_blocking(move || {
-                    encode_spans_parquet(&spans, zstd_level, PageLayout::LARGE)
-                })
-                .await
-                .map_err(|e| KuraError::Internal(format!("export parquet join: {e}")))??;
-                Ok((buf, "application/vnd.apache.parquet"))
-            }
-        }
-        })
-        .await
-    }
-
     /// Snapshot live runs for external SQL engines (DuckDB, Polars, Athena) so they read the
     /// exact `CURRENT` manifest set without double-counting during compaction.
     pub fn live_runs_info(&self) -> LiveRunsResponse {
@@ -2972,7 +2881,7 @@ fn resolve_nested_json<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SpanId;
+    use crate::model::{SearchCountMode, SearchReturnMode, SpanId};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_span(tid: u128, sid: u128, thread: &str, turn: i32, agent: &str, status: &str, start_ms: i64, prompt: &str) -> Span {
@@ -3916,7 +3825,7 @@ mod tests {
             .unwrap();
         engine
             .catalog
-            .publish_wal(legacy_ref, None, "legacy-digest".into())
+            .publish_wal(legacy_ref, None, "legacy-digest".into(), None)
             .await
             .unwrap_or_else(|_| panic!("publish legacy v1 run"));
 
@@ -4670,6 +4579,7 @@ mod tests {
             annotation_runs: Vec::new(),
             recent_ops: std::collections::VecDeque::new(),
             revoked_run_ids: Vec::new(),
+            feed_safe_ms: None,
         };
         leg_io
             .put_if_absent(
@@ -5016,6 +4926,7 @@ mod tests {
                 trace_ids: Vec::new(),
                 format: ExportFormat::Parquet,
                 limit: 10,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -5028,6 +4939,7 @@ mod tests {
                 trace_ids: Vec::new(),
                 format: ExportFormat::Jsonl,
                 limit: 10,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -5083,11 +4995,11 @@ mod tests {
         .await
         .is_none());
 
-        // tools/list returns all 10 tools
+        // tools/list returns all 11 tools
         let list = handle_rpc_value(&engine, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         // tools/call -> kura_annotate -> kura_search with score filter -> kura_get_trace!
         let ann = handle_rpc_value(
@@ -5264,6 +5176,7 @@ mod tests {
                 trace_ids: vec![real_tid.to_ulid_string()],
                 format: ExportFormat::Jsonl,
                 limit: 10,
+                ..Default::default()
             })
             .await
             .unwrap();
