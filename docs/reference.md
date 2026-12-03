@@ -1,0 +1,191 @@
+# Reference
+
+This page lists Kura's exact CLI options, HTTP endpoints, search query grammar, Parquet column schema, and MCP tools.
+
+## CLI flags and environment variables
+
+Run `kura --help` to inspect the installed binary's options.
+
+| Flag | Environment variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--listen <ADDR>` | — | `127.0.0.1:18095` | HTTP bind address (`host:port`). |
+| `--data-dir <PATH>` | `KURA_DATA_DIR` | unset | Local single-process storage directory (disables S3). |
+| `--s3-endpoint <URL>` | `KURA_S3_ENDPOINT` | `http://127.0.0.1:19000` | S3-compatible endpoint URL. |
+| `--s3-bucket <NAME>` | `KURA_S3_BUCKET` | `kura-engine` | Target S3 bucket name. |
+| `--s3-region <REGION>` | `KURA_S3_REGION` | `us-east-1` | AWS/S3 region. |
+| `--s3-access-key <KEY>` | `KURA_S3_ACCESS_KEY` | `kuraadmin` | S3 access key ID. |
+| `--s3-secret-key <SECRET>` | `KURA_S3_SECRET_KEY` | `kurabenchpassword` | S3 secret access key. |
+| `--s3-prefix <PREFIX>` | `KURA_S3_PREFIX` | `kura` | Key prefix inside the bucket (`<prefix>/CURRENT`, `<prefix>/runs/`, `<prefix>/annotations/`). |
+| `--s3-max-retries <N>` | — | `2` | S3 retry attempts on transient errors. |
+| `--cache-mb <MB>` | — | `512` | In-memory byte-range and sidecar cache budget in MiB. |
+| `--disk-cache-dir <PATH>` | `KURA_DISK_CACHE_DIR` | unset | Optional NVMe persistent cache directory (S3 mode only). |
+| `--disk-cache-mb <MB>` | — | `2048` | Maximum NVMe cache size in MiB. |
+| `--read-only` | — | `false` | Open without fencing or locking; reject write APIs with `405`. |
+| `--replica-poll-ms <MS>` | — | `2000` | Interval for `--read-only` replicas to poll `CURRENT` ETag (minimum effective `100` ms). |
+| `--mcp-stdio` | — | `false` | Serve MCP JSON-RPC 2.0 on stdin/stdout instead of HTTP. |
+| `--admin-token <TOKEN>` | `KURA_ADMIN_TOKEN` | unset | Bearer token required on admin, aggregate, annotation, export, tail, and MCP write routes. |
+| `--wal-zstd-level <N>` | — | `3` | Zstd compression level for ingested WAL `.krun` files. |
+| `--compact-zstd-level <N>` | — | `6` | Zstd compression level for compacted `.krun` files. |
+| `--compact-batch-max-rows <N>` | — | `55000` | Maximum rows merged per background compaction step. |
+| `--auto-compact-wal-runs <N>` | — | `32` | Trigger compaction when WAL run count reaches `N` (`0` disables background compaction). |
+| `--auto-compact-wal-rows <N>` | — | `48000` | Trigger compaction when total WAL rows reach `N`. |
+| `--retention-days <DAYS>` | — | unset | Age threshold in days for automatic retention expiry. |
+| `--retention-keep-errors` | — | `false` | Keep traces with `error` or `timeout` spans during retention. |
+| `--retention-keep-annotated` | — | `false` | Keep traces or threads with annotations during retention. |
+| `--orphan-gc-grace-secs <S>` | — | `3600` | Minimum age in seconds before unreferenced `.krun` or `.kannot` objects are deleted. |
+| `--retired-deletion-grace-secs <S>` | — | `30` | Delay in seconds before deleting retired runs after local pins drain. |
+| `--max-concurrent-ingests <N>` | — | `16` | Maximum concurrent ingest requests. |
+| `--max-concurrent-queries <N>` | `KURA_MAX_CONCURRENT_QUERIES` | `8` | Maximum concurrent heavy read queries (`1..=1024`; excess returns `429`). |
+| `--query-timeout-secs <S>` | `KURA_QUERY_TIMEOUT_SECS` | `30` | Per-query deadline in seconds (`1..=3600`; timeout returns `504`). |
+
+## HTTP endpoints
+
+"Admin auth" means `Authorization: Bearer <token>` is required whenever `--admin-token` is set or `--listen` is bound to a non-loopback address.
+
+### Ingest
+
+| Method & Path | Admin auth | Description |
+| :--- | :---: | :--- |
+| `POST /v1/traces` | No | Ingest OTLP/protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`). Supports `Content-Encoding: gzip` and `zstd`. Max 256 MiB decompressed. |
+| `POST /v1/ingest` | No | Ingest canonical JSON `{ "batch_id"?, "spans": [...] }`. Supports `gzip` and `zstd`. Max 256 MiB decompressed. |
+
+### Query, search, and analytics
+
+| Method & Path | Admin auth | Description |
+| :--- | :---: | :--- |
+| `POST /v1/search` | No | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. |
+| `POST /v1/aggregate` | Yes | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
+| `POST /v1/traces/query` | No | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
+| `POST /v1/threads/query` | No | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
+| `POST /v1/traces/diff` | No | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "..." }`. |
+| `GET /v1/threads` | No | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
+| `GET /v1/traces/{trace_id}` | No | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
+| `GET /v1/threads/{thread_id}` | No | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
+| `POST /v1/spans/filter` | No | Top-K narrow metadata filter. Body: `{ agent, status, window_start_ms, window_end_ms, top_k }`. |
+| `GET /v1/search/count-by-agent` | No | Legacy substring count grouped by agent (`?q=...`). |
+| `GET /v1/search/spans` | No | Legacy substring search with snippets (`?q=...&limit=50`). |
+| `GET /v1/tail` | Yes | Live Server-Sent Events stream of newly committed spans matching `?q=...`. Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
+
+### Annotations, export, DuckDB, and MCP
+
+| Method & Path | Admin auth | Description |
+| :--- | :---: | :--- |
+| `GET /v1/annotations` | Yes | List effective live annotations. Optional filters: `trace_id`, `thread_id`, `key`. |
+| `POST /v1/annotations` | Yes | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
+| `GET /v1/annotations.parquet` | Yes | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
+| `POST /v1/export` | Yes | Export matching traces (`{ q?, trace_ids?, format?, limit? }`) as `"jsonl"` (default) or `"parquet"`. Caps: 2,000 traces, 50,000 spans, 64 MiB. |
+| `GET /v1/duckdb/view.sql` | No | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. |
+| `GET /v1/runs` | No | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
+| `GET /v1/runs/{id}.parquet` | No | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
+| `POST /mcp` | Writes only | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Admin auth is required for `kura_annotate`. |
+
+### Admin, UI, and observability
+
+| Method & Path | Admin auth | Description |
+| :--- | :---: | :--- |
+| `POST /v1/compact` | Yes | Compact all live WAL runs and annotation batches. |
+| `POST /v1/admin/gc` | Yes | Run configured retention expiry and fenced orphan GC. |
+| `POST /v1/admin/retention` | Yes | Run content-aware retention (`{ retention_days, keep_errors?, keep_annotated? }`). |
+| `POST /v1/admin/delete` | Yes | Targeted GDPR/PII erasure (`{ thread_id?, trace_id?, attr_path?, attr_value? }` with `AND` semantics). |
+| `GET /` | No | Built-in zero-dependency trace explorer web UI. |
+| `GET /v1/healthz` | No | Liveness check (`200 OK`). |
+| `GET /v1/readyz` | No | Readiness check (`200 OK` if active, `503` if fenced out). |
+| `GET /v1/stats` | No | Live engine generation, run counts, storage bytes, and cache metrics. |
+| `GET /metrics` | No | Prometheus text exposition metrics (`0.0.4`). |
+
+### Common HTTP error codes
+
+| Status | Meaning |
+| :--- | :--- |
+| `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, or field length violation. |
+| `401 Unauthorized` | Missing or invalid `--admin-token` bearer token. |
+| `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica. |
+| `409 Conflict` | Manifest CAS conflict on a non-ingest operation. |
+| `412 Precondition Failed` | `If-Match` ETag mismatch on `/v1/annotations.parquet` (retry read). |
+| `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |
+| `503 Service Unavailable` | Storage unavailable, fenced out (`/v1/readyz`), ingest failover retry, or `/v1/tail` subscriber cap reached. |
+| `504 Gateway Timeout` | Query exceeded `--query-timeout-secs`. |
+
+## Search query grammar
+
+Used by `POST /v1/search`, `POST /v1/aggregate` (`q`), `POST /v1/export` (`q`), `GET /v1/tail?q=...`, and MCP `kura_search`.
+
+- **Limits:** Maximum query length `8192` bytes; maximum parenthesis or `NOT` nesting depth `64`. Empty or whitespace-only `q` matches all spans.
+- **Operators and precedence (lowest to highest):** `OR`, then `AND` (or whitespace between adjacent terms), then unary `NOT` or `-`, then parentheses `(...)`. Boolean keywords `AND`, `OR`, and `NOT` must be uppercase.
+- **Matching rules:** All text and metadata string matches are case-insensitive.
+  - Bare ASCII word or compound identifier (`rate_limit_exceeded`, `claude-sonnet-4-6`, 3–64 bytes) uses exact FST lookup.
+  - `"quoted phrase"` supports `\"` and `\\` escapes and performs exact case-insensitive substring verification against Parquet text.
+  - `prefix*` scans FST prefixes (1–64 bytes of `[A-Za-z0-9_\-.]`).
+  - `*infix*` scans FST substrings (minimum 3 characters inside `*...*`).
+
+| Syntax | Target | Example |
+| :--- | :--- | :--- |
+| `<term>` / `"phrase"` | `prompt`, `completion`, and `tool_io_text` | `"connection reset"` |
+| `prompt:<expr>` | `prompt` column only | `prompt:"summarize this"` |
+| `completion:<expr>` | `completion` column only | `completion:"cannot help"` |
+| `tool:<expr>` | `tool_io_text` column only | `tool:rate_limit*` |
+| `error:<expr>` | Shorthand for `status:error AND <expr>` | `error:timeout` |
+| `agent:<val>` | Exact `agent` match | `agent:code-reviewer` |
+| `status:<val>` | Exact `status` match | `status:timeout` |
+| `model:<val>` | Exact `model` match | `model:claude-sonnet-4-6` |
+| `provider:<val>` | Exact `provider` match | `provider:anthropic` |
+| `tool_name:<val>` | Exact `tool_name` match | `tool_name:github_pr_diff` |
+| `span_type:<val>` | Exact `span_type` match | `span_type:tool` |
+| `name:<val>` | Exact span `name` match | `name:agent.run` |
+| `duration:<cmp><dur>` | `end_time_ms - start_time_ms` (`ms`, `s`, `m`, `h`, `d`; bare = `ms`) | `duration:>30s` |
+| `start:<cmp><ts>` | `start_time_ms` (`now`, `now-<dur>`, or epoch ms) | `start:>now-24h` |
+| `tokens:<cmp><n>` | `input_tokens + output_tokens` | `tokens:>=8000` |
+| `input_tokens:<cmp><n>` | `input_tokens` | `input_tokens:>4000` |
+| `output_tokens:<cmp><n>` | `output_tokens` | `output_tokens:<50` |
+| `cost:<cmp><usd>` | `cost_usd` (`f64`) | `cost:>0.05` |
+| `attr.<path>:<val>` | Lowercased JSON leaf in `attributes_json` | `attr.customer.tier:enterprise` |
+| `score.<key>:<cmp><f64>` | Effective annotation score (span → trace → thread precedence) | `score.correctness:<0.5` |
+| `label:<val>` | Any effective annotation label | `label:flagged` |
+| `label.<key>:<val>` | Key-scoped effective annotation label (supports colon keys) | `label.swarm:user_frustrated:yes` |
+| `has:annotation` | Any span, trace, or thread with at least one annotation (also `has:annotations`, `has:score`) | `has:annotation` |
+
+Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`).
+
+## Parquet span schema
+
+Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
+
+| # | Column | Arrow / Parquet type | Nullable | Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| 1 | `trace_id` | `Utf8` | No | 26-character ULID string. |
+| 2 | `span_id` | `Utf8` | No | 26-character ULID string. |
+| 3 | `parent_span_id` | `Utf8` | Yes | `null` for root spans. |
+| 4 | `thread_id` | `Utf8` | No | Conversation identifier (max 256 bytes). |
+| 5 | `turn_index` | `Int32` | No | Zero-based conversation turn number. |
+| 6 | `agent` | `Utf8` | No | Agent name (max 128 bytes). |
+| 7 | `name` | `Utf8` | No | Span operation name (max 256 bytes). |
+| 8 | `span_type` | `Utf8` | No | Lowercased type (`agent`, `llm`, `tool`, etc.; max 64 bytes). |
+| 9 | `status` | `Utf8` | No | Status string (`ok`, `error`, `timeout`, etc.; max 64 bytes). |
+| 10 | `model` | `Utf8` | Yes | Model identifier. |
+| 11 | `provider` | `Utf8` | Yes | Model provider or service name. |
+| 12 | `tool_name` | `Utf8` | Yes | Tool name for tool spans. |
+| 13 | `start_time_ms` | `Int64` | No | Span start timestamp in epoch milliseconds. |
+| 14 | `end_time_ms` | `Int64` | No | Span end timestamp in epoch milliseconds. |
+| 15 | `arrival_time_ms` | `Int64` | No | Server arrival timestamp in epoch milliseconds (used by retention). |
+| 16 | `input_tokens` | `Int32` | No | Input / prompt token count. |
+| 17 | `output_tokens` | `Int32` | No | Output / completion token count. |
+| 18 | `cost_usd` | `Float64` | No | Estimated span cost in USD. |
+| 19 | `prompt` | `LargeUtf8` | Yes | Input prompt text (indexed by FTS). |
+| 20 | `completion` | `LargeUtf8` | Yes | Model completion text (indexed by FTS). |
+| 21 | `tool_io_text` | `LargeUtf8` | Yes | Tool arguments, outputs, and exception text (indexed by FTS). |
+| 22 | `attributes_json` | `LargeUtf8` | No | JSON object of remaining span attributes and non-GenAI `_events`. |
+
+## MCP tools summary
+
+All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+
+- `kura_stats` (`{}`)
+- `kura_search` (`{ q, limit?, count?, group_by?, return? }`)
+- `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`)
+- `kura_query_traces` (`TracePatternQuery`, `limit` default `25`)
+- `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`)
+- `kura_get_trace` (`{ trace_id }`)
+- `kura_get_thread` (`{ thread_id }`)
+- `kura_diff_traces` (`{ trace_a, trace_b }`)
+- `kura_annotate` (`{ trace_id?, span_id?, thread_id?, key, score?, label?, comment?, source?, idempotency_key? }`)
+- `kura_duckdb_view_sql` (`{ source?, base_url?, view? }`)

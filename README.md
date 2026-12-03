@@ -90,7 +90,16 @@ flowchart LR
 
 - **Known scaling limit:** every commit rewrites the whole `CURRENT` manifest, which carries per-run Bloom filters (~10–25 KB per compacted run), so commit cost grows linearly with retained data: ~66 ms locally at 1,200 runs / 12.6 MB. That is comfortable to tens of millions of retained spans per `--s3-prefix`; see [docs/MANIFEST_SCALING.md](docs/MANIFEST_SCALING.md) for measurements and mitigation options.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, HTTP/Rust API contract, and design trade-offs.
+See [docs/README.md](docs/README.md) for the full user documentation, or jump straight to:
+
+- [Quickstart tutorial](docs/quickstart.md) — build, run locally, ingest OTLP traces, search, and roll up metrics in 5 minutes.
+- [Send traces to Kura](docs/instrumentation.md) — OpenTelemetry SDK setup, GenAI/OpenInference attribute mapping, multi-turn threads, and JSON ingest.
+- [Query, analyze, and export](docs/querying.md) — `POST /v1/search`, `POST /v1/aggregate`, trajectory pattern queries, SSE `/v1/tail`, annotations, exports, and DuckDB views.
+- [Connect coding agents over MCP](docs/mcp.md) — Claude Code, Cursor, Codex (`--mcp-stdio`), and HTTP `POST /mcp`.
+- [Operate Kura in production](docs/operations.md) — S3 deployment, `--read-only` replicas, NVMe cache, `--admin-token`, retention, GDPR delete, and `/metrics`.
+- [CLI, HTTP API, and schema reference](docs/reference.md) — exact flags, endpoints, search grammar, and 22-column Parquet schema.
+- **Agent skills ([`skills/kura-setup`](skills/kura-setup/SKILL.md), [`skills/kura-debug`](skills/kura-debug/SKILL.md))** — installable skills (`npx skills add zenml-io/kura`) for onboarding agents to Kura and debugging traces via MCP/HTTP.
+- [Architecture](docs/ARCHITECTURE.md), [Formal verification](docs/FORMAL_VERIFICATION.md), and [Manifest scaling](docs/MANIFEST_SCALING.md) — internal storage layout, TLA+ protocol proofs, and measured `CURRENT` scaling limits.
 
 ---
 

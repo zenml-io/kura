@@ -1,0 +1,273 @@
+# Query, analyze, and export traces
+
+Kura gives you six ways to read stored traces, depending on the question you are answering:
+
+- `POST /v1/search` for keyword, phrase, metadata, JSON attribute, and annotation search.
+- `POST /v1/aggregate` for fast sidecar-only counts, error rates, latency percentiles, costs, and score averages.
+- `POST /v1/traces/query`, `POST /v1/threads/query`, and `POST /v1/traces/diff` for agent failure patterns and trajectory comparisons.
+- `GET /v1/traces/{trace_id}` and `GET /v1/threads/{thread_id}` for streaming full span payloads.
+- `GET /v1/tail` for watching newly committed spans live over Server-Sent Events (SSE).
+- `GET /v1/duckdb/view.sql` and `POST /v1/export` for ad-hoc SQL and eval dataset exports.
+
+> **Auth note:** If you pass `--admin-token` or bind `--listen` to a non-loopback address, include `Authorization: Bearer <token>` on `/v1/aggregate`, `/v1/tail`, `/v1/annotations`, `/v1/annotations.parquet`, and `/v1/export`.
+
+## Search spans and traces
+
+`POST /v1/search` combines full-text search, metadata comparisons, JSON attribute filters, and evaluator scores in one query string `q`.
+
+```bash
+curl -s http://127.0.0.1:18095/v1/search \
+  -H 'content-type: application/json' \
+  -d '{
+    "q": "completion:\"I cannot help with that\" AND model:claude-sonnet-4-6 AND duration:>2s AND attr.customer.tier:enterprise",
+    "limit": 20,
+    "count": "exact",
+    "group_by": "agent",
+    "return": "spans"
+  }'
+```
+
+Key query patterns:
+
+- **Boolean operators:** Use uppercase `AND`, `OR`, and `NOT` (or `-term`), plus parentheses `(...)`. Adjacent terms imply `AND`.
+- **Text scopes:** Narrow text search to one column with `prompt:`, `completion:`, or `tool:`. Use `error:<term>` as shorthand for `status:error AND <term>`.
+- **Exact phrases and wildcards:** Wrap multi-word phrases in double quotes (`"rate limit exceeded"`). Use `prefix*` for prefix scans and `*infix*` for substring scans (minimum 3 characters inside `*...*`). Compound identifiers such as `rate_limit_exceeded` and `claude-sonnet-4-6` match directly from the index.
+- **Metadata filters:** Filter exact strings with `agent:`, `status:`, `model:`, `provider:`, `tool_name:`, `span_type:`, and `name:`. Compare numbers with `>`, `>=`, `<`, `<=`, or `=` on `duration:` (`ms`, `s`, `m`, `h`, `d`), `start:` (`now-24h` or epoch ms), `tokens:`, `input_tokens:`, `output_tokens:`, and `cost:`.
+- **JSON attributes:** Filter any leaf value inside `attributes_json` with `attr.<path>:<value>`, such as `attr.customer.tier:enterprise`.
+- **Evaluator annotations:** Filter by score (`score.correctness:<0.5`), any label (`label:flagged`), a key-scoped label (`label.swarm:user_frustrated:yes`), or presence (`has:annotation`).
+
+Set `"return": "traces"` to deduplicate hits by trace ID. Set `"count": "bound"` or `"none"` when you only need top hits and want to skip exact full-corpus counting.
+
+See [the search grammar reference](reference.md#search-query-grammar) for every operator and edge case.
+
+## Compute sidecar rollups with `/v1/aggregate`
+
+`POST /v1/aggregate` computes counts, error rates, p50/p95/p99 latency, token totals, cost totals, and average annotation scores without reading Parquet payloads.
+
+Roll up traces into 1-hour buckets grouped by model and customer tier, including average `correctness` scores:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/aggregate \
+  -H 'content-type: application/json' \
+  -d '{
+    "q": "start:>now-24h",
+    "grain": "traces",
+    "bucket": "1h",
+    "group_by": ["model", "attr.customer.tier"],
+    "score_keys": ["correctness"],
+    "sort_by": "bucket_start_ms",
+    "limit": 100
+  }'
+```
+
+Choose the `grain` that matches your question:
+
+- `"spans"` rolls up individual spans.
+- `"traces"` rolls up whole traces. If `q` matches any span in a trace, Kura rolls up every span in that trace and assigns it to the time bucket of the trace's earliest span.
+- `"threads"` rolls up whole multi-turn threads in the same way, so thread cost and latency stay identical before and after compaction.
+
+Supported `group_by` dimensions (up to 4): `agent`, `model`, `provider`, `tool_name`, `status`, `span_type`, `name`, `attr.<path>`, and `label.<key>`. Missing values appear as `"(none)"`. Supported `sort_by` values: `count`, `error_rate`, `p95_duration_ms`, `sum_cost_usd`, `sum_tokens`, and `bucket_start_ms`.
+
+## Find agent failure patterns
+
+Agent failures rarely show up as a single HTTP 500. Kura's trajectory endpoints scan row-aligned sidecars (`KRCL2`) to detect structural problems with zero Parquet reads.
+
+### Hidden child failures under an `ok` root
+
+Find traces where the top-level agent returned `ok`, yet a child tool span failed:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{
+    "root": { "status": "ok" },
+    "any_child": { "span_type": "tool", "status": "error" },
+    "limit": 25
+  }'
+```
+
+### Tool retry loops, stuck agents, and expensive runs
+
+Detect traces where the agent called the same tool with identical arguments at least 3 times in a row, or kept growing prompt tokens without finishing `ok`, or exceeded `$0.50`:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{
+    "min_repeat_tool_loop": 3,
+    "stuck_agent": { "min_growing_steps": 4, "require_no_final_ok": true },
+    "min_total_cost_usd": 0.50
+  }'
+```
+
+### Step ordering violations
+
+Find traces where the agent called `submit_order` without calling `verify_cart` first (`must_precede: false` returns violations):
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{
+    "ordering": {
+      "first": { "tool_name": "verify_cart" },
+      "second": { "tool_name": "submit_order" },
+      "must_precede": false
+    }
+  }'
+```
+
+### In-flight or stalled traces
+
+Find open traces that already have child spans, still have no root span, and have been idle for at least 10 minutes (`600000` ms):
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{ "open": { "idle_for_ms": 600000 } }'
+```
+
+### Frustrated multi-turn threads
+
+Find conversations where a user repeated the same prompt at least twice, or where the session ended right after an error:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/threads/query \
+  -H 'content-type: application/json' \
+  -d '{ "min_repeated_prompts": 2, "ended_after_error": true }'
+```
+
+### Diff two trace trajectories
+
+Compare a passing trace and a failing trace step by step to pinpoint the first step where tool calls, statuses, or arguments diverged, along with latency, token, and cost deltas:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/diff \
+  -H 'content-type: application/json' \
+  -d '{ "trace_a": "<good_trace_id>", "trace_b": "<bad_trace_id>" }'
+```
+
+## Fetch a full trace or thread
+
+Stream all spans in one trace or thread as newline-delimited JSON (NDJSON). Both endpoints accept either a 26-character ULID or a 32-character hex OpenTelemetry trace ID. Pass `?detail=true` to include all 22 columns (tokens, cost, model, provider, tool name, and `attributes_json`).
+
+```bash
+curl -s "http://127.0.0.1:18095/v1/traces/<trace_id>?detail=true"
+curl -s "http://127.0.0.1:18095/v1/threads/thread-pr-review-482?detail=true"
+```
+
+List recent threads without reading Parquet payloads:
+
+```bash
+curl -s "http://127.0.0.1:18095/v1/threads?limit=25&agent=code-reviewer"
+```
+
+## Watch live spans with SSE tailing
+
+Subscribe to `GET /v1/tail` with any `POST /v1/search` query expression to stream matching spans as they commit:
+
+```bash
+curl -N "http://127.0.0.1:18095/v1/tail?q=status:error%20OR%20duration:>10s"
+```
+
+Kura emits two Server-Sent Event types (plus a `: keepalive` comment every 15 seconds):
+
+- `event: span` carries narrow span metadata (`trace_id`, `thread_id`, `agent`, `name`, `status`, `model`, `tool_name`, `duration_ms`, tokens, `cost_usd`, and the manifest `generation`). It omits wide prompt and tool payloads to keep streaming cheap.
+- `event: gap` warns your client when a batch exceeded the 500-span per-batch tail cap, a subscriber fell behind, a run was compacted or revoked before emission, or a `--read-only` replica skipped a compacted batch between polls. Backfill missed spans with `POST /v1/search` or `POST /v1/spans/filter`.
+
+Up to 64 concurrent `/v1/tail` subscribers can connect at once (the 65th receives `503 Service Unavailable`).
+
+## Attach evaluator scores and labels
+
+Evaluators and human reviewers often score traces or threads hours after ingestion. `POST /v1/annotations` writes scores, labels, and comments into immutable `.kannot` objects without rewriting Parquet runs. You can post either one JSON object or an array of up to 1,000 objects.
+
+Attach a score to a trace or a specific span, or label an entire conversation thread:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/annotations \
+  -H 'content-type: application/json' \
+  -d '[
+    {
+      "trace_id": "<trace_id>",
+      "key": "correctness",
+      "score": 0.92,
+      "label": "pass",
+      "comment": "Cited the exact failing file and line.",
+      "source": "llm-judge-v2",
+      "idempotency_key": "eval-run-2026-12-03-batch-1"
+    },
+    {
+      "thread_id": "thread-pr-review-482",
+      "key": "swarm:user_frustrated",
+      "score": 0.15,
+      "label": "no",
+      "source": "kura-swarm-v1",
+      "idempotency_key": "eval-run-2026-12-03-batch-1"
+    }
+  ]'
+```
+
+Rules to know:
+
+- Provide at least one of `trace_id` or `thread_id`. If you set `span_id`, you must also set `trace_id`.
+- If you pass `idempotency_key` in a batch, every object in that batch must use the same key.
+- When multiple annotations share `(target, key)`, the latest write wins during queries and compaction.
+- For an end-to-end classifier loop over recent threads (heuristic or OpenAI-compatible LLM), see [examples/kura_swarm.py](../examples/kura_swarm.py).
+
+List existing annotations with `GET /v1/annotations?trace_id=...&thread_id=...&key=...`.
+
+## Export eval datasets
+
+Export matching traces as either newline-delimited JSON (`jsonl`, default) or a single Parquet file (`parquet`) for offline evaluation suites and fine-tuning jobs.
+
+```bash
+# Export up to 200 traces containing tool errors as JSONL
+curl -s http://127.0.0.1:18095/v1/export \
+  -H 'content-type: application/json' \
+  -d '{"q": "status:error AND span_type:tool", "format": "jsonl", "limit": 200}' \
+  > tool_errors.jsonl
+
+# Export explicit trace IDs as a Parquet file
+curl -s http://127.0.0.1:18095/v1/export \
+  -H 'content-type: application/json' \
+  -d '{"trace_ids": ["<trace_id_1>", "<trace_id_2>"], "format": "parquet"}' \
+  > eval_subset.parquet
+```
+
+Exports enforce safety caps of 2,000 traces, 50,000 spans, and 64 MiB per request. For larger bulk analytics, query the Parquet files directly through DuckDB.
+
+## Query live runs directly with DuckDB, PyArrow, or Polars
+
+Every `.krun` object places the standard Parquet footer at the end of the file, so analytical tools read live Kura runs with zero ETL.
+
+Fetch ready-to-run SQL from `GET /v1/duckdb/view.sql`:
+
+```bash
+duckdb -c "$(curl -s http://127.0.0.1:18095/v1/duckdb/view.sql)" \
+       -c "
+         SELECT
+           t.agent,
+           a.label AS frustrated,
+           count(*) AS threads,
+           round(sum(t.total_cost_usd), 4) AS cost_usd
+         FROM kura_threads t
+         LEFT JOIN kura_annotations a
+           ON a.thread_id = t.thread_id
+          AND a.key = 'swarm:user_frustrated'
+         GROUP BY 1, 2
+       "
+```
+
+`GET /v1/duckdb/view.sql` creates four views by default:
+
+1. `kura_spans` — All 22 span columns across every live `.krun` file in `CURRENT`.
+2. `kura_traces` — Trace-level rollup (`root_agent`, `root_status`, `duration_ms`, `span_count`, `error_span_count`, `has_error`, token and cost sums).
+3. `kura_threads` — Thread-level rollup (`agent`, `trace_count`, `span_count`, `duration_ms`, `has_error`, token and cost sums).
+4. `kura_annotations` — Effective live annotations served from Kura's cached `/v1/annotations.parquet` snapshot (active when `?source=http`; included as a commented hint for `?source=s3` and `?source=local`).
+
+You can choose how DuckDB reads the Parquet files via the `source` query parameter:
+
+- `?source=http` (default) reads through Kura's HTTP Range endpoints (`/v1/runs/{id}.parquet` and `/v1/annotations.parquet`), using Kura's RAM and NVMe caches. Note that if `--admin-token` is set, `/v1/annotations.parquet` requires auth while `/v1/runs/{id}.parquet` stays open on the server listener.
+- `?source=local` points directly at local `.krun` paths when Kura runs with `--data-dir`.
+- `?source=s3` points directly at `s3://<bucket>/<prefix>/runs/<id>.krun` URIs when Kura runs against S3.
+
+You can also fetch the live run list as JSON from `GET /v1/runs` and load those paths directly in PyArrow or Polars.

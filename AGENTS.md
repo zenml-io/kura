@@ -24,7 +24,8 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
-- `docs/ARCHITECTURE.md` — Module map, wire contracts, and design decisions.
+- `docs/` — User-facing documentation ([`docs/README.md`](docs/README.md), `quickstart.md`, `instrumentation.md`, `querying.md`, `mcp.md`, `operations.md`, `reference.md`) plus internal architecture (`ARCHITECTURE.md`), TLA+ verification notes (`FORMAL_VERIFICATION.md`), and manifest scaling measurements (`MANIFEST_SCALING.md`).
+- `skills/` — Self-contained user-facing agent skills (`kura-setup`, `kura-debug`) for external users (`npx skills add zenml-io/kura`), kept separate from internal contributor skills in `.agents/skills/`.
 - `deploy/docker-compose.bench.yml` — Local VersityGW (S3 with conditional PUTs) and Postgres 16 (for Zenith baseline comparisons).
 
 ## Build, Test, and Benchmark Commands
