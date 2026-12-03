@@ -202,9 +202,35 @@ pub struct TraceVariantsResponse {
     pub reference: Option<VariantReference>,
 }
 
-/// `*`/`?` wildcard match of the whole `text` (greedy with one backtrack point, O(n*m) worst case).
-pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+/// Pre-compiled rename rule (avoids rebuilding `Vec<char>` per span on glob rules).
+enum CompiledMatch<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+    Glob(Vec<char>),
+}
+
+struct CompiledRule<'a> {
+    matcher: CompiledMatch<'a>,
+    replace: &'a str,
+}
+
+impl<'a> CompiledRule<'a> {
+    fn compile(rules: &'a [RenameRule]) -> Vec<Self> {
+        rules
+            .iter()
+            .map(|r| {
+                let matcher = match r.kind {
+                    RenameMatch::Exact => CompiledMatch::Exact(r.pattern.as_str()),
+                    RenameMatch::Prefix => CompiledMatch::Prefix(r.pattern.as_str()),
+                    RenameMatch::Glob => CompiledMatch::Glob(r.pattern.chars().collect()),
+                };
+                Self { matcher, replace: r.replace.as_str() }
+            })
+            .collect()
+    }
+}
+
+fn glob_match_chars(p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
@@ -225,23 +251,73 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
-/// The step value after `rules` (first match wins); `None` when the step is dropped.
-pub(crate) fn apply_rename<'a>(rules: &'a [RenameRule], value: &'a str) -> Option<&'a str> {
-    let hit = rules.iter().find(|r| match r.kind {
-        RenameMatch::Exact => value == r.pattern,
-        RenameMatch::Prefix => value.starts_with(r.pattern.as_str()),
-        RenameMatch::Glob => glob_match(&r.pattern, value),
+/// `*`/`?` wildcard match of the whole `text` (greedy with one backtrack point, O(n*m) worst case).
+#[cfg(test)]
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_chars(&p, &t)
+}
+
+fn apply_compiled<'a>(rules: &[CompiledRule<'a>], value: &'a str, text_buf: &mut Vec<char>) -> Option<&'a str> {
+    let mut chars_ready = false;
+    let hit = rules.iter().find(|r| match &r.matcher {
+        CompiledMatch::Exact(p) => value == *p,
+        CompiledMatch::Prefix(p) => value.starts_with(*p),
+        CompiledMatch::Glob(p) => {
+            if !chars_ready {
+                text_buf.clear();
+                text_buf.extend(value.chars());
+                chars_ready = true;
+            }
+            glob_match_chars(p, text_buf)
+        }
     });
     match hit {
         Some(r) if r.replace.is_empty() => None,
-        Some(r) => Some(r.replace.as_str()),
+        Some(r) => Some(r.replace),
         None => Some(value),
     }
 }
 
-/// Raw step values (already in step order) -> the trace's whole sequence (steps 2-4 above).
-pub(crate) fn build_sequence<'a>(raw: impl IntoIterator<Item = &'a str>, rules: &[RenameRule], collapse: bool) -> Vec<String> {
-    let renamed = raw.into_iter().filter(|v| !v.is_empty()).filter_map(|v| apply_rename(rules, v));
+/// The step value after `rules` (first match wins); `None` when the step is dropped.
+#[cfg(test)]
+pub(crate) fn apply_rename<'a>(rules: &'a [RenameRule], value: &'a str) -> Option<&'a str> {
+    let compiled = CompiledRule::compile(rules);
+    let mut buf = Vec::new();
+    apply_compiled(&compiled, value, &mut buf)
+}
+
+/// Escape literal `\` and `+` when `collapse_repeats` is active so a literal step `"A+"`
+/// encodes as `"A\\+"` and never collides with collapsed repeats `["A", "A"]` -> `"A+"`.
+fn escape_for_collapse(s: &str) -> String {
+    if !s.contains(['\\', '+']) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        if ch == '\\' || ch == '+' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_sequence_cached<'a>(
+    raw: impl IntoIterator<Item = &'a str>,
+    rules: &[CompiledRule<'a>],
+    collapse: bool,
+    cache: &mut HashMap<&'a str, Option<&'a str>>,
+    text_buf: &mut Vec<char>,
+) -> Vec<String> {
+    let renamed = raw.into_iter().filter(|v| !v.is_empty()).filter_map(|v| {
+        if rules.is_empty() {
+            Some(v)
+        } else {
+            *cache.entry(v).or_insert_with(|| apply_compiled(rules, v, text_buf))
+        }
+    });
     if !collapse {
         return renamed.map(str::to_owned).collect();
     }
@@ -252,7 +328,21 @@ pub(crate) fn build_sequence<'a>(raw: impl IntoIterator<Item = &'a str>, rules: 
             _ => runs.push((v, 1)),
         }
     }
-    runs.into_iter().map(|(v, n)| if n > 1 { format!("{v}+") } else { v.to_owned() }).collect()
+    runs.into_iter()
+        .map(|(v, n)| {
+            let esc = escape_for_collapse(v);
+            if n > 1 { format!("{esc}+") } else { esc }
+        })
+        .collect()
+}
+
+/// Raw step values (already in step order) -> the trace's whole sequence (steps 2-4 above).
+#[cfg(test)]
+pub(crate) fn build_sequence<'a>(raw: impl IntoIterator<Item = &'a str>, rules: &'a [RenameRule], collapse: bool) -> Vec<String> {
+    let compiled = CompiledRule::compile(rules);
+    let mut cache = HashMap::new();
+    let mut text_buf = Vec::new();
+    build_sequence_cached(raw, &compiled, collapse, &mut cache, &mut text_buf)
 }
 
 /// First index where `seq` and `reference` differ: `(index, kind)`; `None` when they are equal.
@@ -287,17 +377,6 @@ pub(crate) struct Limits {
     pub limit: usize,
     pub examples: usize,
     pub deviation_limit: usize,
-}
-
-impl Limits {
-    pub(crate) fn from_request(req: &TraceVariantsRequest) -> Self {
-        Self {
-            max_steps: req.max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, MAX_MAX_STEPS),
-            limit: req.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
-            examples: req.examples.unwrap_or(DEFAULT_EXAMPLES).min(MAX_EXAMPLES),
-            deviation_limit: req.deviation_limit.unwrap_or(DEFAULT_DEVIATION_LIMIT).min(MAX_DEVIATION_LIMIT),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -402,8 +481,24 @@ pub(crate) fn summarize(
     }
 }
 
-fn validate(req: &TraceVariantsRequest) -> Result<()> {
+fn validate(req: &TraceVariantsRequest) -> Result<Limits> {
     let bad = |m: String| Err(KuraError::InvalidInput(m));
+    let max_steps = req.max_steps.unwrap_or(DEFAULT_MAX_STEPS);
+    if !(1..=MAX_MAX_STEPS).contains(&max_steps) {
+        return bad(format!("max_steps must be between 1 and {MAX_MAX_STEPS} (got {max_steps})"));
+    }
+    let limit = req.limit.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return bad(format!("limit must be between 1 and {MAX_LIMIT} (got {limit})"));
+    }
+    let examples = req.examples.unwrap_or(DEFAULT_EXAMPLES);
+    if examples > MAX_EXAMPLES {
+        return bad(format!("examples must be at most {MAX_EXAMPLES} (got {examples})"));
+    }
+    let deviation_limit = req.deviation_limit.unwrap_or(DEFAULT_DEVIATION_LIMIT);
+    if deviation_limit > MAX_DEVIATION_LIMIT {
+        return bad(format!("deviation_limit must be at most {MAX_DEVIATION_LIMIT} (got {deviation_limit})"));
+    }
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
             return bad(format!("window_start_ms ({ws}) must be <= window_end_ms ({we})"));
@@ -425,7 +520,7 @@ fn validate(req: &TraceVariantsRequest) -> Result<()> {
             return bad(format!("reference_sequence accepts at most {MAX_REFERENCE_STEPS} steps of at most {MAX_RULE_BYTES} bytes"));
         }
     }
-    Ok(())
+    Ok(Limits { max_steps, limit, examples, deviation_limit })
 }
 
 fn legacy_error() -> KuraError {
@@ -533,7 +628,15 @@ async fn select_traces(io: &RunIo, manifest: &Manifest, req: &TraceVariantsReque
 }
 
 /// One trace's facts from its gathered spans.
-fn trace_facts(runs: &[LoadedRun], tid: TraceId, spans: &[CompactSpanRef], req: &TraceVariantsRequest) -> TraceFacts {
+fn trace_facts<'a>(
+    runs: &'a [LoadedRun],
+    tid: TraceId,
+    spans: &[CompactSpanRef],
+    req: &'a TraceVariantsRequest,
+    compiled: &[CompiledRule<'a>],
+    rename_cache: &mut HashMap<&'a str, Option<&'a str>>,
+    text_buf: &mut Vec<char>,
+) -> TraceFacts {
     let (depths, _, _) = compute_tree_depths(runs, spans);
     let mut order: Vec<usize> = (0..spans.len()).collect();
     order.sort_by_key(|&i| step_sort_key(spans[i].start_time_ms(runs), depths[i], spans[i].span_hash(runs)));
@@ -542,7 +645,13 @@ fn trace_facts(runs: &[LoadedRun], tid: TraceId, spans: &[CompactSpanRef], req: 
         SequenceBy::SpanType => s.span_type(runs),
         SequenceBy::Name => s.name(runs),
     };
-    let sequence = build_sequence(order.iter().map(|&i| step_value(spans[i])), &req.rename_rules, req.collapse_repeats);
+    let sequence = build_sequence_cached(
+        order.iter().map(|&i| step_value(spans[i])),
+        compiled,
+        req.collapse_repeats,
+        rename_cache,
+        text_buf,
+    );
     let start_ms = spans.iter().map(|s| s.start_time_ms(runs)).min().unwrap_or(0);
     let end_ms = spans.iter().map(|s| s.start_time_ms(runs).saturating_add(s.duration_ms(runs).max(0))).max().unwrap_or(start_ms);
     // Summed in step order so the total does not depend on which run a span sits in.
@@ -559,18 +668,38 @@ fn trace_facts(runs: &[LoadedRun], tid: TraceId, spans: &[CompactSpanRef], req: 
 
 /// Evaluate a variants request against one pinned manifest.
 pub(crate) async fn execute_trace_variants(io: &RunIo, manifest: &Manifest, req: &TraceVariantsRequest, now_ms: i64) -> Result<TraceVariantsResponse> {
-    validate(req)?;
-    let lim = Limits::from_request(req);
+    let lim = validate(req)?;
+    let compiled = CompiledRule::compile(&req.rename_rules);
     let ref_tid = req.reference_trace_id.as_deref().map(TraceId::parse).transpose()?;
     let dd = superseded(io, manifest).await?;
     let selected = select_traces(io, manifest, req, &dd, now_ms).await?;
     let runs: Vec<&RunRef> = match selected {
-        Some(ref s) => manifest.live_runs.iter().filter(|r| s.iter().any(|&t| r.may_contain_trace(t))).collect(),
+        Some(ref s) => {
+            let mut sorted: Vec<TraceId> = s.iter().copied().collect();
+            sorted.sort_unstable();
+            manifest
+                .live_runs
+                .iter()
+                .filter(|r| {
+                    let lo = sorted.partition_point(|&t| t < r.min_trace_id);
+                    let hi = sorted.partition_point(|&t| t <= r.max_trace_id);
+                    sorted[lo..hi].iter().any(|&t| r.may_contain_trace(t))
+                })
+                .collect()
+        }
         None => manifest.live_runs.iter().collect(),
     };
     let mut g = Gathered::default();
     gather(io, &runs, &dd, selected.as_ref(), &mut g).await?;
-    let traces: Vec<TraceFacts> = g.traces.iter().map(|(&tid, spans)| trace_facts(&g.runs, tid, spans, req)).collect();
+    let mut rename_cache: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut text_buf = Vec::new();
+    let mut traces = Vec::with_capacity(g.traces.len());
+    for (idx, (&tid, spans)) in g.traces.iter().enumerate() {
+        if idx > 0 && idx % 1_024 == 0 {
+            tokio::task::yield_now().await;
+        }
+        traces.push(trace_facts(&g.runs, tid, spans, req, &compiled, &mut rename_cache, &mut text_buf));
+    }
 
     let reference = match (ref_tid, &req.reference_sequence) {
         (Some(tid), _) => {
@@ -583,7 +712,8 @@ pub(crate) async fn execute_trace_variants(io: &RunIo, manifest: &Manifest, req:
                     let spans = rg.traces.get(&tid).ok_or_else(|| {
                         KuraError::InvalidInput(format!("reference_trace_id '{}' not found", tid.to_ulid_string()))
                     })?;
-                    trace_facts(&rg.runs, tid, spans, req).sequence
+                    let mut rc = HashMap::new();
+                    trace_facts(&rg.runs, tid, spans, req, &compiled, &mut rc, &mut text_buf).sequence
                 }
             };
             Some((seq, Some(tid.to_ulid_string())))

@@ -134,13 +134,15 @@ pub(crate) fn compute_tree_depths(
         let mut chain = Vec::new();
         let mut cur = i;
         let mut seen = HashSet::new();
+        let mut cycle_start: Option<usize> = None;
         let base_depth = loop {
             if computed[cur] {
                 break depths[cur];
             }
             if !seen.insert(cur) {
-                // Malformed cycle: treat cycle participants as non-root depth 1.
-                break if is_root[cur] { 0 } else { 1 };
+                // Malformed cycle: every node on the cycle gets depth 1, independent of start node.
+                cycle_start = chain.iter().position(|&n| n == cur);
+                break 1;
             }
             chain.push(cur);
             match parent_idx[cur] {
@@ -148,6 +150,19 @@ pub(crate) fn compute_tree_depths(
                 None => break if is_root[cur] { 0 } else { 1 },
             }
         };
+        if let Some(cs) = cycle_start {
+            for &node in &chain[cs..] {
+                depths[node] = 1;
+                computed[node] = true;
+            }
+            let mut d = 2;
+            for &node in chain[..cs].iter().rev() {
+                depths[node] = d;
+                computed[node] = true;
+                d += 1;
+            }
+            continue;
+        }
         let mut d = base_depth;
         if let Some(&top) = chain.last() {
             if parent_idx[top].is_some() && computed[parent_idx[top].unwrap()] {
@@ -1025,12 +1040,14 @@ fn spans_to_steps(spans: Vec<Span>) -> Vec<TraceStepSummary> {
         let mut chain = Vec::new();
         let mut cur = i;
         let mut seen = HashSet::new();
+        let mut cycle_start: Option<usize> = None;
         let base_depth = loop {
             if computed[cur] {
                 break depths[cur];
             }
             if !seen.insert(cur) {
-                break if spans[cur].parent_span_id.is_none() { 0 } else { 1 };
+                cycle_start = chain.iter().position(|&n| n == cur);
+                break 1;
             }
             chain.push(cur);
             match spans[cur]
@@ -1042,6 +1059,19 @@ fn spans_to_steps(spans: Vec<Span>) -> Vec<TraceStepSummary> {
                 None => break if spans[cur].parent_span_id.is_none() { 0 } else { 1 },
             }
         };
+        if let Some(cs) = cycle_start {
+            for &node in &chain[cs..] {
+                depths[node] = 1;
+                computed[node] = true;
+            }
+            let mut d = 2;
+            for &node in chain[..cs].iter().rev() {
+                depths[node] = d;
+                computed[node] = true;
+                d += 1;
+            }
+            continue;
+        }
         let mut d = base_depth;
         if let Some(&top) = chain.last() {
             if let Some(p) = spans[top]

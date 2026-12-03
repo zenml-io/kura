@@ -112,7 +112,7 @@ curl -s http://127.0.0.1:18095/mcp \
 Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
 - Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
-- The ten read tools work with a `read` token.
+- The eleven read tools work with a `read` token.
 - `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
 - On a loopback listener with no tokens configured, everything is allowed without a token.
 
@@ -131,7 +131,7 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
 | `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |
-| `kura_trace_variants` | Groups traces by the order of their steps (`POST /v1/traces/variants`): one row per distinct sequence of tool names, span types, or span names, with `trace_count`, `share`, `error_rate`, `p50_duration_ms`, `avg_cost_usd`, and example trace IDs. `rename_rules` clean noisy names, `collapse_repeats` turns `A, A, A` into `A+`, and `reference_sequence` or `reference_trace_id` lists traces ordered by where they first leave that path. Reads only sidecars, never span payloads. |
+| `kura_trace_variants` | Groups traces by the order of their steps (`POST /v1/traces/variants`): one row per distinct sequence of tool names, span types, or span names, with `trace_count`, `share`, `error_rate`, `p50_duration_ms`, `avg_cost_usd`, and example trace IDs. `rename_rules` clean noisy names, `collapse_repeats` turns `A, A, A` into `A+` (escaping literal `+`/`\`), and `reference_sequence` or `reference_trace_id` lists traces ordered by where they first leave that path. Reads only sidecars for grouping (only verifying a quoted phrase in `q` can read Parquet text columns). |
 | `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `admin` token on HTTP `/mcp`). |
 | `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 

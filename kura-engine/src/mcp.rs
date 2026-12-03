@@ -26,7 +26,7 @@ const MAX_MCP_SPANS_RETURNED: usize = 500;
 fn trace_variants_tool() -> Value {
     json!({
         "name": "kura_trace_variants",
-        "description": "Group traces by the order of their steps to show the most common paths and the outliers. Each row: sequence, trace_count, share, error_rate, p50_duration_ms, avg_cost_usd, example_trace_ids. Steps follow the same order as kura_diff_traces (start time, then tree depth, then span hash). Pass reference_sequence or reference_trace_id to list traces ordered by where they first leave that path (divergence_index, kind, expected, actual). Reads only sidecars, never span payloads.",
+        "description": "Group traces by the order of their steps to show the most common paths and the outliers. Each row: sequence, trace_count, share, error_rate, p50_duration_ms, avg_cost_usd, example_trace_ids. Steps follow the same order as kura_diff_traces (start time, then tree depth, then span hash). Pass at most one of reference_sequence or reference_trace_id to list traces ordered by where they first leave that path (divergence_index, kind, expected, actual). Reads only sidecars for grouping (only verifying a quoted phrase in q can touch Parquet text columns).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -35,10 +35,11 @@ fn trace_variants_tool() -> Value {
                 "window_start_ms": { "type": "integer", "description": "Select traces with a (matching) span starting at or after this time." },
                 "window_end_ms": { "type": "integer", "description": "Select traces with a (matching) span starting at or before this time." },
                 "sequence_by": { "type": "string", "enum": ["tool_name", "span_type", "name"], "default": "tool_name", "description": "Span field that names each step. With tool_name only tool calls are steps." },
-                "collapse_repeats": { "type": "boolean", "default": false, "description": "Replace a run of 2+ identical consecutive steps A, A, A with the single step `A+`." },
+                "by": { "type": "string", "enum": ["tool_name", "span_type", "name"], "description": "Alias for sequence_by." },
+                "collapse_repeats": { "type": "boolean", "default": false, "description": "Replace a run of 2+ identical consecutive steps A, A, A with `A+` (literal `+` and `\\` are escaped as `\\+` / `\\\\`)." },
                 "max_steps": { "type": "integer", "default": 30, "minimum": 1, "maximum": 200, "description": "Steps kept per sequence; longer traces group on their first max_steps steps with truncated=true." },
-                "limit": { "type": "integer", "default": 20, "maximum": 1000 },
-                "examples": { "type": "integer", "default": 3, "maximum": 20 },
+                "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 1000 },
+                "examples": { "type": "integer", "default": 3, "minimum": 0, "maximum": 20 },
                 "rename_rules": {
                     "type": "array",
                     "maxItems": 64,
@@ -54,9 +55,9 @@ fn trace_variants_tool() -> Value {
                         "required": ["pattern", "replace"]
                     }
                 },
-                "reference_sequence": { "type": "array", "items": { "type": "string" }, "description": "Expected step sequence, compared verbatim with each trace's final sequence." },
-                "reference_trace_id": { "type": "string", "description": "Use this trace's sequence (built with the same options) as the reference." },
-                "deviation_limit": { "type": "integer", "default": 50, "maximum": 1000 }
+                "reference_sequence": { "type": "array", "maxItems": 1000, "items": { "type": "string" }, "description": "Expected step sequence, compared verbatim with each trace's final sequence (mutually exclusive with reference_trace_id)." },
+                "reference_trace_id": { "type": "string", "description": "Use this trace's sequence (built with the same options) as the reference (mutually exclusive with reference_sequence)." },
+                "deviation_limit": { "type": "integer", "default": 50, "minimum": 0, "maximum": 1000 }
             }
         }
     })

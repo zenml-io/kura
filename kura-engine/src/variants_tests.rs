@@ -238,7 +238,8 @@ fn ref_trace(spans: &[&Span], req: &TraceVariantsRequest) -> RefTrace {
         let mut i = 0;
         while i < seq.len() {
             let j = (i..seq.len()).find(|&j| seq[j] != seq[i]).unwrap_or(seq.len());
-            out.push(if j - i > 1 { format!("{}+", seq[i]) } else { seq[i].clone() });
+            let esc = seq[i].replace('\\', "\\\\").replace('+', "\\+");
+            out.push(if j - i > 1 { format!("{esc}+") } else { esc });
             i = j;
         }
         seq = out;
@@ -712,4 +713,119 @@ async fn mcp_kura_trace_variants_end_to_end() {
     assert!(body["reference"]["deviations"].is_array(), "{body}");
     let bad = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kura_trace_variants", "arguments": {"nope": 1}}});
     assert_eq!(crate::mcp::handle_rpc_value(&k, bad).await.unwrap()["result"]["isError"], true);
+    let schema = &tools.iter().find(|t| t["name"] == "kura_trace_variants").unwrap()["inputSchema"]["properties"];
+    assert!(schema.get("by").is_some(), "MCP inputSchema must list the documented `by` alias");
+}
+
+#[tokio::test]
+async fn parent_cycle_step_order_matches_diff_and_survives_compaction() {
+    let k = Kura::open_in_memory(wal_only()).await.unwrap();
+    let mut rng = Rng::new(159);
+    let mut donors = random_spans(&mut rng, 4).into_iter();
+    let tid = TraceId(7001);
+    let (sa_id, sb_id) = (SpanId(101), SpanId(102));
+    let mut sa = donors.next().unwrap();
+    (sa.trace_id, sa.span_id, sa.parent_span_id) = (tid, sa_id, Some(sb_id));
+    (sa.span_type, sa.tool_name, sa.name) = ("tool".into(), Some("alpha".into()), "alpha".into());
+    (sa.start_time_ms, sa.end_time_ms) = (BASE_MS, BASE_MS + 10);
+    let mut sb = donors.next().unwrap();
+    (sb.trace_id, sb.span_id, sb.parent_span_id) = (tid, sb_id, Some(sa_id));
+    (sb.span_type, sb.tool_name, sb.name) = ("tool".into(), Some("beta".into()), "beta".into());
+    (sb.start_time_ms, sb.end_time_ms) = (BASE_MS, BASE_MS + 10);
+    // Ingest into two separate WAL runs so run order differs from compacted order.
+    ingest_chunks(&k, &[sa], 1).await;
+    ingest_chunks(&k, &[sb], 1).await;
+
+    let req = TraceVariantsRequest::default();
+    let before = k.trace_variants(&req).await.unwrap();
+    let diff = k.diff_traces(&crate::model::TraceDiffRequest {
+        trace_a: tid.to_ulid_string(),
+        trace_b: tid.to_ulid_string(),
+        align: false,
+    }).await.unwrap();
+    let diff_tools: Vec<String> = diff.steps_a.iter().filter_map(|s| s.tool_name.clone()).collect();
+    assert_eq!(before.variants[0].sequence, diff_tools, "variants must match diff on cyclic parents");
+    k.compact_all().await.unwrap();
+    let after = k.trace_variants(&req).await.unwrap();
+    assert_eq!(before.variants[0].sequence, after.variants[0].sequence, "compaction must not flip cycle order");
+}
+
+#[tokio::test]
+async fn collapse_repeats_never_merges_literal_plus_with_repeated_steps() {
+    let k = Kura::open_in_memory(wal_only()).await.unwrap();
+    let mut rng = Rng::new(160);
+    let mut donors = random_spans(&mut rng, 6).into_iter();
+    let mut mk = |tid: u128, sid: u128, tool: &str, ts: i64| {
+        let mut s = donors.next().unwrap();
+        (s.trace_id, s.span_id, s.parent_span_id) = (TraceId(tid), SpanId(sid), None);
+        (s.span_type, s.tool_name, s.name) = ("tool".into(), Some(tool.into()), tool.into());
+        (s.start_time_ms, s.end_time_ms) = (ts, ts + 5);
+        s
+    };
+    ingest_chunks(&k, &[
+        mk(8001, 1, "A", BASE_MS),
+        mk(8001, 2, "A", BASE_MS + 1),
+        mk(8002, 3, "A+", BASE_MS + 2),
+    ], 10).await;
+    let r = k.trace_variants(&TraceVariantsRequest {
+        collapse_repeats: true,
+        reference_sequence: Some(vec!["A+".into()]),
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(r.variants.len(), 2, "collapsed [A, A] and literal [A+] must stay distinct");
+    let rf = r.reference.unwrap();
+    assert_eq!((rf.matching_traces, rf.deviating_traces), (1, 1));
+    assert_eq!(rf.deviations[0].actual.as_deref(), Some("A\\+"));
+}
+
+#[tokio::test]
+async fn split_run_window_pruned_trace_keeps_all_earlier_spans() {
+    let k = Kura::open_in_memory(wal_only()).await.unwrap();
+    let mut rng = Rng::new(161);
+    let mut donors = random_spans(&mut rng, 4).into_iter();
+    let tid = TraceId(8100);
+    let mut s1 = donors.next().unwrap();
+    (s1.trace_id, s1.span_id, s1.parent_span_id) = (tid, SpanId(1), None);
+    (s1.span_type, s1.tool_name, s1.name) = ("tool".into(), Some("early_step".into()), "early_step".into());
+    (s1.start_time_ms, s1.end_time_ms) = (BASE_MS + 50, BASE_MS + 55);
+    let mut s2 = donors.next().unwrap();
+    (s2.trace_id, s2.span_id, s2.parent_span_id) = (tid, SpanId(2), Some(SpanId(1)));
+    (s2.span_type, s2.tool_name, s2.name) = ("tool".into(), Some("late_step".into()), "late_step".into());
+    (s2.start_time_ms, s2.end_time_ms) = (BASE_MS + 200, BASE_MS + 205);
+    // Run 1 sits entirely before window_start_ms; Run 2 holds the matching in-window span.
+    ingest_chunks(&k, &[s1], 1).await;
+    ingest_chunks(&k, &[s2], 1).await;
+    let r = k.trace_variants(&TraceVariantsRequest {
+        q: Some("tool_name:late_step".into()),
+        window_start_ms: Some(BASE_MS + 150),
+        window_end_ms: Some(BASE_MS + 250),
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(r.total_traces, 1);
+    assert_eq!(r.variants[0].sequence, vec!["early_step", "late_step"]);
+}
+
+#[tokio::test]
+async fn http_variants_rejects_invalid_inputs_with_400() {
+    let k = std::sync::Arc::new(Kura::open_in_memory(wal_only()).await.unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::server::router(k.clone());
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+    for body in [
+        r#"{"limit": 0}"#,
+        r#"{"max_steps": 201}"#,
+        r#"{"limit": -1}"#,
+        r#"{"unknown_field": true}"#,
+        r#"{"rename_rules": [{"match": "regex", "pattern": "a", "replace": "b"}]}"#,
+    ] {
+        let raw = format!(
+            "POST /v1/traces/variants HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (status, _) = crate::auth_tests::send_raw(addr, &raw, true).await;
+        assert_eq!(status, 400, "expected 400 for {body}");
+    }
+    crate::auth_tests::stop(k, srv).await;
 }

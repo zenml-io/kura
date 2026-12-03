@@ -665,8 +665,9 @@ async fn handle_query_threads(
 
 async fn handle_trace_variants(
     State(state): State<ServerState>,
-    Json(req): Json<TraceVariantsRequest>,
+    body: std::result::Result<Json<TraceVariantsRequest>, axum::extract::rejection::JsonRejection>,
 ) -> std::result::Result<impl IntoResponse, Response> {
+    let Json(req) = body.map_err(|e| map_err(KuraError::InvalidInput(e.body_text())))?;
     Ok(Json(state.engine.trace_variants(&req).await.map_err(map_err)?))
 }
 
