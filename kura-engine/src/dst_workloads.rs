@@ -425,24 +425,16 @@ async fn run_workload(seed: u64) {
                 let after = all_keys(&store).await;
                 assert!(before.is_subset(&after), "[workload seed={seed} step={step}] stale delete_data deleted objects");
                 // A stale writer's retention must never commit, and it never touches the oracle.
-                // With nothing expired in its old view it returns Ok without writing anything (no
-                // CAS); otherwise its rewrite CAS must fail.
-                let stale_has_expired = stale
-                    .pin_manifest()
-                    .live_runs
-                    .iter()
-                    .any(|r| r.retention_timestamp_ms() < clock.now_ms() - DAY_MS);
+                // When nothing is eligible to drop or rewrite (including expired runs whose rows
+                // are all protected by `keep_annotated`), it returns Ok with zero changes and no
+                // CAS; otherwise its rewrite CAS must fail.
                 let cur_before = store.read_current_manifest().await.map(|(_, etag)| etag);
                 let stale_ret = stale.apply_retention(&RETENTION).await;
-                if stale_has_expired {
-                    assert!(stale_ret.is_err(), "[workload seed={seed} step={step}] stale apply_retention succeeded");
-                } else {
-                    let unchanged = match &stale_ret {
-                        Err(_) => true,
-                        Ok(r) => r.runs_dropped == 0 && r.runs_rewritten == 0,
-                    };
-                    assert!(unchanged, "[workload seed={seed} step={step}] stale apply_retention changed data: {stale_ret:?}");
-                }
+                let unchanged = match &stale_ret {
+                    Err(_) => true,
+                    Ok(r) => r.runs_dropped == 0 && r.runs_rewritten == 0,
+                };
+                assert!(unchanged, "[workload seed={seed} step={step}] stale apply_retention changed data: {stale_ret:?}");
                 let cur_after = store.read_current_manifest().await.map(|(_, etag)| etag);
                 assert_eq!(cur_before, cur_after, "[workload seed={seed} step={step}] stale apply_retention moved CURRENT");
                 let _ = stale.gc_and_retention().await;
