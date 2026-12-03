@@ -215,6 +215,7 @@ pub(crate) async fn execute_trace_pattern_query(
     req: &TracePatternQuery,
     now_ms: i64,
 ) -> Result<TracePatternResponse> {
+    let dd = crate::dedup::superseded(io, manifest).await?;
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
@@ -292,6 +293,7 @@ pub(crate) async fn execute_trace_pattern_query(
             ));
         }
         let routes = load_routes(io, run).await?;
+        let mask = dd.mask(run);
         let n_rows = cols.start_time_ms.len();
         let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
         let run_idx = loaded_runs.len() as u32;
@@ -307,6 +309,9 @@ pub(crate) async fn execute_trace_pattern_query(
                     )));
                 }
                 for ord in start..end {
+                    if mask.is_some_and(|m| m.contains(ord as u32)) {
+                        continue;
+                    }
                     entry.push(CompactSpanRef {
                         run_idx,
                         ord: ord as u32,
@@ -335,6 +340,7 @@ pub(crate) async fn execute_trace_pattern_query(
                 continue;
             }
             let routes = load_routes(io, run).await?;
+            let mask = dd.mask(run);
             let mut present: Vec<(TraceId, Vec<(u32, u32)>)> = Vec::new();
             for tid in matching_tids {
                 if let Ok(pos) = routes.traces.binary_search_by_key(&tid, |(t, _)| *t) {
@@ -371,6 +377,9 @@ pub(crate) async fn execute_trace_pattern_query(
                         )));
                     }
                     for ord in start..end {
+                        if mask.is_some_and(|m| m.contains(ord as u32)) {
+                            continue;
+                        }
                         entry.push(CompactSpanRef {
                             run_idx,
                             ord: ord as u32,
@@ -732,6 +741,7 @@ pub(crate) async fn execute_thread_pattern_query(
     annotations: &[Annotation],
     req: &ThreadPatternQuery,
 ) -> Result<ThreadPatternResponse> {
+    let dd = crate::dedup::superseded(io, manifest).await?;
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
             return Err(KuraError::InvalidInput(format!(
@@ -788,6 +798,7 @@ pub(crate) async fn execute_thread_pattern_query(
     let accumulate_run = |threads: &mut BTreeMap<String, ThreadAccum>,
                           cols: &ColsSidecar,
                           routes: &RoutesSidecar,
+                          mask: Option<&roaring::RoaringBitmap>,
                           filter_threads: Option<&HashSet<String>>,
                           scanned_spans: &mut usize|
      -> Result<()> {
@@ -798,6 +809,9 @@ pub(crate) async fn execute_thread_pattern_query(
                 let start = (lo as usize).min(n_rows);
                 let end = (hi as usize).min(n_rows);
                 for ord in start..end {
+                    if mask.is_some_and(|m| m.contains(ord as u32)) {
+                        continue;
+                    }
                     let th_name = ord_threads[ord];
                     if th_name.is_empty() {
                         continue;
@@ -873,7 +887,7 @@ pub(crate) async fn execute_thread_pattern_query(
             ));
         }
         let routes = load_routes(io, run).await?;
-        accumulate_run(&mut threads, &cols, &routes, None, &mut scanned_spans)?;
+        accumulate_run(&mut threads, &cols, &routes, dd.mask(run), None, &mut scanned_spans)?;
     }
 
     // Phase 2: complete multi-run candidate threads across non-overlapping runs via Bloom pruning.
@@ -907,6 +921,7 @@ pub(crate) async fn execute_thread_pattern_query(
                 &mut threads,
                 &cols,
                 &routes,
+                dd.mask(run),
                 Some(&candidate_threads),
                 &mut scanned_spans,
             )?;

@@ -277,7 +277,7 @@ async fn zero_match_delete_fences_delayed_wal_put() {
     let x = 42;
     let a = writer_with_in_flight_trace(&store, x).await;
 
-    let before_gen = a.stats().generation;
+    let before_gen = a.stats().await.generation;
     let report = a.delete_data(&delete_trace(x)).await.unwrap();
     assert_eq!(report.spans_deleted, 0);
     assert!(report.purged_immediately);
@@ -433,7 +433,7 @@ async fn zero_match_delete_preserves_revoked_run_ids_above_cap() {
         "revoked run must be refused before zero-match delete"
     );
 
-    let before_gen = b.stats().generation;
+    let before_gen = b.stats().await.generation;
     let zero = b.delete_data(&delete_trace(999)).await.unwrap();
     assert_eq!(zero.spans_deleted, 0);
     assert!(zero.generation > before_gen);

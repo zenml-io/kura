@@ -149,7 +149,7 @@ async fn step_patterns_answer_identically_on_wal_runs_and_one_compacted_run() {
             many.ingest(SpanBatch { batch_id: Some(format!("b{n}")), spans: vec![s] }).await.unwrap();
         }
     }
-    assert!(many.stats().live_runs >= 20, "expected many WAL runs");
+    assert!(many.stats().await.live_runs >= 20, "expected many WAL runs");
 
     let one = engine().await;
     let all: Vec<Span> = corpus().into_iter().flatten().collect();

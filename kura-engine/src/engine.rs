@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use crate::aggregate::execute_aggregate_query;
+use crate::dedup::{batch_digest_hex, dedup_batch, read_live_run_spans, superseded};
 use crate::catalog::{
     effective_annotations, encode_annotations_parquet, encode_annotations_zstd,
     load_all_annotations, stamped_annotation_batches, AnnotationRunRef, Catalog, WalPublishError,
@@ -872,8 +873,8 @@ impl Kura {
     }
 
     /// Render Prometheus text exposition metrics (`GET /metrics`).
-    pub fn render_metrics(&self) -> String {
-        let stats = self.stats();
+    pub async fn render_metrics(&self) -> String {
+        let stats = self.stats().await;
         self.metrics
             .render_prometheus(&stats, self.is_fenced_out(), self.is_read_only())
     }
@@ -949,7 +950,7 @@ impl Kura {
             let io_for_key = io.clone();
             let built = tokio::task::spawn_blocking(move || {
                 build_run(
-                    spans,
+                    dedup_batch(spans),
                     RunKind::Wal,
                     |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                     wal_level,
@@ -2082,7 +2083,9 @@ impl Kura {
     /// Generate a ready-to-run DuckDB `CREATE OR REPLACE VIEW` SQL statement over the exact live
     /// `.krun` Parquet-polyglot runs pinned in `CURRENT`.
     /// `source`: `"http"` (default — reads via Kura's cached HTTP Range endpoint), `"s3"`, or `"local"`.
-    pub fn duckdb_view_sql(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
+    /// When the snapshot holds superseded copies of repeated spans, the spans view keeps one row
+    /// per `(trace_id, span_id)` using the engine's winner order (see `dedup.rs`).
+    pub async fn duckdb_view_sql(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
         let mut bytes = view_name.bytes();
         let valid_first = bytes
             .next()
@@ -2190,7 +2193,7 @@ impl Kura {
         }
 
         let mut uris = Vec::with_capacity(snap.live_runs.len());
-        for r in &snap.live_runs {
+        for r in crate::dedup::runs_by_commit_order(&snap.live_runs) {
             let uri = match source {
                 "s3" => {
                     if self.cfg.data_dir.is_some() {
@@ -2219,11 +2222,10 @@ impl Kura {
         }
         Ok(format!(
             "-- Kura generation {} ({} live Parquet-polyglot runs, source={source})\n\
-             CREATE OR REPLACE VIEW \"{view_name}\" AS\n\
-             SELECT * FROM read_parquet([\n{}\n], union_by_name = false);\n{derived_views}",
+             CREATE OR REPLACE VIEW \"{view_name}\" AS\n{}\n{derived_views}",
             snap.generation,
             snap.live_runs.len(),
-            uris.join(",\n")
+            crate::dedup::duckdb_spans_select(&uris, superseded(&self.io, &snap).await?.total() > 0)
         ))
     }
 
@@ -2257,8 +2259,16 @@ impl Kura {
         Ok(Some((bytes, total_size)))
     }
 
-    pub fn stats(&self) -> EngineStats {
+    /// `total_rows` counts each distinct `(trace_id, span_id)` once (superseded copies excluded).
+    pub async fn stats(&self) -> EngineStats {
         let snap = self.catalog.pin();
+        let superseded_rows = superseded(&self.io, &snap).await.map_or_else(
+            |e| {
+                tracing::warn!("stats: superseded-row count unavailable, reporting stored rows: {e}");
+                0
+            },
+            |d| d.total(),
+        );
         let wal_runs = snap
             .live_runs
             .iter()
@@ -2271,7 +2281,7 @@ impl Kura {
             live_runs: snap.live_runs.len(),
             wal_runs,
             compacted_runs,
-            total_rows: snap.live_runs.iter().map(|r| r.row_count as u64).sum(),
+            total_rows: snap.live_runs.iter().map(|r| r.row_count as u64).sum::<u64>() - superseded_rows,
             total_object_bytes: snap.live_runs.iter().map(|r| r.object_bytes).sum(),
             parquet_bytes: snap.live_runs.iter().map(|r| r.parquet.len).sum(),
             routes_bytes: snap.live_runs.iter().map(|r| r.routes.len).sum(),
@@ -2384,9 +2394,11 @@ async fn compact_one_batch(
     }
 
     let input_ids: Vec<String> = input_runs.iter().map(|r| r.id.clone()).collect();
+    // Losing copies of repeated spans (winner in any live run) are dropped from the output.
+    let dd = superseded(io, &catalog.pin()).await?;
     let mut read_futs = Vec::with_capacity(input_runs.len());
     for run in &input_runs {
-        read_futs.push(read_all_run_spans_uncached(io, run));
+        read_futs.push(read_live_run_spans(io, run, &dd));
     }
     // Cap concurrent WAL decoding at 2 to bound peak compaction RSS (~1.6 GB at 1M spans).
     let decoded_batches: Vec<Vec<Span>> = stream::iter(read_futs)
@@ -2402,6 +2414,7 @@ async fn compact_one_batch(
     let io_for_key = io.clone();
     let zstd_level = cfg.compact_zstd_level;
     let built_runs = tokio::task::spawn_blocking(move || {
+        let mut all_spans = dedup_batch(all_spans);
         all_spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
         let mut outputs = Vec::new();
         let mut remaining = all_spans;
@@ -2907,92 +2920,6 @@ fn resolve_nested_json<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'
     Some(cur)
 }
 
-/// Hash every client-supplied span field EXCEPT server-assigned `arrival_time_ms` so identical
-/// OTLP retries separated in time produce the exact same `auto:{digest}` idempotency key.
-fn batch_digest_hex(spans: &[Span]) -> Result<String> {
-    #[derive(Serialize)]
-    struct CanonicalSpanView<'a> {
-        trace_id: TraceId,
-        span_id: crate::model::SpanId,
-        parent_span_id: Option<crate::model::SpanId>,
-        thread_id: &'a ThreadId,
-        turn_index: i32,
-        agent: &'a str,
-        name: &'a str,
-        span_type: &'a str,
-        status: &'a str,
-        model: Option<&'a str>,
-        provider: Option<&'a str>,
-        tool_name: Option<&'a str>,
-        start_time_ms: i64,
-        end_time_ms: i64,
-        input_tokens: i32,
-        output_tokens: i32,
-        cost_usd: f64,
-        prompt: Option<&'a str>,
-        completion: Option<&'a str>,
-        tool_io_text: Option<&'a str>,
-        attributes_json: &'a str,
-    }
-
-    let mut hasher = blake3::Hasher::new();
-    let count = spans.len() as u64;
-    hasher.update(&count.to_le_bytes());
-    for s in spans {
-        // Explicit exhaustive destructuring so adding any new field to `Span` forces review here.
-        let Span {
-            trace_id,
-            span_id,
-            parent_span_id,
-            thread_id,
-            turn_index,
-            agent,
-            name,
-            span_type,
-            status,
-            model,
-            provider,
-            tool_name,
-            start_time_ms,
-            end_time_ms,
-            arrival_time_ms: _,
-            input_tokens,
-            output_tokens,
-            cost_usd,
-            prompt,
-            completion,
-            tool_io_text,
-            attributes_json,
-        } = s;
-        let view = CanonicalSpanView {
-            trace_id: *trace_id,
-            span_id: *span_id,
-            parent_span_id: *parent_span_id,
-            thread_id,
-            turn_index: *turn_index,
-            agent,
-            name,
-            span_type,
-            status,
-            model: model.as_deref(),
-            provider: provider.as_deref(),
-            tool_name: tool_name.as_deref(),
-            start_time_ms: *start_time_ms,
-            end_time_ms: *end_time_ms,
-            input_tokens: *input_tokens,
-            output_tokens: *output_tokens,
-            cost_usd: *cost_usd,
-            prompt: prompt.as_deref(),
-            completion: completion.as_deref(),
-            tool_io_text: tool_io_text.as_deref(),
-            attributes_json,
-        };
-        bincode::serialize_into(&mut hasher, &view)
-            .map_err(|e| KuraError::Internal(format!("batch digest encode: {e}")))?;
-    }
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3359,7 +3286,7 @@ mod tests {
             1
         );
         assert_eq!(engine1.query_fts_count_by_agent("needle").await.unwrap().len(), 1);
-        assert!(engine1.stats().disk_cache_entries > 0);
+        assert!(engine1.stats().await.disk_cache_entries > 0);
         drop(engine1);
 
         // Reopen a brand-new engine (empty RAM cache!) against the same S3 store + NVMe directory.
@@ -3435,7 +3362,7 @@ mod tests {
         // Wait briefly for background compactor to automatically compact WALs without calling compact_all!
         let mut saw_compacted = false;
         for _ in 0..40 {
-            if engine.stats().compacted_runs > 0 {
+            if engine.stats().await.compacted_runs > 0 {
                 saw_compacted = true;
                 break;
             }
@@ -3445,7 +3372,7 @@ mod tests {
 
         // Drain any tail WALs via compact_all; verify bounded run sizes (~3 compacted runs).
         engine.compact_all().await.unwrap();
-        let st = engine.stats();
+        let st = engine.stats().await;
         assert_eq!(st.wal_runs, 0);
         assert!(st.compacted_runs >= 3, "expected multiple bounded runs, got {}", st.compacted_runs);
         assert_eq!(st.total_rows, 27);
@@ -3707,7 +3634,7 @@ mod tests {
         assert!(engine.io.get_with_etag(&fresh_orphan).await.unwrap().is_some());
 
         // Prometheus exposition contains live counters & gauges.
-        let prom = engine.render_metrics();
+        let prom = engine.render_metrics().await;
         assert!(prom.contains("kura_ingest_batches_total 2"));
         assert!(prom.contains("kura_queries_total{query=\"trace\"} 2"));
         assert!(prom.contains("kura_live_runs 1"));
@@ -3994,7 +3921,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(engine.stats().total_rows, 2, "implicit digest batch_id must deduplicate retries");
+        assert_eq!(engine.stats().await.total_rows, 2, "implicit digest batch_id must deduplicate retries");
         assert_eq!(dup_rec.spans_accepted, 2);
 
         engine
@@ -4140,7 +4067,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(merge_eng.stats().compacted_runs, 4);
+        assert_eq!(merge_eng.stats().await.compacted_runs, 4);
         // Background compaction (force_drain=false) MUST merge those 4 small compacted runs into 1!
         let merged = compact_one_batch(
             &merge_eng.io,
@@ -4154,7 +4081,7 @@ mod tests {
         .await
         .unwrap();
         assert!(merged.is_some());
-        assert_eq!(merge_eng.stats().compacted_runs, 1);
+        assert_eq!(merge_eng.stats().await.compacted_runs, 1);
 
         // Graceful shutdown drains cleanly and rejects subsequent writes
         merge_eng.shutdown().await;
@@ -4227,11 +4154,11 @@ mod tests {
 
         // Verify DuckDB view SQL generation for both http and local sources + Range reads.
         let sql_http = writer
-            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans").await
             .unwrap();
         assert!(sql_http.contains(&format!("http://127.0.0.1:18095/v1/runs/{run_id}.parquet")));
         let sql_local = writer
-            .duckdb_view_sql("local", "http://127.0.0.1:18095", "kura_spans")
+            .duckdb_view_sql("local", "http://127.0.0.1:18095", "kura_spans").await
             .unwrap();
         assert!(sql_local.contains(local_file));
 
@@ -4476,7 +4403,7 @@ mod tests {
         let b2 = decode_otlp_json(otlp_payload).unwrap();
         let r2 = engine.ingest(b2).await.unwrap();
         assert_eq!(r1.run_id, r2.run_id, "OTLP retry must reuse original run_id");
-        assert_eq!(engine.stats().total_rows, 1, "OTLP retry must not duplicate spans");
+        assert_eq!(engine.stats().await.total_rows, 1, "OTLP retry must not duplicate spans");
 
         // H2 + H3 + H5 + M2:
         // - 60 old `timeout` spans all in ONE trace (trace 500)
@@ -4720,11 +4647,11 @@ mod tests {
             Err(KuraError::InvalidInput(_))
         ));
         assert!(matches!(
-            leg_engine.duckdb_view_sql("s3", "http://127.0.0.1:18095", "kura_spans"),
+            leg_engine.duckdb_view_sql("s3", "http://127.0.0.1:18095", "kura_spans").await,
             Err(KuraError::InvalidInput(_))
         ));
         assert!(leg_engine
-            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans").await
             .is_ok());
         assert_eq!(
             leg_engine.run_object_size(&fake_legacy_ref.id),
@@ -6002,7 +5929,7 @@ mod tests {
         // 3. DuckDB 4-view SQL (`kura_spans`, `kura_traces`, `kura_threads`, `kura_annotations`)
         //    + valid Parquet from `export_annotations_parquet()`!
         let view_sql = engine
-            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans")
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "kura_spans").await
             .unwrap();
         assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_spans\" AS"));
         assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_traces\" AS"));
@@ -6011,7 +5938,7 @@ mod tests {
         assert!(view_sql.contains("CREATE OR REPLACE VIEW \"kura_annotations\" AS"));
         assert!(view_sql.contains("http://127.0.0.1:18095/v1/annotations.parquet"));
         assert!(engine
-            .duckdb_view_sql("http", "http://127.0.0.1:18095", "1bad")
+            .duckdb_view_sql("http", "http://127.0.0.1:18095", "1bad").await
             .is_err());
 
         let ann_pq = engine.export_annotations_parquet().await.unwrap();
@@ -6060,7 +5987,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, KuraError::RateLimited(_)), "got: {err:?}");
         assert!(engine
-            .render_metrics()
+            .render_metrics().await
             .contains("kura_query_rejected_429_total 1"));
 
         // Verify HTTP layer emits real 429 + Retry-After: 1!

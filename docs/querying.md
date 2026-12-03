@@ -395,7 +395,7 @@ duckdb -c "$(curl -s http://127.0.0.1:18095/v1/duckdb/view.sql)" \
 
 `GET /v1/duckdb/view.sql` creates four views by default:
 
-1. `kura_spans` — All 22 span columns across every live `.krun` file in `CURRENT`.
+1. `kura_spans` — All 22 span columns across every live `.krun` file in `CURRENT`, one row per `(trace_id, span_id)`. When the snapshot holds superseded copies of repeated spans (see [repeated spans](instrumentation.md#handle-retries-and-validation-limits)), the view adds `QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY arrival_time_ms DESC, end_time_ms DESC, <commit order>) = 1`, so DuckDB keeps the same copy Kura serves. With no repeats the view is a plain `read_parquet` and pays no window cost.
 2. `kura_traces` — Trace-level rollup (`root_agent`, `root_status`, `duration_ms`, `span_count`, `error_span_count`, `has_error`, token and cost sums).
 3. `kura_threads` — Thread-level rollup (`agent`, `trace_count`, `span_count`, `duration_ms`, `has_error`, token and cost sums).
 4. `kura_annotations` — Effective live annotations served from Kura's cached `/v1/annotations.parquet` snapshot (active when `?source=http`; included as a commented hint for `?source=s3` and `?source=local`).

@@ -52,6 +52,8 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | `POST /v1/traces` | ingest | Ingest OTLP/protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`). Supports `Content-Encoding: gzip` and `zstd`. Max 256 MiB decompressed. |
 | `POST /v1/ingest` | ingest | Ingest canonical JSON `{ "batch_id"?, "spans": [...] }`. Supports `gzip` and `zstd`. Max 256 MiB decompressed. |
 
+Both ingest routes store each span identity `(trace_id, span_id)` once as far as every read is concerned. When the same identity arrives more than once, the winner is the copy with the largest `arrival_time_ms`, then the largest `end_time_ms`, then the latest commit (later position in a batch; a WAL run over a compacted run; a later WAL run over an earlier one; between two compacted runs, the newer run). Losing copies are dropped before the WAL run is written (repeats inside one batch), at compaction, or hidden at read time when they sit in another run, so `stats.total_rows`, search counts and hits, aggregates, trajectory queries, trace and thread loads, exports and `kura_spans` all count each span once. `spans_accepted` in the ingest receipt counts the rows written after in-batch repeats are dropped. The raw per-run files from `GET /v1/runs/{id}.parquet` still hold every stored copy until compaction removes it.
+
 ### Query, search, and analytics
 
 | Method & Path | Role | Description |
@@ -233,7 +235,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 | 12 | `tool_name` | `Utf8` | Yes | Tool name for tool spans. |
 | 13 | `start_time_ms` | `Int64` | No | Span start timestamp in epoch milliseconds. |
 | 14 | `end_time_ms` | `Int64` | No | Span end timestamp in epoch milliseconds. |
-| 15 | `arrival_time_ms` | `Int64` | No | Server arrival timestamp in epoch milliseconds (used by retention). |
+| 15 | `arrival_time_ms` | `Int64` | No | Server arrival timestamp in epoch milliseconds (used by retention, and to pick the winner when a span is sent more than once). |
 | 16 | `input_tokens` | `Int32` | No | Input / prompt token count. |
 | 17 | `output_tokens` | `Int32` | No | Output / completion token count. |
 | 18 | `cost_usd` | `Float64` | No | Estimated span cost in USD. |

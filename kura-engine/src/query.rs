@@ -11,18 +11,19 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
 
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
+use crate::dedup::{live_candidates, strip_fts_match, superseded, SpanKey};
 use crate::index::{
     can_use_fast_fts, candidate_rows_for_fragments_async, extract_alnum_fragments,
     lower_like_duckdb, match_substring_rows_and_counts,
 };
 use crate::model::{
     AgentCount, GroupCount, KuraError, MetadataFilter, MetadataRow, Result, SearchCountMode,
-    SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit, SearchSpansResponse, Span,
-    TailSpanEvent, ThreadId, ThreadSummary, TraceId, TraceSpan,
+    SearchRequest, SearchResponse, SearchReturnMode, SearchSpanHit, SearchSpansResponse,
+    TailSpanEvent, ThreadSummary, TraceId, TraceSpan,
 };
 use crate::run::{
     build_thread_summaries_from_spans, load_cols, load_filter, load_fts, load_routes,
-    read_all_run_spans_uncached, read_row_groups_full_spans, read_row_groups_trace_spans,
+    read_all_run_spans_uncached, read_row_groups_trace_spans,
     read_row_groups_trace_spans_uncached, scan_row_group_fts_fallback_uncached, RowGroupRange,
     RoutesSidecar, RunRef, TextColumnReader,
 };
@@ -32,8 +33,12 @@ use crate::search::{
     row_group_key, run_may_match_time_bounds, validate_group_by, verify_row_resolved, Expr, ResolvedExpr,
 };
 use crate::store::RunIo;
+pub(crate) use crate::trace_load::{
+    execute_thread_detail_query, execute_thread_query, execute_trace_detail_query,
+    execute_trace_query,
+};
 
-fn select_overlapping_row_groups<'a>(
+pub(crate) fn select_overlapping_row_groups<'a>(
     row_groups: &'a [RowGroupRange],
     intervals: &[(u32, u32)],
 ) -> Vec<&'a RowGroupRange> {
@@ -50,122 +55,27 @@ fn select_overlapping_row_groups<'a>(
 
 const MAX_CONCURRENT_RUN_READS: usize = 16;
 
-async fn query_trace_in_run(io: &RunIo, run: &RunRef, trace_id: TraceId) -> Result<Vec<TraceSpan>> {
-    let routes = load_routes(io, run).await?;
-    let Ok(pos) = routes.traces.binary_search_by_key(&trace_id, |(tid, _)| *tid) else {
-        return Ok(Vec::new());
-    };
-    let intervals = &routes.traces[pos].1;
-    let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
-    let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, intervals).await?;
-    Ok(spans.into_iter().filter(|s| s.trace_id == trace_id).collect())
-}
-
-async fn query_thread_in_run(
-    io: &RunIo,
-    run: &RunRef,
-    thread_id: &ThreadId,
-) -> Result<Vec<TraceSpan>> {
-    let routes = load_routes(io, run).await?;
-    let Ok(pos) = routes
-        .threads
-        .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id.0.as_str()))
-    else {
-        return Ok(Vec::new());
-    };
-    let (_, lo, hi) = &routes.threads[pos];
-    let intervals = [(*lo, *hi)];
-    let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
-    let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
-    Ok(spans
-        .into_iter()
-        .filter(|s| s.thread_id == *thread_id)
-        .collect())
-}
-
 async fn query_filter_in_run(
     io: &RunIo,
     run: &RunRef,
     filter: &MetadataFilter,
+    exclude: Option<&HashSet<SpanKey>>,
 ) -> Result<Vec<MetadataRow>> {
     let sidecar = load_filter(io, run).await?;
-    Ok(sidecar.query_top_k(filter))
+    Ok(sidecar.query_top_k(filter, exclude))
 }
 
-async fn query_fts_in_run(io: &RunIo, run: &RunRef, needle: &str) -> Result<Vec<AgentCount>> {
+async fn query_fts_in_run(
+    io: &RunIo,
+    run: &RunRef,
+    needle: &str,
+    mask: Option<&RoaringBitmap>,
+) -> Result<Vec<AgentCount>> {
     let fts = load_fts(io, run).await?;
-    Ok(match_substring_rows_and_counts(io, run, &fts, needle)
-        .await?
-        .map(|(_, counts)| counts)
-        .unwrap_or_default())
-}
-
-/// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
-pub(crate) async fn execute_trace_query(
-    io: &RunIo,
-    manifest: &Manifest,
-    trace_id: TraceId,
-) -> Result<Vec<TraceSpan>> {
-    let tid_bytes = trace_id.0.to_be_bytes();
-    let mut futs = Vec::new();
-    for run in &manifest.live_runs {
-        if run.min_trace_id <= trace_id
-            && trace_id <= run.max_trace_id
-            && run
-                .trace_bloom
-                .as_ref()
-                .is_none_or(|b| b.might_contain_bytes(&tid_bytes))
-        {
-            futs.push(query_trace_in_run(io, run, trace_id));
-        }
+    match match_substring_rows_and_counts(io, run, &fts, needle).await? {
+        Some(hit) => Ok(strip_fts_match(&fts, hit, mask)?.1),
+        None => Ok(Vec::new()),
     }
-    let results: Vec<Vec<TraceSpan>> = stream::iter(futs)
-        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
-        .try_collect()
-        .await?;
-
-    let mut all: Vec<TraceSpan> = results.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
-        a.start_time_ms
-            .cmp(&b.start_time_ms)
-            .then_with(|| a.span_id.cmp(&b.span_id))
-    });
-    Ok(all)
-}
-
-/// Query (d): reconstruct full multi-turn thread across all traces sharing `thread_id`,
-/// ordered `(turn_index, start_time_ms, span_id)`.
-pub(crate) async fn execute_thread_query(
-    io: &RunIo,
-    manifest: &Manifest,
-    thread_id: &ThreadId,
-) -> Result<Vec<TraceSpan>> {
-    let th_bytes = thread_id.0.as_bytes();
-    let mut futs = Vec::new();
-    for run in &manifest.live_runs {
-        if run.min_thread_id.as_str() <= thread_id.0.as_str()
-            && thread_id.0.as_str() <= run.max_thread_id.as_str()
-            && run
-                .thread_bloom
-                .as_ref()
-                .is_none_or(|b| b.might_contain_bytes(th_bytes))
-        {
-            futs.push(query_thread_in_run(io, run, thread_id));
-        }
-    }
-    let results: Vec<Vec<TraceSpan>> = stream::iter(futs)
-        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
-        .try_collect()
-        .await?;
-
-    let mut all: Vec<TraceSpan> = results.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
-        a.turn_index
-            .cmp(&b.turn_index)
-            .then_with(|| a.start_time_ms.cmp(&b.start_time_ms))
-            .then_with(|| a.span_id.cmp(&b.span_id))
-    });
-    Ok(all)
 }
 
 /// Query (b): recent runs metadata filter + top-K newest. Reads ZERO wide-column bytes.
@@ -174,10 +84,11 @@ pub(crate) async fn execute_filter_query(
     manifest: &Manifest,
     filter: &MetadataFilter,
 ) -> Result<Vec<MetadataRow>> {
+    let dd = superseded(io, manifest).await?;
     let mut futs = Vec::new();
     for run in &manifest.live_runs {
         if run.max_start_ms >= filter.window_start_ms && run.min_start_ms <= filter.window_end_ms {
-            futs.push(query_filter_in_run(io, run, filter));
+            futs.push(query_filter_in_run(io, run, filter, dd.loser_ids(run)));
         }
     }
     let results: Vec<Vec<MetadataRow>> = stream::iter(futs)
@@ -204,11 +115,12 @@ pub(crate) async fn execute_fts_count_by_agent(
     needle: &str,
 ) -> Result<Vec<AgentCount>> {
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    let dd = superseded(io, manifest).await?;
 
     if can_use_fast_fts(needle) {
         let mut futs = Vec::with_capacity(manifest.live_runs.len());
         for run in &manifest.live_runs {
-            futs.push(query_fts_in_run(io, run, needle));
+            futs.push(query_fts_in_run(io, run, needle, dd.mask(run)));
         }
         let per_run: Vec<Vec<AgentCount>> = stream::iter(futs)
             .buffer_unordered(MAX_CONCURRENT_RUN_READS)
@@ -234,7 +146,7 @@ pub(crate) async fn execute_fts_count_by_agent(
             } else {
                 None
             };
-
+            let candidate_intervals = live_candidates(candidate_intervals, dd.mask(run), run.row_count);
             let routes = load_routes(io, run).await?;
             let rgs: Vec<&RowGroupRange> = match candidate_intervals.as_deref() {
                 Some(ivs) => select_overlapping_row_groups(&routes.row_groups, ivs),
@@ -280,120 +192,32 @@ pub(crate) async fn execute_fts_count_by_agent(
     Ok(out)
 }
 
-async fn query_trace_detail_in_run(io: &RunIo, run: &RunRef, trace_id: TraceId) -> Result<Vec<Span>> {
-    let routes = load_routes(io, run).await?;
-    let Ok(pos) = routes.traces.binary_search_by_key(&trace_id, |(tid, _)| *tid) else {
-        return Ok(Vec::new());
-    };
-    let intervals = &routes.traces[pos].1;
-    let rgs = select_overlapping_row_groups(&routes.row_groups, intervals);
-    let spans = read_row_groups_full_spans(io, run, &routes, &rgs, intervals).await?;
-    Ok(spans.into_iter().filter(|s| s.trace_id == trace_id).collect())
-}
+type RunThreads<'a> = (Arc<RoutesSidecar>, Vec<ThreadSummary>, Option<&'a RoaringBitmap>);
 
-async fn query_thread_detail_in_run(
+async fn load_thread_summaries_in_run<'a>(
     io: &RunIo,
     run: &RunRef,
-    thread_id: &ThreadId,
-) -> Result<Vec<Span>> {
+    mask: Option<&'a RoaringBitmap>,
+) -> Result<RunThreads<'a>> {
     let routes = load_routes(io, run).await?;
-    let Ok(pos) = routes
-        .threads
-        .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id.0.as_str()))
-    else {
-        return Ok(Vec::new());
+    let summaries = if routes.has_thread_summaries || routes.threads.is_empty() {
+        routes.thread_summaries.clone()
+    } else {
+        // Legacy v1 run (written before `thread_summaries` existed): derive summaries from Parquet.
+        build_thread_summaries_from_spans(&read_all_run_spans_uncached(io, run).await?)
     };
-    let (_, lo, hi) = &routes.threads[pos];
-    let intervals = [(*lo, *hi)];
-    let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
-    let spans = read_row_groups_full_spans(io, run, &routes, &rgs, &intervals).await?;
-    Ok(spans
-        .into_iter()
-        .filter(|s| s.thread_id == *thread_id)
-        .collect())
+    let summaries = match mask {
+        Some(m) => crate::dedup::live_thread_summaries(io, run, &routes, summaries, m).await?,
+        None => summaries,
+    };
+    Ok((routes, summaries, mask))
 }
 
-/// Full 22-column trace read for the UI detail inspector (`?detail=1`).
-pub(crate) async fn execute_trace_detail_query(
-    io: &RunIo,
-    manifest: &Manifest,
-    trace_id: TraceId,
-) -> Result<Vec<Span>> {
-    let tid_bytes = trace_id.0.to_be_bytes();
-    let mut futs = Vec::new();
-    for run in &manifest.live_runs {
-        if run.min_trace_id <= trace_id
-            && trace_id <= run.max_trace_id
-            && run
-                .trace_bloom
-                .as_ref()
-                .is_none_or(|b| b.might_contain_bytes(&tid_bytes))
-        {
-            futs.push(query_trace_detail_in_run(io, run, trace_id));
-        }
-    }
-    let results: Vec<Vec<Span>> = stream::iter(futs)
-        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
-        .try_collect()
-        .await?;
-    let mut all: Vec<Span> = results.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
-        a.start_time_ms
-            .cmp(&b.start_time_ms)
-            .then_with(|| a.span_id.cmp(&b.span_id))
-    });
-    Ok(all)
-}
-
-/// Full 22-column thread read for the UI detail inspector (`?detail=1`).
-pub(crate) async fn execute_thread_detail_query(
-    io: &RunIo,
-    manifest: &Manifest,
-    thread_id: &ThreadId,
-) -> Result<Vec<Span>> {
-    let th_bytes = thread_id.0.as_bytes();
-    let mut futs = Vec::new();
-    for run in &manifest.live_runs {
-        if run.min_thread_id.as_str() <= thread_id.0.as_str()
-            && thread_id.0.as_str() <= run.max_thread_id.as_str()
-            && run
-                .thread_bloom
-                .as_ref()
-                .is_none_or(|b| b.might_contain_bytes(th_bytes))
-        {
-            futs.push(query_thread_detail_in_run(io, run, thread_id));
-        }
-    }
-    let results: Vec<Vec<Span>> = stream::iter(futs)
-        .buffer_unordered(MAX_CONCURRENT_RUN_READS)
-        .try_collect()
-        .await?;
-    let mut all: Vec<Span> = results.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
-        a.turn_index
-            .cmp(&b.turn_index)
-            .then_with(|| a.start_time_ms.cmp(&b.start_time_ms))
-            .then_with(|| a.span_id.cmp(&b.span_id))
-    });
-    Ok(all)
-}
-
-async fn load_thread_summaries_in_run(
-    io: &RunIo,
-    run: &RunRef,
-) -> Result<(Arc<RoutesSidecar>, Vec<ThreadSummary>)> {
-    let routes = load_routes(io, run).await?;
-    if routes.has_thread_summaries || routes.threads.is_empty() {
-        let summaries = routes.thread_summaries.clone();
-        return Ok((routes, summaries));
-    }
-    // Legacy v1 run (written before `thread_summaries` existed): derive summaries from Parquet.
-    let spans = read_all_run_spans_uncached(io, run).await?;
-    let summaries = build_thread_summaries_from_spans(&spans);
-    Ok((routes, summaries))
-}
-
-fn collect_thread_traces_in_routes(routes: &RoutesSidecar, thread_id: &str, out: &mut HashSet<TraceId>) {
+fn collect_thread_traces_in_routes(
+    (routes, _, mask): &RunThreads<'_>,
+    thread_id: &str,
+    out: &mut HashSet<TraceId>,
+) {
     let Ok(pos) = routes
         .threads
         .binary_search_by(|(th, _, _)| th.as_str().cmp(thread_id))
@@ -402,7 +226,7 @@ fn collect_thread_traces_in_routes(routes: &RoutesSidecar, thread_id: &str, out:
     };
     let (_, lo, hi) = &routes.threads[pos];
     for (tid, intervals) in &routes.traces {
-        if intervals.iter().any(|&(a, b)| a < *hi && b > *lo) {
+        if intervals.iter().any(|&(a, b)| crate::dedup::has_live_rows(*mask, a.max(*lo), b.min(*hi))) {
             out.insert(*tid);
         }
     }
@@ -418,11 +242,12 @@ pub(crate) async fn execute_list_threads(
     agent_filter: Option<&str>,
     status_filter: Option<&str>,
 ) -> Result<Vec<ThreadSummary>> {
+    let dd = superseded(io, manifest).await?;
     let mut futs = Vec::with_capacity(manifest.live_runs.len());
     for run in &manifest.live_runs {
-        futs.push(load_thread_summaries_in_run(io, run));
+        futs.push(load_thread_summaries_in_run(io, run, dd.mask(run)));
     }
-    let per_run: Vec<(Arc<RoutesSidecar>, Vec<ThreadSummary>)> = stream::iter(futs)
+    let per_run: Vec<RunThreads<'_>> = stream::iter(futs)
         .buffer_unordered(MAX_CONCURRENT_RUN_READS)
         .try_collect()
         .await?;
@@ -433,7 +258,7 @@ pub(crate) async fn execute_list_threads(
     }
 
     let mut merged: BTreeMap<String, MergedThread> = BTreeMap::new();
-    for (run_idx, (_routes, summaries)) in per_run.iter().enumerate() {
+    for (run_idx, (_routes, summaries, _)) in per_run.iter().enumerate() {
         for s in summaries {
             merged
                 .entry(s.thread_id.clone())
@@ -499,7 +324,7 @@ pub(crate) async fn execute_list_threads(
         if m.run_indices.len() >= 2 {
             let mut distinct = HashSet::new();
             for &ridx in &m.run_indices {
-                collect_thread_traces_in_routes(&per_run[ridx].0, &m.summary.thread_id, &mut distinct);
+                collect_thread_traces_in_routes(&per_run[ridx], &m.summary.thread_id, &mut distinct);
             }
             if !distinct.is_empty() {
                 m.summary.trace_count = distinct.len() as u32;
@@ -594,6 +419,7 @@ pub(crate) async fn execute_fts_search_spans(
     let needle_lower = lower_like_duckdb(needle);
     let mut totals: BTreeMap<String, u64> = BTreeMap::new();
     let mut hits: Vec<SearchSpanHit> = Vec::new();
+    let dd = superseded(io, manifest).await?;
 
     // Visit newest runs first so the returned `hits` prioritize recent agent activity.
     let mut runs_newest: Vec<&RunRef> = manifest.live_runs.iter().collect();
@@ -603,9 +429,8 @@ pub(crate) async fn execute_fts_search_spans(
         let mut global_candidates: Vec<(i64, usize, u32)> = Vec::new();
         for (run_idx, run) in runs_newest.iter().enumerate() {
             let fts = load_fts(io, run).await?;
-            if let Some((bm, counts)) =
-                match_substring_rows_and_counts(io, run, &fts, needle).await?
-            {
+            if let Some(hit) = match_substring_rows_and_counts(io, run, &fts, needle).await? {
+                let (bm, counts) = strip_fts_match(&fts, hit, dd.mask(run))?;
                 for ac in counts {
                     *totals.entry(ac.agent).or_insert(0) += ac.match_count;
                 }
@@ -651,7 +476,7 @@ pub(crate) async fn execute_fts_search_spans(
             } else {
                 None
             };
-
+            let candidate_intervals = live_candidates(candidate_intervals, dd.mask(run), run.row_count);
             let routes = load_routes(io, run).await?;
             let rgs: Vec<&RowGroupRange> = match candidate_intervals.as_deref() {
                 Some(ivs) => select_overlapping_row_groups(&routes.row_groups, ivs),
@@ -865,6 +690,7 @@ pub(crate) async fn execute_complex_search_with_max_limit(
         .filter(|r| run_may_match_time_bounds(&expr, r.min_start_ms, r.max_start_ms))
         .collect();
     runs_newest.sort_by(|a, b| b.max_start_ms.cmp(&a.max_start_ms));
+    let dd = superseded(io, manifest).await?;
 
     let mut total_matches = 0u64;
     let mut total_matches_upper_bound = 0u64;
@@ -903,7 +729,7 @@ pub(crate) async fn execute_complex_search_with_max_limit(
         } else {
             None
         };
-        let eval = eval_expr_in_run(
+        let mut eval = eval_expr_in_run(
             io,
             run,
             &fts,
@@ -913,6 +739,8 @@ pub(crate) async fn execute_complex_search_with_max_limit(
             &expr,
         )
         .await?;
+        dd.strip(run, &mut eval.surely);
+        dd.strip(run, &mut eval.maybe);
         if eval.surely.is_empty() && eval.maybe.is_empty() {
             continue;
         }

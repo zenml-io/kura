@@ -346,7 +346,7 @@ async fn execute_tool(
     access: McpAccess,
 ) -> Result<Value, ToolCallErr> {
     match name {
-        "kura_stats" => serde_json::to_value(engine.stats()).map_err(|e| ToolCallErr::Execution(e.to_string())),
+        "kura_stats" => serde_json::to_value(engine.stats().await).map_err(|e| ToolCallErr::Execution(e.to_string())),
         "kura_search" => {
             let req: SearchRequest = serde_json::from_value(args)
                 .map_err(|e| ToolCallErr::Execution(format!("invalid kura_search args: {e}")))?;
@@ -484,7 +484,7 @@ async fn execute_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("kura_spans");
             let sql = engine
-                .duckdb_view_sql(source, base_url, view)
+                .duckdb_view_sql(source, base_url, view).await
                 .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
             let sql = crate::auth::with_duckdb_auth(sql, source, base_url, access.auth_enforced);
             Ok(json!({ "sql": sql }))

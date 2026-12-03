@@ -1836,7 +1836,13 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
 }
 
 impl FilterSidecar {
-    pub(crate) fn query_top_k(&self, filter: &MetadataFilter) -> Vec<MetadataRow> {
+    /// Newest `top_k` rows of one `(agent, status)` group, skipping identities in `exclude`
+    /// (copies superseded by a newer copy in another run).
+    pub(crate) fn query_top_k(
+        &self,
+        filter: &MetadataFilter,
+        exclude: Option<&std::collections::HashSet<(u128, u128)>>,
+    ) -> Vec<MetadataRow> {
         let Ok(idx) = self.groups.binary_search_by(|g| {
             g.agent
                 .cmp(&filter.agent)
@@ -1858,6 +1864,9 @@ impl FilterSidecar {
             if r.start_time_ms < filter.window_start_ms {
                 break; // rows are sorted start_time_ms DESC
             }
+            if exclude.is_some_and(|ex| ex.contains(&(r.trace_id, r.span_id))) {
+                continue;
+            }
             out.push(MetadataRow {
                 trace_id: TraceId(r.trace_id).to_ulid_string(),
                 span_id: SpanId(r.span_id).to_ulid_string(),
@@ -1877,7 +1886,7 @@ impl FilterSidecar {
 /// Contiguous byte window covering the physical chunks of `columns` inside one row group.
 /// Always ONE range per row group: chunks between two selected columns are read through instead of
 /// paying another S3 round trip.
-fn column_chunk_window(
+pub(crate) fn column_chunk_window(
     metadata: &ParquetMetaData,
     rg: &RowGroupRange,
     columns: &[usize],

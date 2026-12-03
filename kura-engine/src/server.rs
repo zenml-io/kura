@@ -174,7 +174,7 @@ async fn handle_metrics(State(state): State<ServerState>) -> Response {
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        state.engine.render_metrics(),
+        state.engine.render_metrics().await,
     )
         .into_response()
 }
@@ -254,7 +254,7 @@ async fn handle_healthz() -> Json<serde_json::Value> {
 }
 
 async fn handle_readyz(State(state): State<ServerState>) -> Response {
-    let st = state.engine.stats();
+    let st = state.engine.stats().await;
     if state.engine.is_fenced_out() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -270,7 +270,7 @@ async fn handle_readyz(State(state): State<ServerState>) -> Response {
 }
 
 async fn handle_stats(State(state): State<ServerState>) -> impl IntoResponse {
-    Json(state.engine.stats())
+    Json(state.engine.stats().await)
 }
 
 async fn handle_otlp_traces(
@@ -517,7 +517,7 @@ async fn handle_duckdb_view_sql(
     });
     let sql = state
         .engine
-        .duckdb_view_sql(source, &base_url, view)
+        .duckdb_view_sql(source, &base_url, view).await
         .map_err(map_err)?;
     let sql = with_duckdb_auth(sql, source, &base_url, caller.auth_enforced);
     Ok((
