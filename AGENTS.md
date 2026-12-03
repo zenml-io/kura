@@ -13,7 +13,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`, `fuzz_tests`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `infix`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`, `fuzz_tests`).
   - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly via `GET /v1/duckdb/view.sql` (`kura_spans`, `kura_traces`, `kura_threads`, plus `kura_annotations` over cached `/v1/annotations.parquet`) with zero extra bytes.
   - Late evaluator scores/labels (targeting traces, spans, or whole `thread_id`s) live in immutable compacted `annotations/{ulid}.kannot` objects referenced in `CURRENT` (v2 manifest with persisted `retired_runs`, `recent_ops`, and `revoked_run_ids`).
   - Read/search/aggregate/pattern/export queries are guarded by `--max-concurrent-queries` (`429 Too Many Requests` + `Retry-After: 1`) and `--query-timeout-secs` (`504 Gateway Timeout`).

@@ -10,6 +10,7 @@ mod catalog;
 mod disk_cache;
 mod engine;
 mod index;
+mod infix;
 mod local_store;
 pub mod mcp;
 mod metrics;
