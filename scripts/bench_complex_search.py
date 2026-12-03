@@ -240,7 +240,7 @@ def http_json(url: str, payload: dict[str, Any] | None = None, method: str | Non
         return json.loads(resp.read().decode())
 
 
-def wait_ready(port: int, proc: subprocess.Popen[bytes]) -> None:
+def wait_ready(port: int, proc: subprocess.Popen[bytes], log_path: Path | None = None) -> None:
     for _ in range(100):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/healthz", timeout=1) as r:
@@ -248,7 +248,13 @@ def wait_ready(port: int, proc: subprocess.Popen[bytes]) -> None:
                     return
         except Exception:
             if proc.poll() is not None:
-                raise RuntimeError(f"kura exited early: {proc.stderr.read().decode()}")
+                if log_path is not None and log_path.exists():
+                    err = log_path.read_text(errors="replace")[-4000:]
+                elif proc.stderr is not None:
+                    err = proc.stderr.read().decode(errors="replace")
+                else:
+                    err = ""
+                raise RuntimeError(f"kura exited early ({proc.returncode}): {err}")
             time.sleep(0.05)
     raise RuntimeError("kura healthz timeout")
 
@@ -269,22 +275,24 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         data_dir = Path(td) / "kura_data"
+        log_path = Path(td) / "kura.stderr.log"
         port = 18115
-        proc = subprocess.Popen(
-            [
-                str(args.bin),
-                "--data-dir",
-                str(data_dir),
-                "--listen",
-                f"127.0.0.1:{port}",
-                "--auto-compact-wal-runs",
-                "0",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        with log_path.open("ab") as log_file:
+            proc = subprocess.Popen(
+                [
+                    str(args.bin),
+                    "--data-dir",
+                    str(data_dir),
+                    "--listen",
+                    f"127.0.0.1:{port}",
+                    "--auto-compact-wal-runs",
+                    "0",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=log_file,
+            )
         try:
-            wait_ready(port, proc)
+            wait_ready(port, proc, log_path)
             t_ing = time.perf_counter()
             for start in range(0, args.spans, args.batch_size):
                 batch = generate_batch(rng, vocab, start, min(args.batch_size, args.spans - start), now_ms)
@@ -385,20 +393,21 @@ def main() -> None:
             # Restart Kura cleanly so first run warms from disk, then compare apples-to-apples!
             proc.terminate()
             proc.wait(timeout=5)
-            proc = subprocess.Popen(
-                [
-                    str(args.bin),
-                    "--data-dir",
-                    str(data_dir),
-                    "--listen",
-                    f"127.0.0.1:{port}",
-                    "--auto-compact-wal-runs",
-                    "0",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            wait_ready(port, proc)
+            with log_path.open("ab") as log_file:
+                proc = subprocess.Popen(
+                    [
+                        str(args.bin),
+                        "--data-dir",
+                        str(data_dir),
+                        "--listen",
+                        f"127.0.0.1:{port}",
+                        "--auto-compact-wal-runs",
+                        "0",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_file,
+                )
+            wait_ready(port, proc, log_path)
 
             def median_ms(fn: Any) -> tuple[float, Any]:
                 fn()  # warm-up
@@ -458,7 +467,10 @@ def main() -> None:
                 assert count_ok and hits_ok, f"{label}: {parity}"
             if args.results:
                 args.results.parent.mkdir(parents=True, exist_ok=True)
-                args.results.write_text(json.dumps({"spans": args.spans, "queries": results}, indent=2))
+                storage = {k: stats[k] for k in ("total_object_bytes", "parquet_bytes", "fts_bytes")}
+                args.results.write_text(
+                    json.dumps({"spans": args.spans, "storage": storage, "queries": results}, indent=2)
+                )
             print(
                 f"\nALL {len(queries)} COMPLEX QUERIES PASSED EXACT DUCKDB PARITY "
                 "(counts + newest-20 hit IDs and order)!"
