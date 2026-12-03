@@ -82,6 +82,8 @@ flowchart LR
 
 - **Formally verified manifest protocol & DST:** Kura's `CURRENT` CAS fencing, lost-response reconciliation, persisted `retired_runs` grace window, multi-generation reader pins, and orphan GC are modeled in TLA+ ([`formal/KuraManifestProtocol.tla`](formal/KuraManifestProtocol.tla) — **49.0M states / 7.71M distinct states, depth 31, 0 errors** in `everystate 0.4.2`) and cross-checked against real Rust execution via a seeded `FaultyCasStore` deterministic simulation suite and `everystate conform`. See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).
 
+- **Known scaling limit:** every commit rewrites the whole `CURRENT` manifest, which carries per-run Bloom filters (~10–25 KB per compacted run), so commit cost grows linearly with retained data: ~66 ms locally at 1,200 runs / 12.6 MB. That is comfortable to tens of millions of retained spans per `--s3-prefix`; see [docs/MANIFEST_SCALING.md](docs/MANIFEST_SCALING.md) for measurements and mitigation options.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, HTTP/Rust API contract, and design trade-offs.
 
 ---
