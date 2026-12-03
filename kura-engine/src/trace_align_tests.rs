@@ -364,5 +364,16 @@ async fn diff_endpoint_aligns_a_passing_and_a_failing_run() {
     assert_eq!(body["alignment"]["first_divergence"]["kind"], "missing_step");
     assert_eq!(body["alignment"]["algorithm"], "lcs");
     assert_eq!(body["alignment"]["edit_script"][1], json!({"op": "delete", "a_start": 3, "len": 1}));
+
+    // End-to-end prompt-only divergence through `diff_traces`.
+    let mut prompt_diff = run(73, &[(None, "ok", ""), (Some("search"), "ok", "q"), (Some("verify"), "ok", "v"), (Some("submit"), "ok", "s")]);
+    prompt_diff[1].prompt = Some("updated system prompt".to_string());
+    e.ingest(SpanBatch { batch_id: None, spans: prompt_diff }).await.unwrap();
+    let c = TraceId(73).to_ulid_string();
+    let prompt_req: TraceDiffRequest = serde_json::from_value(json!({"trace_a": a, "trace_b": c, "align": true})).unwrap();
+    let prompt_al = e.diff_traces(&prompt_req).await.unwrap().alignment.expect("alignment");
+    assert_eq!(divergence(&prompt_al), (1, 1, "prompt_changed".to_string()));
+    assert_eq!(prompt_al.changed_steps, 1);
+    assert_eq!(prompt_al.edit_script[1].changes, vec!["prompt".to_string()]);
     e.shutdown().await;
 }

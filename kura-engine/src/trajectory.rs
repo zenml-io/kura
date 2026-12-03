@@ -1121,13 +1121,17 @@ pub(crate) async fn execute_trace_diff(
     let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
     let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
 
-    let prompt_hashes = |spans: &[Span]| -> HashMap<String, u64> {
-        spans
-            .iter()
-            .map(|s| (s.span_id.to_ulid_string(), hash_opt_text64(s.prompt.as_deref())))
-            .collect()
+    let (prompts_a, prompts_b) = if req.align {
+        let prompt_hashes = |spans: &[Span]| -> HashMap<String, u64> {
+            spans
+                .iter()
+                .map(|s| (s.span_id.to_ulid_string(), hash_opt_text64(s.prompt.as_deref())))
+                .collect()
+        };
+        (prompt_hashes(&spans_a), prompt_hashes(&spans_b))
+    } else {
+        (HashMap::new(), HashMap::new())
     };
-    let (prompts_a, prompts_b) = (prompt_hashes(&spans_a), prompt_hashes(&spans_b));
     let steps_a = spans_to_steps(spans_a);
     let steps_b = spans_to_steps(spans_b);
     let alignment = req.align.then(|| {
