@@ -4,7 +4,7 @@ Kura gives you six ways to read stored traces, depending on the question you are
 
 - `POST /v1/search` for keyword, phrase, metadata, JSON attribute, and annotation search.
 - `POST /v1/aggregate` for fast sidecar-only counts, error rates, latency percentiles, costs, and score averages.
-- `POST /v1/traces/query`, `POST /v1/threads/query`, and `POST /v1/traces/diff` for agent failure patterns and trajectory comparisons.
+- `POST /v1/traces/query`, `POST /v1/threads/query`, `POST /v1/traces/diff`, and `POST /v1/traces/variants` for agent failure patterns, trajectory comparisons, and the most common (and rarest) step orders.
 - `GET /v1/traces/{trace_id}` and `GET /v1/threads/{thread_id}` for streaming full span payloads.
 - `GET /v1/tail` for watching newly committed spans live over Server-Sent Events (SSE).
 - `GET /v1/duckdb/view.sql` and `POST /v1/export` for ad-hoc SQL and eval dataset exports.
@@ -296,6 +296,73 @@ Kura matches up the steps of both runs (longest common subsequence over `span_ty
 ```
 
 Read it as: the first three steps are identical, then run B is missing `verify`, and the `submit` step that follows exists in both runs but with a different status. `index_a` / `index_b` index `steps_a` / `steps_b` in the same response. See [the aligned diff reference](reference.md#aligned-trace-diff-reference) for every `kind` and the cost bound on long traces.
+
+### Group traces by step order (variants)
+
+Every query above needs you to know what to look for. `POST /v1/traces/variants` answers a question that needs no guess: what do runs usually look like, and which ones are unusual? Kura turns each trace into its sequence of steps, groups traces with the same sequence, and returns one row per group, most common first:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/variants \
+  -H 'content-type: application/json' \
+  -d '{
+    "q": "agent:refund-bot",
+    "window_start_ms": 1767225600000,
+    "sequence_by": "tool_name",
+    "collapse_repeats": true,
+    "rename_rules": [{ "match": "glob", "pattern": "lookup_order_v*", "replace": "lookup_order" }],
+    "limit": 10
+  }'
+```
+
+```json
+{
+  "sequence_by": "tool_name",
+  "collapse_repeats": true,
+  "max_steps": 30,
+  "total_traces": 1000,
+  "distinct_variants": 4,
+  "variants": [
+    { "sequence": ["verify_identity", "lookup_order", "issue_refund"], "truncated": false, "trace_count": 710, "share": 0.71,
+      "error_count": 7, "error_rate": 0.01, "p50_duration_ms": 8200, "avg_cost_usd": 0.031, "example_trace_ids": ["01JF..."] },
+    { "sequence": ["verify_identity", "lookup_order+", "issue_refund"], "truncated": false, "trace_count": 220, "share": 0.22,
+      "error_count": 7, "error_rate": 0.03, "p50_duration_ms": 11900, "avg_cost_usd": 0.044, "example_trace_ids": ["01JF..."] },
+    { "sequence": ["lookup_order", "issue_refund"], "truncated": false, "trace_count": 30, "share": 0.03,
+      "error_count": 12, "error_rate": 0.4, "p50_duration_ms": 5100, "avg_cost_usd": 0.019, "example_trace_ids": ["01JF..."] }
+  ],
+  "other_variants": 1,
+  "other_traces": 40,
+  "spans_scanned": 6120
+}
+```
+
+The third row is the finding: 3% of runs skip `verify_identity`, and they fail far more often. Put one example trace from a common row and one from a rare row into `POST /v1/traces/diff` to see the difference step by step.
+
+How each trace becomes a sequence:
+
+1. Kura puts the trace's spans in the same step order that `POST /v1/traces/diff` and step patterns use: `start_time_ms`, then tree depth (a parent before its children), then `span_hash`. Spans that overlap in time (sub-agents, parallel tool calls) always come out in the same order.
+2. Each span gives one step named by `sequence_by`: `tool_name` (default; only tool calls count), `span_type`, or `name`. Spans with an empty value are skipped.
+3. `rename_rules` clean noisy names. A rule matches the whole value (`exact`, `prefix`, or `glob` with `*` and `?`), the first matching rule wins, and the value becomes `replace`. `"replace": ""` drops the step.
+4. `collapse_repeats: true` turns two or more identical steps in a row (`A, A, A`) into one step `A+`. A single `A` stays `A`, so `[A, B]` and `[A+, B]` are different rows.
+5. Rows group traces by their first `max_steps` steps (default 30, at most 200). `truncated: true` marks a row of traces that had more steps.
+
+`q` and the window choose the traces: a trace is included when at least one of its spans matches `q` and starts inside `[window_start_ms, window_end_ms]`, and then all of its spans count. Kura computes everything from the `cols` and `routes` sidecars, so no prompt, completion, or tool payload is read (only checking a `q` phrase match can read text columns). Repeated copies of a span count once, as their winning copy.
+
+To find traces that leave an expected path, add `reference_sequence` (a list of final step names, compared as written) or `reference_trace_id` (that trace's sequence, built with the same options). The response gains a `reference` object listing traces ordered by where they first differ:
+
+```json
+"reference": {
+  "sequence": ["verify_identity", "lookup_order", "issue_refund"],
+  "matching_traces": 710,
+  "deviating_traces": 290,
+  "deviations": [
+    { "trace_id": "01JF...", "divergence_index": 0, "kind": "different_step", "expected": "verify_identity", "actual": "lookup_order",
+      "steps": 2, "error": true, "duration_ms": 5200, "cost_usd": 0.02 }
+  ],
+  "deviations_truncated": true
+}
+```
+
+`kind` is `different_step`, `missing_step` (the trace ended before the reference did), or `extra_step` (the trace kept going after the reference ended). See [the trace variants reference](reference.md#trace-variants-reference) for every field and limit.
 
 ## Fetch a full trace or thread
 

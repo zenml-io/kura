@@ -63,6 +63,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more threads remain. |
 | `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
+| `POST /v1/traces/variants` | read | Sidecar-only grouping of traces by step order, most common first, with optional deviations from a reference path. Body: `{ q?, window_start_ms?, window_end_ms?, sequence_by?, collapse_repeats?, max_steps?, limit?, examples?, rename_rules?, reference_sequence?, reference_trace_id?, deviation_limit? }`. See [trace variants](#trace-variants-reference). |
 | `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
 | `GET /v1/traces/{trace_id}` | read | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
 | `GET /v1/threads/{thread_id}` | read | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
@@ -223,6 +224,36 @@ Trace A is the baseline and trace B the candidate. Steps are aligned when their 
 | `prompt_changed` | Same step, status, and tool input; different prompt hash. |
 
 **Cost bound.** The common signature prefix and suffix are removed first, so two long runs that differ in one place are always aligned exactly. The remaining middle is aligned exactly when its table fits in 4,000,000 cells (about 2,000 x 2,000 differing steps, 16 MB). Larger middles use `banded_lcs` within the same budget, and if no usable band fits, `prefix_suffix_only`. `exact: false` tells you the alignment is valid but may not be the longest one.
+## Trace variants reference
+
+`POST /v1/traces/variants` (and the `kura_trace_variants` MCP tool) groups traces by their sequence of steps. Unknown request fields are a `400`.
+
+| Request field | Default | Meaning |
+| :--- | :--- | :--- |
+| `q` | none | [Search expression](#search-query-grammar). A trace is selected when one of its spans matches and starts inside the window. |
+| `window_start_ms`, `window_end_ms` | none | Inclusive bounds on that span's `start_time_ms`. Without `q` and a window, every trace is selected. |
+| `sequence_by` (alias `by`) | `tool_name` | Span field that names a step: `tool_name` (only tool calls are steps), `span_type`, or `name`. Spans with an empty value are skipped. |
+| `rename_rules` | `[]` | Up to 64 `{ "match"?: "exact" \| "prefix" \| "glob", "pattern": "...", "replace": "..." }` rules (`match` defaults to `exact`; `pattern` 1 to 256 bytes, case-sensitive, matched against the whole value; `glob` supports `*` and `?`). The first matching rule wins and the value becomes `replace`; `""` drops the step. Rules apply before `collapse_repeats`. |
+| `collapse_repeats` | `false` | Two or more identical consecutive steps `A, A, A` become one step `A+`; a single `A` stays `A`. |
+| `max_steps` | `30` | Steps kept per row, clamped to `1..=200`. |
+| `limit` | `20` | Rows returned, clamped to `1..=1000`. |
+| `examples` | `3` | Example trace ids per row, at most `20`, newest trace first. |
+| `reference_sequence` | none | Up to 1,000 step names, compared as written with each trace's final sequence (after renaming and collapsing). |
+| `reference_trace_id` | none | Use this trace's sequence, built with the same options, as the reference. It need not be selected; `400` when it does not exist. Pass at most one of the two reference fields. |
+| `deviation_limit` | `50` | Deviating traces returned, at most `1000`. |
+
+**Step order.** A trace's live spans are sorted by `start_time_ms`, then tree depth (a parent before its children; a span whose parent is missing has depth 1), then `span_hash` (a 64-bit hash of `span_id`). `steps_a` / `steps_b` of `POST /v1/traces/diff` and the `step_index` of step patterns use the same order. Repeated copies of a span count once, as the [winning copy](#ingest).
+
+| Response field | Meaning |
+| :--- | :--- |
+| `total_traces` | Selected traces. `trace_count` over all rows (including `other_traces`) adds up to it. |
+| `distinct_variants`, `other_variants`, `other_traces` | Distinct rows, and the rows and traces left out by `limit`. |
+| `variants[]` | Ordered by `trace_count` (descending), then `sequence`, then `truncated`. Each row: `sequence`, `truncated` (the traces had more than `max_steps` steps), `trace_count`, `share` (of `total_traces`), `error_count` and `error_rate` (traces with any `error` or `timeout` span), `p50_duration_ms` (median of first span start to last span end), `avg_cost_usd` (mean of each trace's summed `cost_usd`), `example_trace_ids`. |
+| `reference` | Present with a reference: `sequence`, `trace_id?`, `matching_traces`, `deviating_traces`, `deviations_truncated`, and `deviations[]` ordered by `divergence_index`, then `trace_id`. A deviation is `{ trace_id, divergence_index, kind, expected?, actual?, steps, error, duration_ms, cost_usd }` with `kind` = `different_step`, `missing_step` (the trace ended first), or `extra_step` (the reference ended first). Deviations compare whole sequences, not only the first `max_steps` steps. |
+| `spans_scanned` | Live spans read for the selected traces. |
+
+**Cost.** Everything comes from the `routes` and `cols` sidecars; prompt, completion, and tool payloads are never read (only verifying a `q` phrase match can read Parquet text columns). A query may read at most 1,000,000 spans and select at most 250,000 traces (`400` beyond that), and runs under `--max-concurrent-queries` and `--query-timeout-secs` like every other query. Legacy runs without tree columns need `POST /v1/compact` first.
+
 ## Parquet span schema
 
 Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
@@ -254,7 +285,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 11 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+All 12 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
 
 - `kura_stats` (`{}`)
 - `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample? }`)
@@ -265,5 +296,6 @@ All 11 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, e
 - `kura_get_trace` (`{ trace_id }`)
 - `kura_get_thread` (`{ thread_id }`)
 - `kura_diff_traces` (`{ trace_a, trace_b, align? }`; `align: true` adds [`alignment`](#aligned-trace-diff-reference))
+- `kura_trace_variants` (same body as [`POST /v1/traces/variants`](#trace-variants-reference); `by` is an alias for `sequence_by`)
 - `kura_annotate` (`{ trace_id?, span_id?, thread_id?, key, score?, label?, comment?, source?, idempotency_key? }`)
 - `kura_duckdb_view_sql` (`{ source?, base_url?, view? }`)

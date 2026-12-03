@@ -44,6 +44,7 @@ mod trace_align;
 mod trace_load;
 mod traj_span;
 mod trajectory;
+mod variants;
 mod wire;
 #[cfg(test)]
 mod auth_tests;
@@ -89,9 +90,15 @@ mod storage_fuzz_tests;
 mod storage_isolation_tests;
 #[cfg(test)]
 mod trace_align_tests;
+#[cfg(test)]
+mod variants_tests;
 
 pub use changes::{ChangeRow, ChangesRequest, ChangesResponse};
 pub use cursor::SampleSpec;
+pub use variants::{
+    RenameMatch, RenameRule, SequenceBy, TraceVariantRow, TraceVariantsRequest, TraceVariantsResponse,
+    VariantDeviation, VariantReference,
+};
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
     TailSubscription,

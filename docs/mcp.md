@@ -1,6 +1,6 @@
 # Connect coding agents over MCP
 
-Kura ships with a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`) that exposes 11 trace-inspection, analytics, change-feed, diffing, and annotation tools to coding and debugging agents.
+Kura ships with a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`) that exposes 12 trace-inspection, analytics, change-feed, variant, diffing, and annotation tools to coding and debugging agents.
 
 You can run MCP in two modes:
 
@@ -131,6 +131,7 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
 | `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |
+| `kura_trace_variants` | Groups traces by the order of their steps (`POST /v1/traces/variants`): one row per distinct sequence of tool names, span types, or span names, with `trace_count`, `share`, `error_rate`, `p50_duration_ms`, `avg_cost_usd`, and example trace IDs. `rename_rules` clean noisy names, `collapse_repeats` turns `A, A, A` into `A+`, and `reference_sequence` or `reference_trace_id` lists traces ordered by where they first leave that path. Reads only sidecars, never span payloads. |
 | `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `admin` token on HTTP `/mcp`). |
 | `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 
@@ -158,6 +159,8 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 ```
 
 That finds traces where a tool failed, the very next tool call retried the same tool successfully, and `submit` then succeeded without any `verify` call before it. Other useful shapes: `{"step": {}, "min": 3, "or_more": true, "repeat_same_tool": true, "repeat_same_input": true}` (a loop), `"anchor_end": true` after a `{"status": "error"}` step (the run died there), and `"absent": [{"step": {...}, "after": 0}]` (something never happened afterwards). Each hit returns `step_match.steps` with the matched `step_index` positions; see [the step pattern reference](reference.md#step-pattern-reference).
+
+To find the unusual runs without knowing what to look for, call `kura_trace_variants` with `{"q": "agent:refund-bot", "collapse_repeats": true}`. A rare row with a high `error_rate` (for example runs that skip `verify_identity`) is the lead; pass one of its `example_trace_ids` and one from the most common row to `kura_diff_traces`.
 
 When you ask a coding agent "Why did our checkout agent's error rate spike in the last 6 hours?", a strong tool sequence is:
 

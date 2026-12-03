@@ -565,7 +565,7 @@ struct GroupMetrics {
 }
 
 #[inline]
-fn is_error_status(status: &str) -> bool {
+pub(crate) fn is_error_status(status: &str) -> bool {
     status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("timeout")
 }
 

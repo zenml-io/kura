@@ -208,3 +208,12 @@ pub(crate) fn pred_matches<S: StepAttrs + ?Sized>(s: &S, p: &SpanPredicate) -> b
 pub(crate) fn span_matches_pred(runs: &[LoadedRun], s: CompactSpanRef, p: &SpanPredicate) -> bool {
     pred_matches(&SpanView { runs, span: s }, p)
 }
+
+/// Sort key of a span in a trace's **step order**, shared by `POST /v1/traces/query` (step
+/// patterns), `POST /v1/traces/diff`, and `POST /v1/traces/variants`: `start_time_ms`, then tree
+/// depth (a parent before its children), then `span_hash` (`run::hash_span_id64` of `span_id`).
+/// The last key is a hash rather than the raw id so it can be computed from the `cols` sidecar.
+#[inline]
+pub(crate) fn step_sort_key(start_time_ms: i64, depth: usize, span_hash: u64) -> (i64, usize, u64) {
+    (start_time_ms, depth, span_hash)
+}
