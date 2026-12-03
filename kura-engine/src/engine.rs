@@ -1855,12 +1855,14 @@ impl Kura {
             }
 
             if replaced_run_ids.is_empty() && replaced_ann_ids.is_empty() {
-                // Strongly verify CURRENT hasn't advanced concurrently (and we are not fenced).
-                if !self.catalog.verify_current_generation(snap.generation).await? {
+                // Fencing CAS (not a bare GET): advances CURRENT's ETag so a delayed in-flight
+                // PUT can never land after this ack; `None` = same-owner state moved, rescan.
+                let Some(generation) = self.catalog.fence_zero_match_delete(snap.generation).await?
+                else {
                     continue;
-                }
+                };
                 return Ok(DeleteReport {
-                    generation: snap.generation,
+                    generation,
                     spans_deleted: 0,
                     runs_rewritten: 0,
                     runs_dropped: 0,

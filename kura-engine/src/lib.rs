@@ -28,6 +28,10 @@ mod dst;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
+mod gdpr_delete_tests;
+#[cfg(test)]
+mod grace_timer_tests;
+#[cfg(test)]
 mod step_pattern_engine_tests;
 #[cfg(test)]
 mod step_pattern_tests;
