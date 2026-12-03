@@ -8,6 +8,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - **Never push to remote unless explicitly authorized:** Local commits are fine at verified pause points, but do not run `git push` without explicit user permission.
 - **Keep `experiments.tsv` local:** The append-only decision log is gitignored on purpose. Do not commit it.
 - **Verify manifest/fencing changes formally:** Whenever modifying `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` on `CURRENT` CAS, fencing, retirement, or orphan GC paths, follow `.agents/skills/verify-kura-manifest-protocol/SKILL.md` and run `everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla` (pinned to `everystate 0.4.2`).
+- **Keep hand-written source files at or under 1000 lines:** CI runs `uv run scripts/check_file_length.py` over every git-tracked `.rs` and `.py` file. A new file over 1000 lines fails. Files that were already over when the rule landed are listed in `BASELINE` inside that script with their line count at the time: they may shrink but not grow, so add new code in a new module rather than appending to them. Never add a `BASELINE` entry or raise a number; when a split brings a file to 1000 lines or fewer, delete its entry.
 - **Verify every change before claiming done:** After modifying Rust code, run `cargo test --locked` and rebuild the release binary (keep `Cargo.lock` synced whenever `Cargo.toml` changes). After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
 
 ## Repository Structure
@@ -23,6 +24,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
+- `scripts/check_file_length.py` — CI check that no git-tracked `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
 - `docs/` — User-facing documentation ([`docs/README.md`](docs/README.md), `quickstart.md`, `instrumentation.md`, `querying.md`, `mcp.md`, `operations.md`, `reference.md`) plus internal architecture (`ARCHITECTURE.md`), TLA+ verification notes (`FORMAL_VERIFICATION.md`), and manifest scaling measurements (`MANIFEST_SCALING.md`).
@@ -54,6 +56,9 @@ uv run kura-bench run-kura --dataset-dir .data/medium --results .data/results/ku
 
 # Run 1M-span scale benchmark (Kura Cold S3 + NVMe Restart + Warm RAM vs DuckDB Parquet)
 uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/scale_1m.json --preset full --iterations 3 --s3-latency-ms 20.0
+
+# Check the 1000-line file length limit (also runs in CI)
+uv run scripts/check_file_length.py
 
 # Regenerate README charts after verified benchmark changes
 uv run scripts/generate_charts.py
