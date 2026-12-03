@@ -19,7 +19,7 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
     # Contract tests for examples/kura_kitaru_importer.py (ImportedSession, flatten_nodes).
-    "kitaru>=0.24.0",
+    "kitaru>=0.27.0",
 ]
 
 [project.scripts]

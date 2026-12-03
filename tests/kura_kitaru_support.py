@@ -62,7 +62,8 @@ def fixture_rows() -> list[dict[str, Any]]:
 
 
 def to_jsonl(rows: list[dict[str, Any]]) -> bytes:
-    return ("\n".join(json.dumps(r) for r in rows) + "\n").encode()
+    # Unescaped non-ASCII, as Kura's serde_json writes it (U+2028 stays a raw character).
+    return ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n").encode()
 
 
 # ------------------------------------------------------------------- source spans
@@ -210,12 +211,15 @@ class MockKura:
     """Threaded HTTP server serving fixture rows through Kura's read API.
 
     Export pages hold `limit` traces in `(thread_id, turn_index, trace_id)` order;
-    the change feed hands out one position per span in `rows` order.
+    the change feed hands out one position per span in `rows` order. `canned` maps a
+    path to `(status, body, headers)` replies served (and used up) before the real ones.
     """
 
     def __init__(self, rows: list[dict[str, Any]], token: str | None = READ_TOKEN,
-                 annotations: list[dict[str, Any]] | None = None, rate_limit_first: int = 0) -> None:
+                 annotations: list[dict[str, Any]] | None = None, rate_limit_first: int = 0,
+                 canned: dict[str, list[tuple[int, bytes, dict[str, str]]]] | None = None) -> None:
         self.rows, self.token, self.annotations = rows, token, annotations or []
+        self.canned = canned or {}
         self.rate_limit_left = rate_limit_first
         self.requests: list[dict[str, Any]] = []
         self.feed = [(f"p1.{BASE_MS + 100_000 + i}.{r['trace_id']}.{r['span_id']}", r) for i, r in enumerate(rows)]
@@ -264,6 +268,9 @@ class MockKura:
                 if mock.rate_limit_left > 0:
                     mock.rate_limit_left -= 1
                     self._send(429, b'{"error":"busy"}', {"Retry-After": "0"})
+                    return False
+                if mock.canned.get(parsed.path):
+                    self._send(*mock.canned[parsed.path].pop(0))
                     return False
                 return True
 

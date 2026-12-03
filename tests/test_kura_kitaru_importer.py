@@ -281,15 +281,57 @@ def test_snapshot_external_id_changes_only_when_the_thread_changes() -> None:
         {s.external_id for s in grown if s.external_id.startswith(THREAD_A)}
 
 
-def test_malformed_lines_fail_alone_and_poison_their_session() -> None:
+def test_malformed_row_with_a_known_thread_poisons_only_its_session() -> None:
     rows = fixture_rows()
     broken = {**rows[0], "start_time_ms": "yesterday"}  # a thread B row
-    payload = to_jsonl(rows) + b"not json\n" + (json.dumps(broken) + "\n").encode() + b"[1, 2]\n"
-    sessions, failures = parse(payload)
+    sessions, failures = parse(to_jsonl(rows) + (json.dumps(broken) + "\n").encode())
     assert [s.external_id for s in sessions] == [THREAD_A]
-    assert [f.line for f in failures] == [11, 12, 13, 12]
-    assert failures[1].external_id == THREAD_B and "start_time_ms" in failures[1].error
-    assert failures[3].external_id == THREAD_B and "session skipped" in failures[3].error
+    assert [f.line for f in failures] == [11, 11]
+    assert failures[0].external_id == THREAD_B and "start_time_ms" in failures[0].error
+    assert failures[1].external_id == THREAD_B and "session skipped" in failures[1].error
+
+
+@pytest.mark.parametrize("bad_line", [b"not json", b"[1, 2]", b'{"thread_id": "", "trace_id": ""}'])
+def test_line_with_unknown_session_fails_the_whole_payload(bad_line: bytes) -> None:
+    sessions, failures = parse(to_jsonl(fixture_rows()) + bad_line + b"\n")
+    assert sessions == [] and [(f.line, f.external_id) for f in failures] == [(11, None)]
+    assert "no session from this payload" in failures[0].error
+
+
+@pytest.mark.parametrize("group_by", ["thread", "trace"])
+def test_truncated_export_yields_no_partial_session(group_by: str) -> None:
+    root, child = (next(r for r in fixture_rows() if r["span_id"] == a(n)) for n in (1, 2))
+    payload = to_jsonl([root]) + json.dumps(child)[:60].encode() + b"\n"  # cut off mid-record
+    sessions, failures = parse(payload, group_by=group_by)
+    assert sessions == [] and len(failures) == 1 and failures[0].line == 2 and failures[0].external_id is None
+
+
+def test_unicode_line_separators_inside_a_prompt_do_not_split_the_record() -> None:
+    prompt = "Plan a trip.\u2028Then book it.\u2029Thanks"
+    rows = [{**r, "prompt": prompt} if r["span_id"] == a(1) else r for r in fixture_rows()]
+    payload = to_jsonl(rows)
+    assert "\u2028".encode() in payload  # written raw, as Kura writes it
+    sessions, failures = parse(payload)
+    assert failures == [] and node(by_id(sessions)[THREAD_A], a(1)).inputs == {"prompt": prompt}
+
+
+def test_trace_split_across_thread_ids_stays_whole_with_parent_links() -> None:
+    # Root has the OTLP conversation id; the children fell back to Kura's `thread-<trace_id>`.
+    rows = [{**r, "thread_id": f"thread-{T1}"} if r["trace_id"] == T1 and r["parent_span_id"] else r
+            for r in fixture_rows()]
+    sessions, failures = parse(to_jsonl(rows))
+    assert failures == [] and [s.external_id for s in sessions] == [THREAD_A, THREAD_B]
+    trip = sessions[0]
+    assert {n.metadata["kura.span_id"] for n in trip.nodes if n.trace_id == T1} == {a(n) for n in range(1, 6)}
+    assert node(trip, a(2)).parent_external_id == node(trip, a(1)).external_id
+    assert node(trip, a(2)).metadata["kura.thread_id"] == f"thread-{T1}"  # the raw value is kept
+    assert [s.external_id for s in parse(to_jsonl(rows), group_by="trace")[0]][:1] == [T1]
+
+
+def test_unnamed_agent_under_a_named_parent_is_not_a_sub_agent_call() -> None:
+    rows = [{**r, "agent": ""} if r["span_id"] == a(4) else r for r in fixture_rows()]
+    handoff = node(by_id(parse(to_jsonl(rows))[0])[THREAD_A], a(4))
+    assert handoff.node_type is NodeType.SPAN and handoff.subagent_id is None
 
 
 def test_span_id_collision_across_traces_is_qualified() -> None:

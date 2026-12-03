@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["kitaru>=0.27.0"]
 # ///
 """Kitaru importer for Kura traces: Kura JSONL exports and a running Kura server.
 
@@ -28,9 +28,10 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, TypeVar
@@ -68,6 +69,7 @@ EXPORT_IDS_PER_REQUEST = 500
 CHANGES_PAGE_LIMIT = 1000
 MAX_RATE_LIMIT_RETRIES = 10
 REQUEST_TIMEOUT_SECONDS = 120.0
+ERROR_BODY_CHARS = 300
 # Strictly after this position = every row stamped at or after `feed_ms + 1`.
 MAX_ULID = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
 
@@ -75,6 +77,8 @@ _REQUIRED_STR = ("trace_id", "span_id", "thread_id")
 _OPTIONAL_STR = ("parent_span_id", "model", "provider", "tool_name", "prompt", "completion",
                  "tool_io_text")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_BEARER = re.compile(r"(?i)bearer\s+\S+")
 _LOG = logging.getLogger("kura_kitaru_importer")
 T = TypeVar("T")
 
@@ -135,6 +139,19 @@ def _check_row(raw: Any) -> dict[str, Any]:
     return row
 
 
+def _jsonl_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield `(line_number, line)` for every non-blank JSONL line.
+
+    Splits on `\\n` only (dropping a trailing `\\r`). `str.splitlines()` would also
+    split on U+2028/U+2029, which Kura writes unescaped inside JSON strings, and
+    cut one record in two.
+    """
+    for number, line in enumerate(text.split("\n"), start=1):
+        line = line.removesuffix("\r")
+        if line.strip():
+            yield number, line
+
+
 def _read_payload(payload: bytes) -> Iterator[tuple[int, Any]]:
     """Yield `(line_number, decoded JSON or exception)` for every non-blank line.
 
@@ -147,9 +164,7 @@ def _read_payload(payload: bytes) -> Iterator[tuple[int, Any]]:
         raise ValueError("Kura export must be UTF-8 JSONL") from exc
     if not text.strip():
         raise ValueError("Kura export contains no rows")
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
+    for number, line in _jsonl_lines(text):
         try:
             yield number, json.loads(line)
         except ValueError as exc:
@@ -250,8 +265,9 @@ def _node_type(row: dict[str, Any], parent: dict[str, Any] | None) -> tuple[Node
     span_type = row["span_type"].strip().lower()
     if span_type in NODE_TYPES:
         return NODE_TYPES[span_type], None
-    if span_type == "agent" and parent is not None and row["agent"].lower() != str(parent.get("agent", "")).lower():
-        return NodeType.SUBAGENT_CALL, row["agent"] or None
+    if span_type == "agent" and parent is not None and row["agent"] \
+            and row["agent"].lower() != str(parent.get("agent", "")).lower():
+        return NodeType.SUBAGENT_CALL, row["agent"]
     return NodeType.SPAN, None
 
 
@@ -398,8 +414,32 @@ def _session_nodes(traces: list[list[dict[str, Any]]], dropped: dict[tuple[str, 
     return nodes, roots, counters
 
 
-def _session_key(row: dict[str, Any], group_by: str) -> str:
-    return row["thread_id"] if group_by == "thread" else row["trace_id"]
+def _canonical_threads(rows: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """Pick one thread per trace, so a trace whose spans carry different `thread_id`s stays whole.
+
+    Kura gives a span without a conversation id the thread `thread-<trace_id>`, so a
+    root span with `gen_ai.conversation.id` and children without it land in two
+    threads. Grouping by raw `thread_id` would split the trace and cut every
+    child-to-root link. The trace goes to its root span's thread instead; among
+    non-root spans a real conversation id wins over that fallback.
+
+    Returns:
+        `trace_id -> thread_id` for every trace in `rows`.
+    """
+    best: dict[str, tuple[tuple[bool, bool, int, str], str]] = {}
+    for row in rows:
+        trace_id, thread_id = row["trace_id"], row["thread_id"]
+        rank = (row.get("parent_span_id") is not None, thread_id == f"thread-{trace_id}",
+                row.get("start_time_ms", 0), thread_id)
+        if trace_id not in best or rank < best[trace_id][0]:
+            best[trace_id] = (rank, thread_id)
+    return {trace_id: thread_id for trace_id, (_, thread_id) in best.items()}
+
+
+def _text_field(value: Any, key: str) -> str | None:
+    """`value[key]` when `value` is a JSON object and that field is a non-empty string."""
+    found = value.get(key) if isinstance(value, dict) else None
+    return found if isinstance(found, str) and found else None
 
 
 def _snapshot_digest(rows: list[dict[str, Any]]) -> str:
@@ -511,8 +551,10 @@ def parse(payload: bytes, params: dict[str, Any]) -> Iterator[ImportedSession | 
         Sessions, oldest first, and failures for bad lines or sessions.
     """
     group_by, external_id_mode = _check_params(params)
-    rows_by_key: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    valid: list[tuple[int, dict[str, Any]]] = []
     poisoned: dict[str, int] = {}
+    poisoned_traces: dict[str, int] = {}
+    unplaced_line = False
     annotations: list[dict[str, Any]] = []
     for line, value in _read_payload(payload):
         if isinstance(value, dict) and "kura_annotation" in value:
@@ -526,13 +568,34 @@ def parse(payload: bytes, params: dict[str, Any]) -> Iterator[ImportedSession | 
                 raise value
             row = _check_row(value)
         except InvalidKuraRow as exc:
-            key = None
-            if isinstance(value, dict) and isinstance(value.get(f"{group_by}_id"), str):
-                key = value[f"{group_by}_id"]
-                poisoned.setdefault(key, line)
+            key = _text_field(value, f"{group_by}_id")
+            if key is None:
+                unplaced_line = True
+                yield ImportFailure(line=line, external_id=None, error=(
+                    f"Invalid Kura span row: {exc}; its {group_by}_id is unknown, so no session "
+                    "from this payload is imported"))
+                continue
+            poisoned.setdefault(key, line)
+            if (trace_id := _text_field(value, "trace_id")) is not None:
+                poisoned_traces.setdefault(trace_id, line)
             yield ImportFailure(line=line, external_id=key, error=f"Invalid Kura span row: {exc}")
             continue
-        rows_by_key[_session_key(row, group_by)].append((line, row))
+        valid.append((line, row))
+    if unplaced_line:
+        # Any session could be missing that line (a truncated export, say). Importing the
+        # rest would store sessions with holes, and Kitaru skips an existing external id
+        # on re-import, so the corrected export could never fill them in.
+        return
+
+    canonical = _canonical_threads(row for _, row in valid)
+    if group_by == "thread":
+        for trace_id, line in poisoned_traces.items():
+            if trace_id in canonical:
+                poisoned.setdefault(canonical[trace_id], line)
+    rows_by_key: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+    for line, row in valid:
+        key = canonical[row["trace_id"]] if group_by == "thread" else row["trace_id"]
+        rows_by_key[key].append((line, row))
 
     deduped: dict[str, tuple[list[dict[str, Any]], dict[tuple[str, str], int]]] = {
         key: _dedupe(rows) for key, rows in rows_by_key.items()
@@ -589,7 +652,9 @@ class KuraImportQuery(ImportQuery):
     expand_threads: bool = Field(default=False, description="Also fetch every other trace of each thread.")
     include_annotations: bool = Field(default=False, description="Attach Kura annotations as metadata.")
     page_limit: int = Field(default=500, ge=1, le=2000, description="Traces per export page.")
-    base_url: str | None = Field(default=None, description=f"Kura URL; defaults to ${BASE_URL_ENV}.")
+    # No Kura URL field on purpose: `KURA_READ_TOKEN` goes to whatever URL `fetch` calls,
+    # so the URL comes only from the connection or worker environment (`KURA_URL`), never
+    # from a per-import query; `extra="forbid"` rejects a `base_url` key.
 
     @model_validator(mode="after")
     def _check_mode(self) -> "KuraImportQuery":
@@ -606,39 +671,68 @@ class KuraHTTPError(RuntimeError):
     """Kura answered with an error status."""
 
 
-def _resolve_base_url(query: KuraImportQuery) -> str:
-    base = query.base_url or os.environ.get(BASE_URL_ENV, "").strip() or DEFAULT_BASE_URL
-    return base.rstrip("/")
+def _resolve_base_url() -> str:
+    """Kura's URL from `KURA_URL` (connection or worker environment), else the local default."""
+    return (os.environ.get(BASE_URL_ENV, "").strip() or DEFAULT_BASE_URL).rstrip("/")
+
+
+def _token() -> str:
+    return os.environ.get(TOKEN_ENV, "").strip()
 
 
 def _auth_headers() -> dict[str, str]:
     """Send `KURA_READ_TOKEN` as a bearer token when the worker environment has one."""
-    token = os.environ.get(TOKEN_ENV, "").strip()
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return {"Authorization": f"Bearer {_token()}"} if _token() else {}
+
+
+def _sanitize(text: str) -> str:
+    """Make an upstream response body safe to put in an error Kitaru stores and shows.
+
+    Redacts the read token (a misbehaving proxy may echo the `Authorization`
+    header) and any `Bearer ...` value, replaces control characters, and cuts the
+    text to `ERROR_BODY_CHARS`.
+    """
+    token = _token()
+
+    def redact(value: str) -> str:
+        value = value.replace(token, "[redacted]") if token else value
+        return _BEARER.sub("Bearer [redacted]", value)
+
+    text = redact(_CONTROL_CHARS.sub(" ", redact(text))).strip()
+    return text if len(text) <= ERROR_BODY_CHARS else text[:ERROR_BODY_CHARS] + "... (truncated)"
+
+
+def _retry_after(response: httpx.Response) -> float:
+    """Seconds to wait from `Retry-After`: 1 when missing, unparsable or not finite; at most 60."""
+    try:
+        delay = float(response.headers.get("retry-after", "1"))
+    except ValueError:
+        delay = 1.0
+    return min(max(delay, 0.0), 60.0) if math.isfinite(delay) else 1.0
 
 
 async def _request(client: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:
-    """Send one request, waiting out `429 Retry-After` from Kura's query limiter."""
+    """Send one request, waiting out `429 Retry-After` from Kura's query limiter.
+
+    Raises:
+        KuraHTTPError: Any status outside 2xx, redirects included (a redirect is not
+            followed, so it would otherwise read as an empty result).
+    """
     for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
         response = await client.request(method, path, **kwargs)
-        if response.status_code == 429 and attempt < MAX_RATE_LIMIT_RETRIES:
-            try:
-                delay = float(response.headers.get("retry-after", "1"))
-            except ValueError:
-                delay = 1.0
-            await asyncio.sleep(min(max(delay, 0.0), 60.0))
-            continue
-        if response.status_code in (401, 403):
-            raise KuraHTTPError(f"Kura refused {method} {path} ({response.status_code}); set {TOKEN_ENV} "
-                                "to a token with the read role")
-        if response.status_code >= 400:
-            raise KuraHTTPError(f"Kura {method} {path} failed ({response.status_code}): {response.text[:500]}")
-        return response
-    raise AssertionError("unreachable")
+        if response.status_code != 429 or attempt == MAX_RATE_LIMIT_RETRIES:
+            break
+        await asyncio.sleep(_retry_after(response))
+    status = response.status_code
+    if status in (401, 403):
+        raise KuraHTTPError(f"Kura refused {method} {path} ({status}); set {TOKEN_ENV} to a token with the read role")
+    if not 200 <= status < 300:
+        raise KuraHTTPError(f"Kura {method} {path} failed ({status}): {_sanitize(response.text)}")
+    return response
 
 
-def _jsonl_rows(text: str) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+def _jsonl_rows(response: httpx.Response) -> list[dict[str, Any]]:
+    return [json.loads(line) for _, line in _jsonl_lines(response.content.decode("utf-8"))]
 
 
 async def _export(client: httpx.AsyncClient, body: dict[str, Any]) -> list[dict[str, Any]]:
@@ -648,7 +742,7 @@ async def _export(client: httpx.AsyncClient, body: dict[str, Any]) -> list[dict[
     seen: set[str] = set()
     while True:
         response = await _request(client, "POST", "/v1/export", json=body)
-        rows.extend(_jsonl_rows(response.text))
+        rows.extend(_jsonl_rows(response))
         cursor = response.headers.get("x-kura-next-cursor")
         if not cursor:
             return rows
@@ -685,6 +779,8 @@ async def _changed_trace_ids(client: httpx.AsyncClient, query: KuraImportQuery) 
     after = query.after or _position_before(query.since)  # type: ignore[arg-type]
     until_ms = math.floor(query.until.timestamp() * 1000) if query.until else None
     trace_ids: dict[str, None] = {}
+    # Every position already asked for: a page with `has_more` must move past all of them.
+    seen = {after}
     while True:
         params: dict[str, Any] = {"after": after, "limit": CHANGES_PAGE_LIMIT,
                                   "settled_for_ms": query.settled_for_ms}
@@ -697,12 +793,18 @@ async def _changed_trace_ids(client: httpx.AsyncClient, query: KuraImportQuery) 
                 return list(trace_ids)
             trace_ids.setdefault(change["trace_id"])
             after = change["position"]
-        after = page["next_position"]
-        if not page["has_more"] or not page["changes"]:
+        next_position = page.get("next_position")
+        if not page.get("has_more"):
+            after = next_position or after
             if page.get("held_back_traces"):
                 _LOG.info("Kura change feed: %s active traces held back", page["held_back_traces"])
             _LOG.info("Kura change feed: resume after %s", after)
             return list(trace_ids)
+        if not isinstance(next_position, str) or not next_position or next_position in seen:
+            raise KuraHTTPError("Kura change feed said has_more but returned a missing, unchanged or "
+                                "already seen next_position; stopping instead of looping")
+        seen.add(next_position)
+        after = next_position
 
 
 async def _bounded(awaitables: Sequence[Awaitable[T]], concurrency: int) -> list[T]:
@@ -718,7 +820,7 @@ async def _bounded(awaitables: Sequence[Awaitable[T]], concurrency: int) -> list
 
 async def _thread_rows(client: httpx.AsyncClient, thread_id: str) -> list[dict[str, Any]]:
     path = f"/v1/threads/{quote(thread_id, safe='')}"
-    return _jsonl_rows((await _request(client, "GET", path, params={"detail": "true"})).text)
+    return _jsonl_rows(await _request(client, "GET", path, params={"detail": "true"}))
 
 
 async def _annotations(client: httpx.AsyncClient, params: dict[str, str]) -> list[dict[str, Any]]:
@@ -737,7 +839,9 @@ async def fetch(query: dict[str, Any]) -> AsyncIterator[bytes]:
     """Fetch whole Kura traces and yield one JSONL payload per thread, oldest first.
 
     Every trace of a thread goes into the same payload, so `parse` sees the
-    whole selection for a session at once with either `group_by`.
+    whole selection for a session at once with either `group_by`. A trace whose
+    spans carry different `thread_id`s goes whole into one thread, chosen the
+    same way `parse` chooses it (`_canonical_threads`).
 
     Args:
         query: Kitaru's import query plus the `KuraImportQuery` fields.
@@ -746,20 +850,24 @@ async def fetch(query: dict[str, Any]) -> AsyncIterator[bytes]:
         Kura span JSONL (plus `kura_annotation` lines when requested).
     """
     parsed = KuraImportQuery.model_validate(query)
-    async with httpx.AsyncClient(base_url=_resolve_base_url(parsed), headers=_auth_headers(),
+    async with httpx.AsyncClient(base_url=_resolve_base_url(), headers=_auth_headers(),
                                  timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False) as client:
         rows = await _select_rows(client, parsed)
+        if parsed.expand_threads and rows:
+            ids = list(dict.fromkeys(row["thread_id"] for row in rows))
+            full = await _bounded([_thread_rows(client, t) for t in ids], parsed.concurrency)
+            # The thread reads (in Kura's thread order) overlap the selection; keep one copy of
+            # each identical row.
+            merged = [*(row for thread_rows in full for row in thread_rows), *rows]
+            rows = list({json.dumps(row, sort_keys=True): row for row in merged}.values())
+        canonical = _canonical_threads(rows)
         threads: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
-            threads[row["thread_id"]].append(row)
-        if parsed.expand_threads and threads:
-            ids = list(threads)
-            full = await _bounded([_thread_rows(client, t) for t in ids], parsed.concurrency)
-            threads = {t: thread_rows or threads[t] for t, thread_rows in zip(ids, full, strict=True)}
+            threads[canonical[row["trace_id"]]].append(row)
         extra: dict[str, list[dict[str, Any]]] = {}
         if parsed.include_annotations and threads:
-            # Thread-targeted annotations per thread, trace/span-targeted ones per trace.
-            targets = [(t, {"thread_id": t}) for t in threads]
+            # Thread-targeted annotations per thread id seen, trace/span-targeted ones per trace.
+            targets = [(t, {"thread_id": th}) for t in threads for th in dict.fromkeys(r["thread_id"] for r in threads[t])]
             targets += [(t, {"trace_id": tr}) for t in threads
                         for tr in dict.fromkeys(r["trace_id"] for r in threads[t])]
             found = await _bounded([_annotations(client, params) for _, params in targets], parsed.concurrency)

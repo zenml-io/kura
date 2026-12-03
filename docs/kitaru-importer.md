@@ -2,7 +2,7 @@
 
 [`examples/kura_kitaru_importer.py`](../examples/kura_kitaru_importer.py) moves traces from Kura into Kitaru. It is a self-contained Kitaru importer script (phase 1 of issue #23): nothing lives in the Kitaru repo, and a Kitaru admin registers the file directly.
 
-The script runs inside a Kitaru worker's Python (3.11 or newer) and needs only what the worker already has: `kitaru`, `pydantic` and `httpx`. It reads Kura in two ways:
+The script runs inside a Kitaru worker's Python (3.11 or newer) and needs only what the worker already has: `kitaru`, `pydantic` and `httpx`. It needs **Kitaru 0.27.0 or newer**; the script's PEP 723 header and the repo's `dev` extra both ask for `kitaru>=0.27.0`. It reads Kura in two ways:
 
 - **From a file.** You run `POST /v1/export` yourself, check what is in the file, and hand it over. Only what is in the file leaves Kura.
 - **From a running Kura.** A Kitaru worker calls Kura's HTTP API with a Kura search query as the filter. Only traces that match the query leave Kura.
@@ -78,6 +78,8 @@ Without a connection, the worker's own environment must hold `KURA_READ_TOKEN` (
 
 **Default: one session per Kura thread** (`thread_id`). Each trace in the thread is one turn. Turns are ordered by `turn_index`, then by start time, then by `trace_id`, exactly as Kura orders a thread.
 
+A trace always stays in one session, even when its spans carry different `thread_id`s. This happens when only the root span has an OpenTelemetry conversation id: Kura gives every span without one the thread `thread-<trace_id>`. Splitting by raw `thread_id` would put the root in one session and its children in another, with every child cut off from its parent. Instead, the whole trace goes to its root span's thread (if the trace has no root, a real conversation id wins over the `thread-<trace_id>` fallback). Each node still keeps its own raw value in `kura.thread_id`. File mode and live mode use the same rule, so both give the same sessions.
+
 Pass `--params '{"group_by": "trace"}'` for **one session per trace** instead.
 
 Concretely: a support conversation with three user messages is one Kura thread with three traces. With the default it becomes one Kitaru session with all three turns. With `group_by: trace` it becomes three Kitaru sessions.
@@ -96,7 +98,7 @@ Three ways to live with that, from simplest to most involved:
 
 - **Use `group_by: trace` for incremental imports.** Each new turn is a new trace, so it becomes a new session with a new id. Re-importing old traces is skipped harmlessly. This is the recommended setup for the change feed.
 - **Import threads only once they are quiet.** For one-off backfills, pick a time window that ends well before now, so live conversations are not cut off half way.
-- **`external_id_mode: snapshot`.** The id becomes `thread_id@<hash of the thread's span ids>`. The same thread content always gives the same id (re-imports are skipped), and a thread that gained spans gets a new id, so Kitaru creates a fresh session holding the whole thread. The older, shorter session stays in Kitaru; you clean it up yourself.
+- **`external_id_mode: snapshot`.** The id becomes `thread_id@<hash>`, where the hash covers the set of `(trace_id, span_id)` identities in the session (not the span contents). The same thread content always gives the same id (re-imports are skipped), and a thread that gained spans gets a new id, so Kitaru creates a fresh session holding the whole thread. The older, shorter session stays in Kitaru; you clean it up yourself.
 
 The same skip applies inside one trace: a span written to an already imported trace later (for example an evaluator span an hour after the run) never reaches Kitaru in `stable` mode. `snapshot` mode catches that case too, because the new span changes the hash.
 
@@ -128,25 +130,32 @@ Each Kitaru field is filled only when a Kura column supports it without guessing
 
 **File mode** (`parse`). Reads Kura's span JSONL: `POST /v1/export`, `GET /v1/traces/{id}?detail=true`, `GET /v1/threads/{id}?detail=true`, or the rows of `GET /v1/changes`. A bad line becomes an `ImportFailure` for that line, and the whole session that line belonged to is skipped too, so Kitaru never stores a session with a hole in it that a re-import could not fix.
 
+Sometimes the parser cannot tell which session a bad line belonged to: the line is not JSON (a truncated export cut off mid-record, say), or it has no `thread_id` (`trace_id` with `group_by: trace`). Then **no session from that payload is imported**, and the only output is the `ImportFailure` for that line. Concretely: an export is cut off half way through a child span of thread `t-42`. Importing the rest would store `t-42` without that child. When you fix the export and import again, Kitaru would skip `t-42` because the id already exists, and the child would never arrive. Failing the payload means the corrected re-import works.
+
+Lines are split on `\n` only. Kura writes U+2028 and U+2029 unescaped inside JSON strings, and a prompt containing one must stay a single record.
+
 **Live mode** (`fetch`). Kitaru passes its import query (`since`, `until`, `trace_ids`, `concurrency`) plus these Kura fields from `--query`:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `mode` | `export` | `export`: `POST /v1/export` with cursor paging (`"cursor": ""`, then `X-Kura-Next-Cursor` until it is absent). `changes`: walk `GET /v1/changes`, then export every trace it touched. |
 | `q` | none | Kura search query. A trace is selected when any of its spans matches; the whole trace is exported. |
-| `after` | none | `changes` mode: resume after this feed position instead of `since`. |
+| `after` | none | `changes` mode: resume after this feed position. Kitaru still requires `--since` on every import without `trace_ids`, so pass both; `after` then sets the starting position and `since` is not used for it. |
 | `settled_for_ms` | `60000` | `changes` mode: hold back traces that received a span in the last minute, so half-finished traces (which Kitaru would never update) are not imported. |
 | `expand_threads` | `false` | Also fetch the other traces of each selected thread (`GET /v1/threads/{id}?detail=true`). This sends traces that did **not** match `q`; leave it off when the filter is a data-sharing boundary. |
 | `include_annotations` | `false` | See decision 6. |
 | `page_limit` | `500` | Traces per export page (Kura caps a page at 2,000 traces, 50,000 spans, 64 MiB). |
-| `base_url` | `$KURA_URL`, else `http://127.0.0.1:18095` | Kura's address. |
 
 What `since` and `until` mean depends on the mode:
 
 - In `export` mode they are a **span start-time** window: Kura gets `(<q>) AND start:>=<since ms> AND start:<<until ms>`.
-- In `changes` mode they are a **Kura ingest-time** window: the importer starts the feed just before the first span Kura stamped at or after `since` (position `p1.<since ms - 1>.<max ulid>.<max ulid>`) and stops at the first span stamped at or after `until`. For scheduled runs, start each run's `since` at least `settled_for_ms` before the previous run, so a trace held back last time is picked up; the overlap costs nothing, because Kitaru skips sessions it already has. The importer logs the feed position to resume from (`after`) at `INFO` level when it finishes walking the feed.
+- In `changes` mode they are a **Kura ingest-time** window: the importer starts the feed just before the first span Kura stamped at or after `since` (position `p1.<since ms - 1>.<max ulid>.<max ulid>`) and stops at the first span stamped at or after `until`. For scheduled runs, start each run's `since` at least `settled_for_ms` before the previous run, so a trace held back last time is picked up; the overlap costs nothing, because Kitaru skips sessions it already has. The importer logs the feed position to resume from (`after`) at `INFO` level when it finishes walking the feed. Save that position as your checkpoint only after Kitaru reports the import itself succeeded; if you save it first and the import then fails, the next run starts after traces that never reached Kitaru.
 
-**Credentials.** The worker sends `Authorization: Bearer $KURA_READ_TOKEN` when that variable is set, the same variable name Kura's own `--read-token` uses. It comes from a Kitaru connection (`examples/kura_kitaru_connection_schema.json`) or from the worker's environment, the same way Kitaru's built-in API importers read their provider keys. It is never read from the import query, because Kitaru stores the query with the import. A `401`/`403` stops the import with a message naming `KURA_READ_TOKEN`. A `429` from Kura's query limiter is retried after `Retry-After`.
+If Kura answers `has_more: true` with a `next_position` that is missing, unchanged, or one already seen in this walk, the import stops with an error instead of looping forever. `export` mode does the same when Kura returns the same cursor twice.
+
+**Kura's address.** It comes only from `KURA_URL` in the connection or the worker's environment, else `http://127.0.0.1:18095`. The import query has no URL field, and a `base_url` key in `--query` is rejected. The reason: the worker sends the read token to whatever address it calls. If a per-import query could set the address, anyone allowed to start an import could point it at their own server and collect the token.
+
+**Credentials.** The worker sends `Authorization: Bearer $KURA_READ_TOKEN` when that variable is set, the same variable name Kura's own `--read-token` uses. It comes from a Kitaru connection (`examples/kura_kitaru_connection_schema.json`) or from the worker's environment, the same way Kitaru's built-in API importers read their provider keys. It is never read from the import query, because Kitaru stores the query with the import. A `401`/`403` stops the import with a message naming `KURA_READ_TOKEN`. A `429` from Kura's query limiter is retried after `Retry-After` (1 second when the header is missing or not a finite number, at most 60 seconds, at most 10 retries). Any other status outside `2xx` stops the import, redirects included: the client does not follow them, and treating one as success would silently import nothing. The error quotes at most 300 characters of Kura's response body, with control characters replaced and the token (or any `Bearer ...` value) redacted, because Kitaru stores and shows the error text.
 
 `fetch` collects the whole selection before yielding, then yields one payload per thread, oldest first. Memory therefore grows with the size of the selection; narrow `since`/`until` or `q` for very large imports.
 
