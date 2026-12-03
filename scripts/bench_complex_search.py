@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import statistics
 import subprocess
 import tempfile
@@ -138,6 +139,21 @@ def generate_batch(
                 tool_io = f"tool={tool} status=429 code=rate_limit_exceeded detail={vocab[rng.randrange(n_vocab)]}"
             elif idx % 220 == 9:
                 tool_io = f"tool={tool} status=429 code=rate_limit_burst_cap detail={vocab[rng.randrange(n_vocab)]}"
+            # Adversarial near-misses: token-boundary cases where naive substring matching and
+            # Kura's identifier-token semantics disagree. Each branch consumes exactly one RNG draw
+            # (like the branches it replaces) so the rest of the dataset stays byte-identical.
+            elif idx % 260 == 71:
+                # NOT `rate_limit_exceeded`, NOT `rate_limit*` (token is `xrate_limit_exceeded`)
+                tool_io = f"tool={tool} status=429 code=xrate_limit_exceeded detail={vocab[rng.randrange(n_vocab)]}"
+            elif idx % 260 == 72:
+                # NOT `rate_limit_exceeded`, NOT `rate_limit*` (token is `pre.rate_limit_exceeded`)
+                tool_io = f"tool={tool} status=429 code=pre.rate_limit_exceeded detail={vocab[rng.randrange(n_vocab)]}"
+            elif idx % 260 == 73:
+                # IS `rate_limit_exceeded` and `rate_limit*` (`/`-split sub-identifier)
+                tool_io = f"tool={tool} status=429 upstream/rate_limit_exceeded detail={vocab[rng.randrange(n_vocab)]}"
+            elif idx % 260 == 74:
+                # NOT `rate_limit_exceeded` (token is `rate_limit_exceeded_v2`), IS `rate_limit*`
+                tool_io = f"tool={tool} status=429 code=rate_limit_exceeded_v2 detail={vocab[rng.randrange(n_vocab)]}"
             elif is_err:
                 ec = ERROR_CODES[idx % len(ERROR_CODES)]
                 tool_io = f"tool={tool} error={ec} trace_ref={vocab[rng.randrange(n_vocab)]}"
@@ -175,6 +191,47 @@ def generate_batch(
     return spans
 
 
+# --- DuckDB truth-oracle helpers ------------------------------------------------------------
+# Kura matches bare words / identifiers / `prefix*` against *tokens*, not raw substrings. A
+# compound identifier token is a maximal run of `[a-z0-9_.\-/:]` with leading/trailing separators
+# trimmed; runs containing `/` or `:` are additionally indexed as their `/`/`:`-split parts. The
+# regexes below encode that boundary rule in plain SQL so the oracle stays independent of Kura's
+# code. (Kura skips identifiers longer than 64 bytes; the generator never emits such runs.)
+_IDENT_CLASS = r"a-z0-9_./:\-"
+_SEP_CLASS = r"_.\-"
+_LEFT_EDGE = rf"(^|[^{_IDENT_CLASS}]|[/:])[{_SEP_CLASS}]*"
+_RIGHT_EDGE = rf"[{_SEP_CLASS}]*($|[^{_IDENT_CLASS}]|[/:])"
+
+
+def sql_ident_token(col: str, ident: str) -> str:
+    """Row contains `ident` as a whole identifier token (Kura `tool:rate_limit_exceeded`)."""
+    pattern = _LEFT_EDGE + re.escape(ident.lower()) + _RIGHT_EDGE
+    return f"regexp_matches(lower(coalesce({col},'')), '{pattern}')"
+
+
+def sql_ident_prefix(col: str, prefix: str) -> str:
+    """Row contains an identifier token starting with `prefix` (Kura `tool:rate_limit*`)."""
+    pattern = _LEFT_EDGE + re.escape(prefix.lower())
+    return f"regexp_matches(lower(coalesce({col},'')), '{pattern}')"
+
+
+def sql_contains(col: str, needle: str) -> str:
+    """Case-insensitive substring. Exact oracle for quoted phrases and for `*infix*` needles made
+    only of `[a-z0-9]`: such a needle can never straddle a token boundary, so substring presence
+    is equivalent to "some token contains it"."""
+    return f"contains(lower(coalesce({col},'')), '{needle.lower()}')"
+
+
+def sql_any_text(fn: Any, needle: str) -> str:
+    return "(" + " OR ".join(fn(c, needle) for c in ("prompt", "completion", "tool_io_text")) + ")"
+
+
+TOPK_COLS = (
+    "span_id, trace_id, thread_id, agent, name, span_type, status, start_time_ms, end_time_ms, "
+    "prompt, completion, tool_io_text"
+)
+
+
 def http_json(url: str, payload: dict[str, Any] | None = None, method: str | None = None) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -202,6 +259,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2_000)
     parser.add_argument("--bin", type=Path, default=Path(".cache/.bin/kura"))
     parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--results", type=Path, default=None, help="Optional JSON output path")
     args = parser.parse_args()
 
     rng = random.Random(20261202)
@@ -256,54 +314,73 @@ def main() -> None:
                 f"filter={stats['filter_bytes']/1e6:.2f}, fts={stats['fts_bytes']/1e6:.2f} MB)"
             )
 
-            # Define complex queries + exact DuckDB SQL truth oracle!
+            # Complex queries + DuckDB SQL truth oracle (WHERE clauses). Token-level Kura matchers
+            # (bare identifiers, `prefix*`) use boundary-aware regexes; phrases and alnum infixes
+            # use substring `contains` (see oracle helpers above for why that is exact).
+            refusal = sql_contains("completion", "I cannot help with that")
+            tier_ent = "json_extract_string(attributes_json, '$.customer.tier') = 'enterprise'"
             queries: list[tuple[str, str, str]] = [
                 (
                     "Scoped refusal phrase (skips 20% sys prompt!)",
                     'completion:"I cannot help with that"',
-                    "SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(completion,'')), 'i cannot help with that')",
+                    refusal,
                 ),
                 (
                     "Exact error identifier (`rate_limit_exceeded`)",
                     "tool:rate_limit_exceeded",
-                    "SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(tool_io_text,'')), 'rate_limit_exceeded')",
+                    sql_ident_token("tool_io_text", "rate_limit_exceeded"),
                 ),
                 (
                     "Prefix wildcard (`rate_limit*`)",
                     "tool:rate_limit*",
-                    "SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(tool_io_text,'')), 'rate_limit')",
+                    sql_ident_prefix("tool_io_text", "rate_limit"),
                 ),
                 (
                     "Infix wildcard (`*watchdog*`)",
                     "*watchdog*",
-                    "SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(prompt,'')), 'watchdog') OR contains(lower(coalesce(completion,'')), 'watchdog') OR contains(lower(coalesce(tool_io_text,'')), 'watchdog')",
+                    sql_any_text(sql_contains, "watchdog"),
                 ),
                 (
                     "Boolean combo (scoped phrase + JSON tier + start>24h)",
                     f'completion:"I cannot help with that" AND attr.customer.tier:enterprise AND start:>{cutoff_24h}',
-                    f"SELECT count(*) FROM kura_spans WHERE contains(lower(coalesce(completion,'')), 'i cannot help with that') AND json_extract_string(attributes_json, '$.customer.tier') = 'enterprise' AND start_time_ms > {cutoff_24h}",
+                    f"{refusal} AND {tier_ent} AND start_time_ms > {cutoff_24h}",
                 ),
                 (
                     "Metadata + range + JSON (`model + env + duration>30s`)",
                     "model:claude-opus-4-6 AND attr.env:prod AND duration:>30s",
-                    "SELECT count(*) FROM kura_spans WHERE model = 'claude-opus-4-6' AND json_extract_string(attributes_json, '$.env') = 'prod' AND (end_time_ms - start_time_ms) > 30000",
+                    "model = 'claude-opus-4-6' AND json_extract_string(attributes_json, '$.env') = 'prod' AND (end_time_ms - start_time_ms) > 30000",
                 ),
                 (
                     "Boolean OR + NOT (`rate_limit* OR *watchdog* AND NOT status:ok`)",
                     "(tool:rate_limit* OR *watchdog*) AND NOT status:ok",
-                    "SELECT count(*) FROM kura_spans WHERE (contains(lower(coalesce(tool_io_text,'')), 'rate_limit') OR contains(lower(coalesce(prompt,'')), 'watchdog') OR contains(lower(coalesce(completion,'')), 'watchdog') OR contains(lower(coalesce(tool_io_text,'')), 'watchdog')) AND status != 'ok'",
+                    f"({sql_ident_prefix('tool_io_text', 'rate_limit')} OR {sql_any_text(sql_contains, 'watchdog')}) AND status != 'ok'",
                 ),
                 (
                     "NOT quoted phrase + agent + tier",
                     'agent:support-triage AND attr.customer.tier:enterprise AND NOT completion:"I cannot help with that"',
-                    "SELECT count(*) FROM kura_spans WHERE agent = 'support-triage' AND json_extract_string(attributes_json, '$.customer.tier') = 'enterprise' AND NOT contains(lower(coalesce(completion,'')), 'i cannot help with that')",
+                    f"agent = 'support-triage' AND {tier_ent} AND NOT {refusal}",
                 ),
             ]
 
+            # Sanity check that the adversarial near-miss rows exist and that the naive substring
+            # oracle would have been wrong on this dataset (so the token-aware oracle is load-bearing).
+            naive_exact = con.execute(
+                f"SELECT count(*) FROM kura_spans WHERE {sql_contains('tool_io_text', 'rate_limit_exceeded')}"
+            ).fetchone()[0]
+            token_exact = con.execute(
+                f"SELECT count(*) FROM kura_spans WHERE {sql_ident_token('tool_io_text', 'rate_limit_exceeded')}"
+            ).fetchone()[0]
             print(
-                f"\n{'Query':<58} | {'Hits':>6} | {'Kura Count':>10} | {'Kura+Hits':>9} | {'DuckDB':>9} | {'Speedup':>7} | Parity"
+                f"Oracle check: substring('rate_limit_exceeded')={naive_exact} vs "
+                f"token('rate_limit_exceeded')={token_exact} (near-miss rows planted: {naive_exact - token_exact})"
             )
-            print("-" * 124)
+            assert naive_exact > token_exact, "near-miss rows missing: token oracle not exercised"
+
+            print(
+                f"\n{'Query':<58} | {'Hits':>6} | {'Kura cnt':>9} | {'Duck cnt':>9} | "
+                f"{'Kura top20':>10} | {'Duck top20':>10} | {'Cnt x':>6} | {'Top20 x':>7} | Parity"
+            )
+            print("-" * 150)
 
             # Restart Kura cleanly so first run warms from disk, then compare apples-to-apples!
             proc.terminate()
@@ -323,49 +400,69 @@ def main() -> None:
             )
             wait_ready(port, proc)
 
-            for label, kura_q, duck_q in queries:
-                # Warm Kura count-only (apples-to-apples with DuckDB SELECT count(*))
-                http_json(f"http://127.0.0.1:{port}/v1/search", {"q": kura_q, "limit": 0, "count": "exact"})
-                count_times = []
-                k_res = None
+            def median_ms(fn: Any) -> tuple[float, Any]:
+                fn()  # warm-up
+                times, out = [], None
                 for _ in range(args.iterations):
                     t0 = time.perf_counter()
-                    k_res = http_json(
-                        f"http://127.0.0.1:{port}/v1/search",
-                        {"q": kura_q, "limit": 0, "count": "exact"},
-                    )
-                    count_times.append((time.perf_counter() - t0) * 1000.0)
-                kura_count_ms = statistics.median(count_times)
+                    out = fn()
+                    times.append((time.perf_counter() - t0) * 1000.0)
+                return statistics.median(times), out
 
-                # Warm Kura count + top-20 full hits with centered text snippets
-                hit_times = []
-                for _ in range(args.iterations):
-                    t0 = time.perf_counter()
-                    k_hits_res = http_json(
-                        f"http://127.0.0.1:{port}/v1/search",
-                        {"q": kura_q, "limit": 20, "count": "exact"},
-                    )
-                    hit_times.append((time.perf_counter() - t0) * 1000.0)
-                kura_hits_ms = statistics.median(hit_times)
-
-                # DuckDB local Parquet median (SELECT count(*))
-                duck_times = []
-                duck_cnt = 0
-                for _ in range(args.iterations):
-                    t0 = time.perf_counter()
-                    duck_cnt = con.execute(duck_q).fetchone()[0]
-                    duck_times.append((time.perf_counter() - t0) * 1000.0)
-                duck_ms = statistics.median(duck_times)
+            search_url = f"http://127.0.0.1:{port}/v1/search"
+            results: list[dict[str, Any]] = []
+            for label, kura_q, where in queries:
+                count_sql = f"SELECT count(*) FROM kura_spans WHERE {where}"
+                topk_sql = (
+                    f"SELECT {TOPK_COLS} FROM kura_spans WHERE {where} "
+                    f"ORDER BY start_time_ms DESC, span_id ASC LIMIT 20"
+                )
+                # Count-only: Kura `limit=0, count=exact` vs DuckDB `SELECT count(*)`.
+                kura_count_ms, k_res = median_ms(
+                    lambda: http_json(search_url, {"q": kura_q, "limit": 0, "count": "exact"})
+                )
+                duck_count_ms, duck_cnt = median_ms(lambda: con.execute(count_sql).fetchone()[0])
+                # What a UI actually needs: exact count + newest 20 hits with text.
+                kura_top_ms, k_hits = median_ms(
+                    lambda: http_json(search_url, {"q": kura_q, "limit": 20, "count": "exact"})
+                )
+                duck_top_ms, duck_rows = median_ms(lambda: con.execute(topk_sql).fetchall())
 
                 assert k_res["count_is_exact"], f"Expected exact count for {label}"
-                assert k_hits_res["total_matches"] == duck_cnt
-                parity = "EXACT" if k_res["total_matches"] == duck_cnt else f"MISMATCH ({k_res['total_matches']} vs {duck_cnt})"
-                assert k_res["total_matches"] == duck_cnt, f"{label}: {parity}"
-                speedup = duck_ms / max(kura_count_ms, 0.01)
-                print(
-                    f"{label:<58} | {duck_cnt:>6} | {kura_count_ms:>8.2f}ms | {kura_hits_ms:>7.2f}ms | {duck_ms:>7.2f}ms | {speedup:>6.1f}x | {parity}"
+                count_ok = k_res["total_matches"] == duck_cnt and k_hits["total_matches"] == duck_cnt
+                kura_ids = [h["span_id"] for h in k_hits["hits"]]
+                duck_ids = [r[0] for r in duck_rows]
+                hits_ok = kura_ids == duck_ids
+                parity = "EXACT" if (count_ok and hits_ok) else (
+                    f"MISMATCH (count {k_res['total_matches']} vs {duck_cnt}; "
+                    f"top20 ids equal={hits_ok})"
                 )
-            print("\nALL 8 COMPLEX QUERIES PASSED 100% EXACT DUCKDB PARITY!")
+                print(
+                    f"{label:<58} | {duck_cnt:>6} | {kura_count_ms:>7.2f}ms | {duck_count_ms:>7.2f}ms | "
+                    f"{kura_top_ms:>8.2f}ms | {duck_top_ms:>8.2f}ms | "
+                    f"{duck_count_ms / max(kura_count_ms, 0.01):>5.1f}x | "
+                    f"{duck_top_ms / max(kura_top_ms, 0.01):>6.1f}x | {parity}"
+                )
+                results.append(
+                    {
+                        "label": label,
+                        "hits": duck_cnt,
+                        "kura_count_ms": round(kura_count_ms, 3),
+                        "duckdb_count_ms": round(duck_count_ms, 3),
+                        "kura_top20_ms": round(kura_top_ms, 3),
+                        "duckdb_top20_ms": round(duck_top_ms, 3),
+                        "count_parity": count_ok,
+                        "top20_parity": hits_ok,
+                    }
+                )
+                assert count_ok and hits_ok, f"{label}: {parity}"
+            if args.results:
+                args.results.parent.mkdir(parents=True, exist_ok=True)
+                args.results.write_text(json.dumps({"spans": args.spans, "queries": results}, indent=2))
+            print(
+                f"\nALL {len(queries)} COMPLEX QUERIES PASSED EXACT DUCKDB PARITY "
+                "(counts + newest-20 hit IDs and order)!"
+            )
         finally:
             proc.terminate()
             proc.wait(timeout=5)
