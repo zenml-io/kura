@@ -26,6 +26,78 @@ jobs:
         run: cargo test --locked
       - name: Check release binary build
         run: cargo check --release --locked
+      # `everystate conform`: each real Rust DST trace must be a behaviour of the TLA+ spec.
+      - name: Export DST conform traces
+        run: >-
+          KURA_DST_TRACE="$RUNNER_TEMP/kura_dst_trace.jsonl"
+          KURA_DST_TRACE_PIN_GC="$RUNNER_TEMP/kura_dst_trace_pin_gc.jsonl"
+          cargo test --locked dst_export_conform_trace
+      - name: Cache `everystate` 0.4.2
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-0.4.2-${{ runner.os }}-${{ runner.arch }}
+      # Runs on cache hits too: a cached binary must still report 0.4.2, or it is reinstalled.
+      - name: Install or verify `everystate` 0.4.2
+        run: |
+          if ! everystate --version 2>/dev/null | grep -qx "everystate 0.4.2"; then
+            cargo install everystate --version 0.4.2 --locked --force
+          fi
+          everystate --version | grep -qx "everystate 0.4.2"
+      - name: Check DST traces conform to `formal/KuraManifestProtocol.tla`
+        working-directory: .
+        run: |
+          everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4 \
+            -trace "$RUNNER_TEMP/kura_dst_trace.jsonl" formal/KuraManifestProtocol.tla
+          everystate conform -config formal/KuraManifestProtocol.conform_pin_gc.cfg -hidden 4 \
+            -trace "$RUNNER_TEMP/kura_dst_trace_pin_gc.jsonl" formal/KuraManifestProtocol.tla
+
+  formal-model:
+    name: TLA+ model check (`KuraManifestProtocol${{ matrix.config }}.cfg`)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ["", ".annotations", ".spans", ".core"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache `everystate` 0.4.2
+        id: everystate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-0.4.2-${{ runner.os }}-${{ runner.arch }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.everystate-cache.outputs.cache-hit != 'true'
+      # Runs on cache hits too: a cached binary must still report 0.4.2, or it is reinstalled.
+      - name: Install or verify `everystate` 0.4.2
+        run: |
+          if ! everystate --version 2>/dev/null | grep -qx "everystate 0.4.2"; then
+            cargo install everystate --version 0.4.2 --locked --force
+          fi
+          everystate --version | grep -qx "everystate 0.4.2"
+      # Every config is bounded to stay well under 4.5 GB peak RSS with 2 workers, so it fits a
+      # 2-vCPU / 7 GB private-repo runner (measured numbers: docs/FORMAL_VERIFICATION.md).
+      - name: Run `everystate` (exhaustive, all invariants)
+        run: >-
+          everystate -workers 2 -deadlock
+          -config "formal/KuraManifestProtocol${{ matrix.config }}.cfg"
+          formal/KuraManifestProtocol.tla
+
+  # The covered Rust files hash to a SHA-256 digest that SKILL.md and the .tla header must both
+  # record. On a pull request the checkout is GitHub's merge commit, so a PR (or a stale branch
+  # merged after main moved) that changes a covered file without re-recording the digest fails.
+  manifest-sync:
+    name: TLA+ model drift guard (`scripts/check_manifest_sync.py`)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Check covered-files digest in `SKILL.md` and `formal/KuraManifestProtocol.tla`
+        run: uv run scripts/check_manifest_sync.py
 
   python:
     name: Python (`kura-bench`)

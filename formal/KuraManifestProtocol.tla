@@ -3,119 +3,321 @@
 \*   - Single-writer fencing via `CURRENT` ETag CAS (`If-Match` / `If-None-Match`)
 \*   - Lost-response and delayed-PUT reconciliation (`reconcile_current`)
 \*   - Bounded-RAM compaction & retention retirement persisted in `CURRENT.retired_runs`
+\*   - Late annotation batches (`annotations/{ulid}.kannot`, `CURRENT.annotation_runs`) with
+\*     `idempotency_key` dedup via `CURRENT.recent_ops`, and annotation compaction
+\*   - GDPR delete (rewrite + publish + `revoked_run_ids` + immediate reclaim), the zero-match
+\*     GDPR delete's fencing CAS (`fence_zero_match_delete` -> `fencing_cas`), and
+\*     content-aware retention that rewrites runs (`replace_runs_and_annotations`)
 \*   - Multi-generation reader pins (`Weak<Manifest>`) & read-only replica polling lag
-\*   - Safe non-recursive orphan GC with pre-delete fencing CAS
+\*   - Safe non-recursive orphan GC over `runs/` AND `annotations/` with pre-delete fencing CAS
 \*
-\* Synced to commit: 9d8d134 (kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs})
+\* Synced to commit: ac88cd2444b05b809b3c86b2d2b8d48cd6fba933
+\* Covered-files digest (SHA-256): 58d98dd2674b1969bcabc4a50af790234c84885cf0e14c8f4de5f395737dd3fe
+\*   (kura-engine/src/{catalog.rs, engine.rs, local_store.rs, store.rs}; machine-checked by
+\*   `uv run scripts/check_manifest_sync.py`, which recomputes the digest and must match SKILL.md)
 \* Model checker: everystate 0.4.2 (`everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla`)
+\*
+\* Abstractions (see docs/FORMAL_VERIFICATION.md for the full list):
+\*   - Each writer has two processes. The main process (`w_pc`) runs WAL ingest, add_annotations,
+\*     WAL compaction, GDPR delete, content retention and GC one at a time. The annotation
+\*     compaction process (`ac_pc`) runs compact_annotations concurrently with the main process,
+\*     so add_annotations can publish while compaction is preparing (catalog.rs:1528-1554 carries
+\*     the new batch forward). Both share the writer's gate (`publish_gate`, catalog.rs:227: one
+\*     CAS at a time, one view) and the InFlightUploadGuard set. `compact_lock` serialises WAL
+\*     compaction, annotation compaction, GDPR delete (zero-match included) and content retention
+\*     inside one process (engine.rs:1641, 2300, 2474, 2521), modelled by CompactLockFree.
+\*   - Object IDs for compaction / rewrite / annotation outputs are picked with CHOOSE (they are
+\*     interchangeable fresh ULIDs). WAL IDs keep a free choice because `PiiRun` is special.
+\*   - A GDPR rewrite writes one replacement run for all rewritten runs (the code writes one per
+\*     rewritten run); every replaced run is still retired and revoked individually.
+\*   - Deletion grace is a generation watermark (`grace_gen`, `Elapsed`): an entry retired at
+\*     generation g leaves grace only after `CURRENT` reached g. The code measures grace in wall
+\*     time from `retired_at_ms`, which a writer stamps BEFORE sending the PUT; a writer that
+\*     adopts a persisted entry it has not tracked yet floors the stamp at its own clock
+\*     (`local_retired_at_ms`, catalog.rs:53-55, used by `from_initial` catalog.rs:349-361 and
+\*     `install_view` catalog.rs:492-505), so grace never starts before the entry is visible. That
+\*     floor is what makes the watermark a sound abstraction for delayed retiring PUTs. Revoked
+\*     GDPR runs are not floored; GdprReclaim ignores grace anyway.
+\*   - GC's fencing_cas(None) is one atomic step when the CAS lands (stored, or a lost response
+\*     reconciled as committed). A GC fence PUT that is delayed, makes GC give up without deleting,
+\*     and lands later is not modelled. GC's object deletes after the fence are separate steps
+\*     (GcDeleteCandidate), so failover, delayed PUTs and rewrites can interleave between the fence
+\*     and each delete. The zero-match delete's fencing_cas is modelled for every outcome (6b).
+\*   - Annotations are modelled as distinct batches with distinct keys: NoLostCommittedAnnotations
+\*     does not model latest-wins supersession of the same (target, key, source) by a later batch.
+\*     recent_ops is modelled as an unbounded set; the code keeps only the newest 256 op ids
+\*     (MAX_RECENT_OPS, catalog.rs:27, 121-128), so AnnotationPublishedAtMostOnce holds for
+\*     retries that arrive while their key is still inside that 256-entry dedup window.
+\*   - reclaim_revoked_immediately deletes EVERY locally retired key whose local readers drained,
+\*     not only the revoked runs (catalog.rs:1650-1659, 1671-1684), and skips deletion grace. See
+\*     GdprReclaim for the exact scope checked by FencedWriterNeverMutatesOrDeletesLive.
 
 EXTENDS Integers, FiniteSets, Sequences
 
 CONSTANTS
     Writers,        \* Model checking: {"A", "B"}
     WalRuns,        \* Model checking: {"w1", "w2"}
-    CompactRuns,    \* Model checking: {"c1"}
+    CompactRuns,    \* Model checking: {"c1", "c2"} (compaction AND rewrite outputs)
+    AnnRuns,        \* Model checking: {"a1", "a2", "a3"} (`.kannot` objects)
+    AnnOps,         \* Model checking: {"k1", "k2"} (annotation `idempotency_key`s)
+    RwToks,         \* Model checking: {"t1", "t2"} (unique `rewrite:{ulid}` op ids, catalog.rs:1470)
+    PiiRun,         \* Model checking: "w1" (the WAL batch holding the data a GDPR delete removes)
+    PiiAnnOp,       \* Model checking: "k1" (the annotation batch about the GDPR subject)
+    RetainPayloads, \* Model checking: {"w2"} (payloads content-aware retention keeps)
     MaxEtag,        \* Model checking: 6
     MaxGen,         \* Model checking: 5
-    MaxLostResp     \* Model checking: 1
+    MaxLostResp,    \* Model checking: 1
+    MaxUploads      \* Model checking: 2 (client WAL + annotation uploads per behaviour)
 
-AllRuns == WalRuns \cup CompactRuns
 None == "none"
+Pii == "pii"
+AllRuns == WalRuns \cup CompactRuns
+AllObjs == AllRuns \cup AnnRuns
+Payloads == WalRuns \cup {Pii}
+
+\* In-flight rewrite / annotation-publish descriptor (w_rw). kind is one of
+\*   "ann"       Catalog::publish_annotations (catalog.rs:1343-1450)
+\*   "gdpr"      Kura::delete_data -> replace_runs_and_annotations(.., Some(gen), true) (engine.rs:1896-1906)
+\*   "retention" run_content_retention -> replace_runs_and_annotations(.., Some(gen), false) (engine.rs:2743-2752)
+\*   "acompact"  compact_annotations -> replace_runs_and_annotations(.., None, false) (engine.rs:2506-2508)
+\*   "zero"      zero-match Kura::delete_data -> fence_zero_match_delete(scanned_gen) (engine.rs:1857-1873);
+\*               only sgen (the scanned generation) is used
+NoRw == [kind |-> "none", rr |-> {}, nr |-> {}, ra |-> {}, na |-> {}, revoke |-> FALSE,
+         strict |-> FALSE, sgen |-> 0, tok |-> None, op |-> None, drop |-> {}]
 
 VARIABLES
     \* Object-store state (store.rs / local_store.rs)
     s3_runs,            \* SUBSET AllRuns: objects currently stored under runs/
-    s3_current,         \* [etag, gen, nonce, live, retired]
+    s3_anns,            \* SUBSET AnnRuns: objects currently stored under annotations/
+    s3_current,         \* [etag, gen, nonce, live, retired, anns, ops, revoked]
     delayed_puts,       \* In-flight conditional PUTs timed out before reaching S3
-    run_payload,        \* [AllRuns -> SUBSET WalRuns]: logical WAL payloads in each run
-    used_runs,          \* SUBSET AllRuns: unique ULIDs already allocated
-    grace_elapsed,      \* SUBSET AllRuns: monotonic wall-clock predicate (now_ms >= retired_at_ms + grace)
+    run_payload,        \* [AllRuns -> SUBSET Payloads]: logical span payloads in each run
+    ann_payload,        \* [AnnRuns -> SUBSET AnnOps]: logical annotation batches in each object
+    used_runs,          \* SUBSET (AllObjs \cup RwToks): unique ULIDs already allocated
+    uploads,            \* 0..MaxUploads: client WAL batches + annotation batches uploaded so far
+    grace_gen,          \* -1..MaxGen: every entry retired at gen <= grace_gen is past retired_deletion_grace_secs
 
     \* Per-writer Catalog + Engine state (catalog.rs / engine.rs)
     w_state,            \* [Writers -> {"unstarted", "active", "fenced"}]
     w_etag,             \* [Writers -> 0..MaxEtag]
     w_gen,              \* [Writers -> -1..MaxGen]
-    w_live,             \* [Writers -> SUBSET AllRuns]
+    w_live,             \* [Writers -> SUBSET AllRuns]   (gate.manifest.live_runs)
+    w_anns,             \* [Writers -> SUBSET AnnRuns]   (gate.manifest.annotation_runs)
+    w_ops,              \* [Writers -> SUBSET AnnOps]    (gate.manifest.recent_ops, annotation keys)
     w_pc,               \* [Writers -> phase]
     w_cur_run,          \* [Writers -> AllRuns \cup {None}]
     w_compact_inputs,   \* [Writers -> SUBSET AllRuns]
-    w_inflight_upload,  \* [Writers -> AllRuns \cup {None}]
-    w_retired,          \* [Writers -> SUBSET [run: AllRuns, gen: 0..MaxGen]]
-    w_reclaim_ready,    \* [Writers -> SUBSET AllRuns]
-    w_gc_candidates,    \* [Writers -> SUBSET AllRuns]
+    w_inflight,         \* [Writers -> SUBSET AllObjs]   (InFlightUploadGuard, engine.rs:192-215)
+    w_rw,               \* [Writers -> rewrite / annotation descriptor]
+    w_retired,          \* [Writers -> SUBSET [run: AllObjs, gen: 0..MaxGen]]
+    w_gc_candidates,    \* [Writers -> SUBSET AllObjs]
+    ac_pc,              \* [Writers -> phase] annotation compaction process (compact_annotations)
+    ac_rw,              \* [Writers -> rewrite descriptor] of the annotation compaction process
+    ac_inflight,        \* [Writers -> SUBSET AnnRuns] its InFlightUploadGuard entries
 
-    \* Local pinned readers & stateless --read-only replica (catalog.rs:305-495)
+    \* Local pinned readers & stateless --read-only replica (catalog.rs:391-410, 550-600, 636-661)
     reader_pin_gen,     \* [Writers -> -1..MaxGen] (-1 = not pinning)
-    reader_pin_runs,    \* [Writers -> SUBSET AllRuns]
+    reader_pin_runs,    \* [Writers -> SUBSET AllObjs]
     replica_gen,        \* 0..MaxGen
     replica_live,       \* SUBSET AllRuns
-    replica_grace,      \* SUBSET AllRuns
+    replica_anns,       \* SUBSET AnnRuns
+    replica_grace,      \* SUBSET AllObjs
+    replica_revoked,    \* SUBSET AllRuns: revoked_run_ids in the replica's view
 
     \* Ghost history variables for invariants
-    acked_payloads,     \* SUBSET WalRuns: batches acknowledged Ok(CommitReceipt)
-    expired_payloads,   \* SUBSET WalRuns: batches explicitly expired by retention
+    acked_payloads,     \* SUBSET Payloads: span payloads acknowledged Ok(CommitReceipt)
+    expired_payloads,   \* SUBSET Payloads: payloads removed from CURRENT by retention
+    acked_anns,         \* SUBSET AnnOps: annotation batches acknowledged Ok(AnnotationReceipt)
+    gdpr_removed,       \* SUBSET (Payloads \cup AnnOps): removed from CURRENT by a GDPR CAS that landed
+    gdpr_acked,         \* SUBSET (Payloads \cup AnnOps): removals acknowledged to the delete caller
+    gdpr_licensed,      \* SUBSET AllObjs: objects the GDPR immediate reclaim deleted (grace skipped)
     lost_resp_count,    \* 0..MaxLostResp
     fenced_mutated_cur, \* BOOLEAN: true if a non-owner ever mutated s3_current
-    fenced_deleted_obj  \* BOOLEAN: true if a fenced writer ever deleted a live/in-grace run
+    fenced_deleted_obj  \* BOOLEAN: true if a fenced writer ever deleted a live/pinned/in-grace object
 
 vars == <<
-    s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-    w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-    w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-    reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-    acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+    s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+    w_state, w_etag, w_gen, w_live, w_anns, w_ops, w_pc, w_cur_run, w_compact_inputs,
+    w_inflight, w_rw, w_retired, w_gc_candidates, ac_pc, ac_rw, ac_inflight,
+    reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_anns, replica_grace, replica_revoked,
+    acked_payloads, expired_payloads, acked_anns, gdpr_removed, gdpr_acked, gdpr_licensed,
+    lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
 >>
 
-\* catalog.rs:455-475
+view_vars == <<w_etag, w_gen, w_live, w_anns, w_ops, w_retired>>
+reader_vars == <<reader_pin_gen, reader_pin_runs>>
+replica_vars == <<replica_gen, replica_live, replica_anns, replica_grace, replica_revoked>>
+new_ghosts == <<acked_anns, gdpr_removed, gdpr_acked, gdpr_licensed>>
+comp_vars == <<ac_pc, ac_rw, ac_inflight>>
+
+S3Objs == s3_runs \cup s3_anns
+
+\* Retired keys: local retirement queue + persisted CURRENT.retired_runs (catalog.rs:602-625)
 RetiredKeys(w) == { b.run : b \in w_retired[w] }
 S3RetiredKeys == { b.run : b \in s3_current.retired }
-S3InGraceKeys == S3RetiredKeys \ grace_elapsed
+\* Grace runs on wall-clock time from retired_at_ms; CURRENT generations advance with time, so
+\* entries retired at older generations always leave grace first (a watermark, not a set).
+Elapsed(b) == b.gen <= grace_gen
+S3InGraceKeys == { b.run : b \in { x \in s3_current.retired : ~Elapsed(x) } }
 
-\* catalog.rs:1185-1201
+\* reclaim_drained_retired readiness: readers drained AND grace elapsed (catalog.rs:1735-1747)
 BatchReadyToReclaim(w, b) ==
-    /\ b.run \in grace_elapsed
+    /\ Elapsed(b)
     /\ (reader_pin_gen[w] = -1 \/ reader_pin_gen[w] >= b.gen)
 
-CoveredPayloads(runs) ==
-    UNION { run_payload[r] : r \in runs }
+\* reclaim_revoked_immediately readiness: readers drained, grace IGNORED (catalog.rs:1666-1685)
+BatchReadyForGdprPurge(w, b) ==
+    reader_pin_gen[w] = -1 \/ reader_pin_gen[w] >= b.gen
 
-\* Initial state: Writer A opened empty CURRENT (gen=0, etag=1, nonce="A"; catalog.rs:171-200);
-\* Writer B has not started; read-only replica initialized at gen=0 (catalog.rs:305-328).
+CoveredPayloads(runs) == UNION { run_payload[r] : r \in runs }
+CoveredAnns(objs) == UNION { ann_payload[a] : a \in objs }
+
+\* Protected keys GC must never delete (catalog.rs:613-625, engine.rs:2826-2832)
+\* InFlightUploadGuard set shared by both processes of a writer (engine.rs:192-215)
+InflAll(w) == w_inflight[w] \cup ac_inflight[w]
+
+\* publish_gate (catalog.rs:227) is held by a CAS AND its reconcile: publish_wal, publish_compaction,
+\* publish_annotations, replace_runs_and_annotations and fencing_cas lock it before the PUT and keep
+\* it through reconcile_current (e.g. catalog.rs:1357-1444). A process in an ambiguous / 412 phase
+\* therefore holds the gate, and the writer's other process cannot start a CAS (or GC's ownership
+\* GET) until it finishes. Steps that complete a CAS atomically take and release the gate in one
+\* step. The model releases the gate between a SameOwnerAdvanced reconcile and the retry CAS (the
+\* code retries inside the same lock): that only adds interleavings.
+MainHoldsGate(w) ==
+    w_pc[w] \in {"wal_put_ambig", "wal_put_412", "compact_put_ambig", "rw_put_ambig", "rw_put_412", "zm_ambig", "zm_412"}
+CompHoldsGate(w) == ac_pc[w] \in {"rw_put_ambig", "rw_put_412"}
+GateFree(w, s) == IF s = "m" THEN ~CompHoldsGate(w) ELSE ~MainHoldsGate(w)
+
+GcProtected(w) ==
+    s3_current.live \cup s3_current.anns \cup S3RetiredKeys \cup RetiredKeys(w) \cup InflAll(w)
+
+\* Objects owned by someone else that a non-owner must never delete
+OtherProtected(w, x) ==
+    \/ x \in s3_current.live
+    \/ x \in s3_current.anns
+    \/ x \in S3InGraceKeys
+    \/ x \in replica_live
+    \/ x \in replica_anns
+    \/ x \in replica_grace
+    \/ \E o \in Writers \ {w} : x \in reader_pin_runs[o]
+
+\* Strict subset that even the GDPR exception never licenses
+StrictProtected(w, x) ==
+    \/ x \in s3_current.live
+    \/ x \in s3_current.anns
+    \/ \E o \in Writers \ {w} : s3_current.nonce = o /\ reader_pin_gen[o] >= 0 /\ x \in reader_pin_runs[o]
+
+FreshRunAvail == CompactRuns \ used_runs /= {}
+FreshRun == CHOOSE c \in CompactRuns \ used_runs : TRUE
+FreshAnnAvail == AnnRuns \ used_runs /= {}
+FreshAnn == CHOOSE a \in AnnRuns \ used_runs : TRUE
+FreshTokAvail == RwToks \ used_runs /= {}
+FreshTok == CHOOSE t \in RwToks \ used_runs : TRUE
+
+\* prune_manifest_retired (catalog.rs:414-434): every synchronous CAS drops retired entries whose
+\* grace elapsed and that the writer no longer tracks locally, plus revoked ids without an entry.
+\* Delayed PUTs keep the base list (never drops more than the real code).
+PruneRetired(w, retired) == { b \in retired : ~Elapsed(b) \/ b.run \in RetiredKeys(w) }
+PruneCur(cur, w) ==
+    LET kept == PruneRetired(w, cur.retired)
+    IN [cur EXCEPT !.retired = kept, !.revoked = { r \in cur.revoked : r \in { b.run : b \in kept } }]
+
+\* Effect of one CAS landing on CURRENT. A conditional PUT only lands when its If-Match ETag
+\* equals CURRENT's, so the writer's base manifest IS s3_current; next = base.clone() + delta.
+ApplyWal(cur, r, g, w) ==
+    [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w, !.live = cur.live \cup {r}]
+
+\* fencing_cas(Some(scanned_gen)) next manifest (catalog.rs:738-745): gate.manifest.clone() with
+\* generation + 1 and NO prune_manifest_retired, so revoked_run_ids is never pruned or capped.
+ApplyZm(cur, g, w) == [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w]
+
+\* replace_runs_and_annotations next-manifest construction (catalog.rs:1503-1567) and
+\* publish_annotations (catalog.rs:1367-1375).
+ApplyRw(cur, rw, g, w) ==
+    [cur EXCEPT
+        !.etag = cur.etag + 1,
+        !.gen = g,
+        !.nonce = w,
+        !.live = (cur.live \ rw.rr) \cup rw.nr,
+        !.anns = (cur.anns \ rw.ra) \cup rw.na,
+        !.retired = cur.retired \cup { [run |-> x, gen |-> g] : x \in rw.rr \cup rw.ra },
+        !.revoked = IF rw.revoke THEN cur.revoked \cup rw.rr ELSE cur.revoked,
+        !.ops = cur.ops \cup (IF rw.kind = "ann" THEN {rw.op} ELSE {rw.tok})]
+
+\* Ghost bookkeeping when a rewrite CAS lands on S3 (whether or not the caller sees the response).
+ExpiredAfter(rw) == IF rw.kind = "retention" THEN expired_payloads \cup rw.drop ELSE expired_payloads
+GdprRemovedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_removed \cup rw.drop ELSE gdpr_removed
+\* Ghost bookkeeping when the caller receives Ok (GDPR: GdprAckedAfter, section 6).
+AckedAnnsAfter(rw) == IF rw.kind = "ann" THEN acked_anns \cup {rw.op} ELSE acked_anns
+
+\* Adopt live CURRENT into the writer's gate + view (install_view, catalog.rs:439-538)
+AdoptView(w) ==
+    /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
+    /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
+    /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
+    /\ w_anns' = [w_anns EXCEPT ![w] = s3_current.anns]
+    /\ w_ops' = [w_ops EXCEPT ![w] = s3_current.ops \cap AnnOps]
+    /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+
+\* Best-effort deletes of objects this operation uploaded itself (delete_best_effort, store.rs:554)
+CleanupUploads(w, objs) ==
+    /\ s3_runs' = s3_runs \ objs
+    /\ s3_anns' = s3_anns \ objs
+    /\ fenced_deleted_obj' = (fenced_deleted_obj \/ (s3_current.nonce /= w /\ \E x \in objs : OtherProtected(w, x)))
+
+\* Initial state: Writer A opened empty CURRENT (gen=0, etag=1, nonce="A"; catalog.rs:250-265);
+\* Writer B has not started; read-only replica initialized at gen=0 (catalog.rs:391-410).
 Init ==
     /\ s3_runs = {}
-    /\ s3_current = [etag |-> 1, gen |-> 0, nonce |-> "A", live |-> {}, retired |-> {}]
+    /\ s3_anns = {}
+    /\ s3_current = [etag |-> 1, gen |-> 0, nonce |-> "A", live |-> {}, retired |-> {},
+                     anns |-> {}, ops |-> {}, revoked |-> {}]
     /\ delayed_puts = {}
-    /\ run_payload = [r \in AllRuns |-> IF r \in WalRuns THEN {r} ELSE {}]
+    /\ run_payload = [r \in AllRuns |-> IF r = PiiRun THEN {r, Pii} ELSE IF r \in WalRuns THEN {r} ELSE {}]
+    /\ ann_payload = [a \in AnnRuns |-> {}]
     /\ used_runs = {}
-    /\ grace_elapsed = {}
+    /\ uploads = 0
+    /\ grace_gen = -1
     /\ w_state = [w \in Writers |-> IF w = "A" THEN "active" ELSE "unstarted"]
     /\ w_etag = [w \in Writers |-> IF w = "A" THEN 1 ELSE 0]
     /\ w_gen = [w \in Writers |-> IF w = "A" THEN 0 ELSE -1]
     /\ w_live = [w \in Writers |-> {}]
+    /\ w_anns = [w \in Writers |-> {}]
+    /\ w_ops = [w \in Writers |-> {}]
     /\ w_pc = [w \in Writers |-> "idle"]
     /\ w_cur_run = [w \in Writers |-> None]
     /\ w_compact_inputs = [w \in Writers |-> {}]
-    /\ w_inflight_upload = [w \in Writers |-> None]
+    /\ w_inflight = [w \in Writers |-> {}]
+    /\ w_rw = [w \in Writers |-> NoRw]
     /\ w_retired = [w \in Writers |-> {}]
-    /\ w_reclaim_ready = [w \in Writers |-> {}]
     /\ w_gc_candidates = [w \in Writers |-> {}]
+    /\ ac_pc = [w \in Writers |-> "idle"]
+    /\ ac_rw = [w \in Writers |-> NoRw]
+    /\ ac_inflight = [w \in Writers |-> {}]
     /\ reader_pin_gen = [w \in Writers |-> -1]
     /\ reader_pin_runs = [w \in Writers |-> {}]
     /\ replica_gen = 0
     /\ replica_live = {}
+    /\ replica_anns = {}
     /\ replica_grace = {}
+    /\ replica_revoked = {}
     /\ acked_payloads = {}
     /\ expired_payloads = {}
+    /\ acked_anns = {}
+    /\ gdpr_removed = {}
+    /\ gdpr_acked = {}
+    /\ gdpr_licensed = {}
     /\ lost_resp_count = 0
     /\ fenced_mutated_cur = FALSE
     /\ fenced_deleted_obj = FALSE
 
 \* ---------------------------------------------------------------------------
-\* 1. Writer B Startup Takeover (Catalog::open_with_clock, catalog.rs:212-254)
+\* 1. Writer B Startup Takeover (Catalog::open_with_clock, catalog.rs:242-331)
 \*    Fences CURRENT with nonce="B" and seeds w_retired["B"] from CURRENT.retired_runs
-\*    (catalog.rs:265-282).
+\*    (from_initial, catalog.rs:342-365).
 \* ---------------------------------------------------------------------------
 WriterBOpen ==
+    /\ "B" \in Writers
     /\ w_state["B"] = "unstarted"
     /\ s3_current.etag < MaxEtag
     /\ LET new_etag == s3_current.etag + 1
@@ -126,250 +328,229 @@ WriterBOpen ==
        /\ w_etag' = [w_etag EXCEPT !["B"] = new_etag]
        /\ w_gen' = [w_gen EXCEPT !["B"] = s3_current.gen]
        /\ w_live' = [w_live EXCEPT !["B"] = s3_current.live]
+       /\ w_anns' = [w_anns EXCEPT !["B"] = s3_current.anns]
+       /\ w_ops' = [w_ops EXCEPT !["B"] = s3_current.ops \cap AnnOps]
        /\ w_retired' = [w_retired EXCEPT !["B"] = s3_current.retired]
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_pc, w_cur_run, w_compact_inputs, w_inflight_upload,
-        w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
 \* ---------------------------------------------------------------------------
-\* 2. WAL Ingest (engine.rs:511-645, catalog.rs:851-1028)
+\* 2. WAL Ingest (Kura::ingest_with_permit engine.rs:886-1029, Catalog::publish_wal catalog.rs:1014-1190)
 \* ---------------------------------------------------------------------------
 
-\* Upload WAL via put_if_absent + register InFlightUploadGuard (engine.rs:582-598)
+\* Upload WAL via put_if_absent after registering InFlightUploadGuard (engine.rs:959-973)
 WalUpload(w, r) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
     /\ r \in WalRuns \ used_runs
+    /\ uploads < MaxUploads
+    /\ uploads' = uploads + 1
     /\ s3_runs' = s3_runs \cup {r}
     /\ used_runs' = used_runs \cup {r}
     /\ w_pc' = [w_pc EXCEPT ![w] = "wal_uploaded"]
     /\ w_cur_run' = [w_cur_run EXCEPT ![w] = r]
-    /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = r]
+    /\ w_inflight' = [w_inflight EXCEPT ![w] = {r}]
     /\ UNCHANGED <<
-        s3_current, delayed_puts, run_payload, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_compact_inputs,
-        w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, grace_gen,
+        w_state, view_vars, w_compact_inputs, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* publish_wal If-Match CAS succeeds synchronously (catalog.rs:914-924)
+\* publish_wal If-Match CAS succeeds synchronously (catalog.rs:1076-1085)
 WalPutSuccess(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "wal_uploaded"
+    /\ ~CompHoldsGate(w)
     /\ w_etag[w] = s3_current.etag
     /\ s3_current.etag < MaxEtag
     /\ w_gen[w] < MaxGen
     /\ LET r == w_cur_run[w]
-           new_etag == s3_current.etag + 1
            new_gen == w_gen[w] + 1
-           new_live == w_live[w] \cup {r}
+           next == ApplyWal(PruneCur(s3_current, w), r, new_gen, w)
        IN
-       /\ s3_current' = [s3_current EXCEPT !.etag = new_etag, !.gen = new_gen, !.nonce = w, !.live = new_live]
-       /\ w_etag' = [w_etag EXCEPT ![w] = new_etag]
+       /\ s3_current' = next
+       /\ w_etag' = [w_etag EXCEPT ![w] = next.etag]
        /\ w_gen' = [w_gen EXCEPT ![w] = new_gen]
-       /\ w_live' = [w_live EXCEPT ![w] = new_live]
+       /\ w_live' = [w_live EXCEPT ![w] = next.live]
        /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
        /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-       /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-       /\ acked_payloads' = acked_payloads \cup {r}
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+       /\ acked_payloads' = acked_payloads \cup run_payload[r]
        /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_compact_inputs, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        expired_payloads, lost_resp_count, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_anns, w_ops, w_retired, w_compact_inputs, w_rw, w_gc_candidates,
+        reader_vars, replica_vars,
+        expired_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
-\* publish_wal If-Match CAS lands on S3, then HTTP response times out (catalog.rs:974)
+\* publish_wal If-Match CAS lands on S3, then HTTP response times out (catalog.rs:1136-1141)
 WalPutLostResponse(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "wal_uploaded"
+    /\ ~CompHoldsGate(w)
     /\ w_etag[w] = s3_current.etag
     /\ s3_current.etag < MaxEtag
     /\ w_gen[w] < MaxGen
     /\ lost_resp_count < MaxLostResp
-    /\ LET r == w_cur_run[w]
-           new_etag == s3_current.etag + 1
-           new_gen == w_gen[w] + 1
-           new_live == w_live[w] \cup {r}
-       IN
-       /\ s3_current' = [s3_current EXCEPT !.etag = new_etag, !.gen = new_gen, !.nonce = w, !.live = new_live]
-       /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_ambig"]
-       /\ lost_resp_count' = lost_resp_count + 1
-       /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ s3_current' = ApplyWal(PruneCur(s3_current, w), w_cur_run[w], w_gen[w] + 1, w)
+    /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_ambig"]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_deleted_obj
        >>
 
-\* publish_wal If-Match CAS times out BEFORE reaching S3; PUT stays in flight (catalog.rs:974)
+\* publish_wal If-Match CAS times out BEFORE reaching S3; PUT stays in flight (catalog.rs:1136-1141)
 WalPutDelayedTimeout(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "wal_uploaded"
+    /\ ~CompHoldsGate(w)
     /\ w_gen[w] < MaxGen
     /\ lost_resp_count < MaxLostResp
-    /\ LET r == w_cur_run[w]
-           p == [
-               writer |-> w,
-               expected_etag |-> w_etag[w],
-               target_gen |-> w_gen[w] + 1,
-               next_live |-> w_live[w] \cup {r},
-               next_retired |-> w_retired[w],
-               kind |-> "wal",
-               run |-> r
-           ]
-       IN
-       /\ delayed_puts' = delayed_puts \cup {p}
-       /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_ambig"]
-       /\ lost_resp_count' = lost_resp_count + 1
+    /\ LET p == [writer |-> w, expected_etag |-> w_etag[w], target_gen |-> w_gen[w] + 1,
+                 kind |-> "wal", run |-> w_cur_run[w], rw |-> NoRw]
+       IN delayed_puts' = delayed_puts \cup {p}
+    /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_ambig"]
+    /\ lost_resp_count' = lost_resp_count + 1
     /\ UNCHANGED <<
-        s3_runs, s3_current, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* publish_wal If-Match CAS receives 412 PreconditionFailed (catalog.rs:925)
+\* publish_wal If-Match CAS receives 412 PreconditionFailed (catalog.rs:1086-1089)
 WalPut412(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "wal_uploaded"
+    /\ ~CompHoldsGate(w)
     /\ w_etag[w] /= s3_current.etag
     /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_412"]
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* reconcile_current inside publish_wal (catalog.rs:804-846, 926-1025)
-\* Always checks fence_nonce FIRST (catalog.rs:821). On FencedOut, returns Uncertain
-\* so a fenced writer never issues S3 DELETEs (catalog.rs:958-964, 1012-1015).
+\* reconcile_current inside publish_wal (catalog.rs:967-1008, 1086-1184)
+\* Always checks fence_nonce FIRST (catalog.rs:984-993). On FencedOut, returns Uncertain
+\* so a fenced writer never issues S3 DELETEs (catalog.rs:1119-1127, 1172-1176; engine.rs:1019-1022).
 WalReconcile(w) ==
     /\ w_pc[w] \in {"wal_put_ambig", "wal_put_412"}
     /\ LET r == w_cur_run[w]
            present == r \in s3_current.live
        IN
        IF s3_current.nonce /= w THEN
-           IF present THEN
-               \* CommittedThenFenced (catalog.rs:823-826, 943-951, 993-1001)
-               /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
-               /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
-               /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-               /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-               /\ acked_payloads' = acked_payloads \cup {r}
-               /\ UNCHANGED <<w_etag, w_gen, w_live, w_retired>>
-           ELSE
-               \* FencedOut -> Uncertain (no delete by fenced writer!)
-               /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
-               /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
-               /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-               /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-               /\ UNCHANGED <<w_etag, w_gen, w_live, w_retired, acked_payloads>>
-       ELSE IF present THEN
-           \* Committed (catalog.rs:832-836, 930-942, 980-992)
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+           \* CommittedThenFenced (catalog.rs:1104-1112, 1155-1163) or FencedOut -> Uncertain
+           /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-           /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-           /\ acked_payloads' = acked_payloads \cup {r}
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+           /\ acked_payloads' = IF present THEN acked_payloads \cup run_payload[r] ELSE acked_payloads
+           /\ UNCHANGED view_vars
+       ELSE IF present THEN
+           \* Committed (catalog.rs:1091-1103, 1142-1154)
+           /\ AdoptView(w)
+           /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+           /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+           /\ acked_payloads' = acked_payloads \cup run_payload[r]
            /\ UNCHANGED <<w_state>>
        ELSE IF s3_current.etag /= w_etag[w] THEN
-           \* SameOwnerAdvanced -> adopt & retry CAS (catalog.rs:837-841, 952-957, 1002-1009)
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+           \* SameOwnerAdvanced -> adopt & retry CAS (catalog.rs:1113-1118, 1164-1171)
+           /\ AdoptView(w)
            /\ w_pc' = [w_pc EXCEPT ![w] = "wal_uploaded"]
-           /\ UNCHANGED <<w_state, w_cur_run, w_inflight_upload, acked_payloads>>
+           /\ UNCHANGED <<w_state, w_cur_run, w_inflight, acked_payloads>>
        ELSE
-           \* UnchangedAtExpectedEtag -> Uncertain, keeps WAL intact (catalog.rs:842-844, 1016-1021)
+           \* UnchangedAtExpectedEtag -> Uncertain, keeps WAL intact (catalog.rs:1128-1132, 1177-1182)
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-           /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-           /\ UNCHANGED <<w_state, w_etag, w_gen, w_live, w_retired, acked_payloads>>
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+           /\ UNCHANGED <<w_state, view_vars, acked_payloads>>
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_compact_inputs, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_compact_inputs, w_rw, w_gc_candidates, reader_vars, replica_vars,
+        expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* reconcile_current GET itself fails transiently -> Uncertain (catalog.rs:1016-1021)
+\* reconcile_current GET itself fails transiently -> Uncertain (catalog.rs:1177-1182)
 WalReconcileTransientFail(w) ==
     /\ w_pc[w] = "wal_put_ambig"
     /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
     /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
-    /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
+    /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_compact_inputs,
-        w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_compact_inputs, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
 \* ---------------------------------------------------------------------------
-\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (store.rs:339-375)
+\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (RunIo::put_if_match, store.rs:339-377)
 \* ---------------------------------------------------------------------------
 DeliverDelayedPut(p) ==
     /\ p \in delayed_puts
     /\ IF p.expected_etag = s3_current.etag /\ s3_current.etag < MaxEtag THEN
-           /\ s3_current' = [
-               etag |-> s3_current.etag + 1,
-               gen |-> p.target_gen,
-               nonce |-> p.writer,
-               live |-> p.next_live,
-               retired |-> p.next_retired
-              ]
+           /\ s3_current' = IF p.kind = "wal"
+                               THEN ApplyWal(s3_current, p.run, p.target_gen, p.writer)
+                               ELSE IF p.kind = "zm"
+                               THEN ApplyZm(s3_current, p.target_gen, p.writer)
+                               ELSE ApplyRw(s3_current, p.rw, p.target_gen, p.writer)
            /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= p.writer)
+           /\ expired_payloads' = ExpiredAfter(p.rw)
+           /\ gdpr_removed' = GdprRemovedAfter(p.rw)
        ELSE
-           /\ UNCHANGED <<s3_current, fenced_mutated_cur>>
+           /\ UNCHANGED <<s3_current, fenced_mutated_cur, expired_payloads, gdpr_removed>>
     /\ delayed_puts' = delayed_puts \ {p}
     /\ UNCHANGED <<
-        s3_runs, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, acked_anns, gdpr_acked, gdpr_licensed, lost_resp_count, fenced_deleted_obj
        >>
 
 \* ---------------------------------------------------------------------------
-\* 4. Compaction (engine.rs:1024-1195, catalog.rs:1032-1175)
+\* 4. Compaction (compact_one_batch engine.rs:2291-2462, Catalog::publish_compaction catalog.rs:1195-1338)
 \* ---------------------------------------------------------------------------
-CompactUpload(w, c, inputs) ==
+CompactUpload(w, inputs) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
-    /\ c \in CompactRuns \ used_runs
+    /\ CompactLockFree(w)
+    /\ FreshRunAvail
     /\ inputs \subseteq (w_live[w] \cap WalRuns)
     /\ inputs /= {}
     /\ inputs \subseteq s3_runs
-    /\ s3_runs' = s3_runs \cup {c}
-    /\ used_runs' = used_runs \cup {c}
-    /\ run_payload' = [run_payload EXCEPT ![c] = CoveredPayloads(inputs)]
+    /\ LET c == FreshRun IN
+       /\ s3_runs' = s3_runs \cup {c}
+       /\ used_runs' = used_runs \cup {c}
+       /\ run_payload' = [run_payload EXCEPT ![c] = CoveredPayloads(inputs)]
+       /\ w_cur_run' = [w_cur_run EXCEPT ![w] = c]
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = {c}]
     /\ w_pc' = [w_pc EXCEPT ![w] = "compact_uploaded"]
-    /\ w_cur_run' = [w_cur_run EXCEPT ![w] = c]
     /\ w_compact_inputs' = [w_compact_inputs EXCEPT ![w] = inputs]
-    /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = c]
     /\ UNCHANGED <<
-        s3_current, delayed_puts, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, uploads,
+        s3_anns, s3_current, delayed_puts, ann_payload, grace_gen,
+        w_state, view_vars, w_rw, w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
+
+\* publish_compaction next manifest (catalog.rs:1208-1258) landing on S3
+ApplyCompact(cur, w, c, inputs, g) ==
+    [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w,
+                !.live = (cur.live \ inputs) \cup {c},
+                !.retired = cur.retired \cup { [run |-> r, gen |-> g] : r \in inputs }]
 
 CompactPutSuccess(w) ==
     /\ w_state[w] = "active"
@@ -380,27 +561,23 @@ CompactPutSuccess(w) ==
     /\ w_gen[w] < MaxGen
     /\ LET c == w_cur_run[w]
            inputs == w_compact_inputs[w]
-           new_etag == s3_current.etag + 1
            new_gen == w_gen[w] + 1
-           new_live == (w_live[w] \ inputs) \cup {c}
-           ret == { [run |-> r, gen |-> new_gen] : r \in inputs }
-           new_retired == s3_current.retired \cup ret
+           next == ApplyCompact(PruneCur(s3_current, w), w, c, inputs, new_gen)
        IN
-       /\ s3_current' = [etag |-> new_etag, gen |-> new_gen, nonce |-> w, live |-> new_live, retired |-> new_retired]
-       /\ w_etag' = [w_etag EXCEPT ![w] = new_etag]
+       /\ s3_current' = next
+       /\ w_etag' = [w_etag EXCEPT ![w] = next.etag]
        /\ w_gen' = [w_gen EXCEPT ![w] = new_gen]
-       /\ w_live' = [w_live EXCEPT ![w] = new_live]
-       /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup ret]
+       /\ w_live' = [w_live EXCEPT ![w] = next.live]
+       /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup { [run |-> r, gen |-> new_gen] : r \in inputs }]
        /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
        /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
        /\ w_compact_inputs' = [w_compact_inputs EXCEPT ![w] = {}]
-       /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
        /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_anns, w_ops, w_rw, w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
 CompactPutLostResponse(w) ==
@@ -411,24 +588,15 @@ CompactPutLostResponse(w) ==
     /\ s3_current.etag < MaxEtag
     /\ w_gen[w] < MaxGen
     /\ lost_resp_count < MaxLostResp
-    /\ LET c == w_cur_run[w]
-           inputs == w_compact_inputs[w]
-           new_etag == s3_current.etag + 1
-           new_gen == w_gen[w] + 1
-           new_live == (w_live[w] \ inputs) \cup {c}
-           ret == { [run |-> r, gen |-> new_gen] : r \in inputs }
-           new_retired == s3_current.retired \cup ret
-       IN
-       /\ s3_current' = [etag |-> new_etag, gen |-> new_gen, nonce |-> w, live |-> new_live, retired |-> new_retired]
-       /\ w_pc' = [w_pc EXCEPT ![w] = "compact_put_ambig"]
-       /\ lost_resp_count' = lost_resp_count + 1
-       /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ s3_current' = ApplyCompact(PruneCur(s3_current, w), w, w_cur_run[w], w_compact_inputs[w], w_gen[w] + 1)
+    /\ w_pc' = [w_pc EXCEPT ![w] = "compact_put_ambig"]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_deleted_obj
        >>
 
 CompactPut412(w) ==
@@ -437,13 +605,13 @@ CompactPut412(w) ==
     /\ w_etag[w] /= s3_current.etag
     /\ w_pc' = [w_pc EXCEPT ![w] = "compact_put_ambig"]
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
+\* publish_compaction reconcile paths (catalog.rs:1274-1332)
 CompactReconcile(w) ==
     /\ w_pc[w] = "compact_put_ambig"
     /\ LET c == w_cur_run[w]
@@ -454,86 +622,670 @@ CompactReconcile(w) ==
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
            /\ w_compact_inputs' = [w_compact_inputs EXCEPT ![w] = {}]
-           /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-           /\ UNCHANGED <<w_etag, w_gen, w_live, w_retired>>
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+           /\ UNCHANGED view_vars
        ELSE IF present THEN
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+           /\ AdoptView(w)
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
            /\ w_compact_inputs' = [w_compact_inputs EXCEPT ![w] = {}]
-           /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
            /\ UNCHANGED <<w_state>>
        ELSE IF s3_current.etag /= w_etag[w] /\ w_compact_inputs[w] \subseteq s3_current.live THEN
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+           /\ AdoptView(w)
            /\ w_pc' = [w_pc EXCEPT ![w] = "compact_uploaded"]
-           /\ UNCHANGED <<w_state, w_cur_run, w_compact_inputs, w_inflight_upload>>
+           /\ UNCHANGED <<w_state, w_cur_run, w_compact_inputs, w_inflight>>
        ELSE
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
            /\ w_cur_run' = [w_cur_run EXCEPT ![w] = None]
            /\ w_compact_inputs' = [w_compact_inputs EXCEPT ![w] = {}]
-           /\ w_inflight_upload' = [w_inflight_upload EXCEPT ![w] = None]
-           /\ UNCHANGED <<w_state, w_etag, w_gen, w_live, w_retired>>
+           /\ w_inflight' = [w_inflight EXCEPT ![w] = {}]
+           /\ UNCHANGED <<w_state, view_vars>>
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_rw, w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
 \* ---------------------------------------------------------------------------
-\* 5. Retention Expiry (catalog.rs:643-772)
+\* 5. Retention Expiry without rewrite (Catalog::expire_runs_older_than, catalog.rs:804-931;
+\*    called from run_content_retention when keep_errors = keep_annotated = false, engine.rs:2525-2543)
 \* ---------------------------------------------------------------------------
 ExpireRun(w, r) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
+    /\ CompactLockFree(w)
     /\ r \in w_live[w]
     /\ w_etag[w] = s3_current.etag
     /\ s3_current.etag < MaxEtag
     /\ w_gen[w] < MaxGen
-    /\ LET new_etag == s3_current.etag + 1
-           new_gen == w_gen[w] + 1
-           new_live == w_live[w] \ {r}
+    /\ LET new_gen == w_gen[w] + 1
            ret == {[run |-> r, gen |-> new_gen]}
-           new_retired == s3_current.retired \cup ret
+           base == PruneCur(s3_current, w)
+           next == [base EXCEPT !.etag = base.etag + 1, !.gen = new_gen, !.nonce = w,
+                                !.live = base.live \ {r},
+                                !.retired = base.retired \cup ret]
        IN
-       /\ s3_current' = [etag |-> new_etag, gen |-> new_gen, nonce |-> w, live |-> new_live, retired |-> new_retired]
-       /\ w_etag' = [w_etag EXCEPT ![w] = new_etag]
+       /\ s3_current' = next
+       /\ w_etag' = [w_etag EXCEPT ![w] = next.etag]
        /\ w_gen' = [w_gen EXCEPT ![w] = new_gen]
-       /\ w_live' = [w_live EXCEPT ![w] = new_live]
+       /\ w_live' = [w_live EXCEPT ![w] = next.live]
        /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup ret]
        /\ expired_payloads' = expired_payloads \cup run_payload[r]
        /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_pc, w_cur_run, w_compact_inputs, w_inflight_upload,
-        w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, lost_resp_count, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_anns, w_ops, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
 \* ---------------------------------------------------------------------------
-\* 6. Safe Orphan GC (engine.rs:1197-1277, catalog.rs:505-638)
+\* 6. Annotation batches, annotation compaction, GDPR delete, content-aware retention rewrite.
+\*    Upload steps register InFlightUploadGuard and put_if_absent the new objects; the shared
+\*    Rw* steps below model the CAS of publish_annotations and replace_runs_and_annotations.
+\* ---------------------------------------------------------------------------
+
+\* Kura::add_annotations: upload `annotations/{ulid}.kannot` (engine.rs:1438-1446)
+\* Environment assumption: once a GDPR delete of the subject was acknowledged, the client does not
+\* submit the subject's annotation batch again (that would be new data, which no delete blocks).
+\* Uploads that started before the ack, and their delayed PUTs, are all still modelled.
+AnnUpload(w, k) ==
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "idle"
+    /\ k = PiiAnnOp => PiiAnnOp \notin gdpr_acked
+    /\ FreshAnnAvail
+    /\ uploads < MaxUploads
+    /\ uploads' = uploads + 1
+    /\ LET a == FreshAnn IN
+       /\ s3_anns' = s3_anns \cup {a}
+       /\ used_runs' = used_runs \cup {a}
+       /\ ann_payload' = [ann_payload EXCEPT ![a] = {k}]
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = {a}]
+       /\ w_rw' = [w_rw EXCEPT ![w] = [NoRw EXCEPT !.kind = "ann", !.na = {a}, !.op = k]]
+    /\ w_pc' = [w_pc EXCEPT ![w] = "rw_uploaded"]
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_current, delayed_puts, run_payload, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* compact_lock (engine.rs:1641, 2300, 2474, 2521) is held by the main process while it runs WAL
+\* compaction, a GDPR delete (including its immediate reclaim and the zero-match fence) or a content
+\* retention rewrite, and by the annotation compaction process while it is not idle.
+RwPhases == {"rw_uploaded", "rw_put_ambig", "rw_put_412"}
+MainHoldsCompactLock(w) ==
+    \/ w_pc[w] \in {"compact_uploaded", "compact_put_ambig", "gdpr_reclaim", "zm_ambig", "zm_412", "zm_retry"}
+    \/ w_pc[w] \in RwPhases /\ w_rw[w].kind \in {"gdpr", "retention"}
+CompactLockFree(w) == ac_pc[w] = "idle"
+
+\* Process-slot helpers: s = "m" is the main process (w_pc, w_rw, w_inflight), s = "c" the
+\* annotation compaction process (ac_pc, ac_rw, ac_inflight).
+PcOf(w, s) == IF s = "m" THEN w_pc[w] ELSE ac_pc[w]
+RwOf(w, s) == IF s = "m" THEN w_rw[w] ELSE ac_rw[w]
+SetPc(w, s, v) ==
+    IF s = "m" THEN w_pc' = [w_pc EXCEPT ![w] = v] /\ ac_pc' = ac_pc
+    ELSE ac_pc' = [ac_pc EXCEPT ![w] = v] /\ w_pc' = w_pc
+SetRw(w, s, v) ==
+    IF s = "m" THEN w_rw' = [w_rw EXCEPT ![w] = v] /\ ac_rw' = ac_rw
+    ELSE ac_rw' = [ac_rw EXCEPT ![w] = v] /\ w_rw' = w_rw
+SetInfl(w, s, v) ==
+    IF s = "m" THEN w_inflight' = [w_inflight EXCEPT ![w] = v] /\ ac_inflight' = ac_inflight
+    ELSE ac_inflight' = [ac_inflight EXCEPT ![w] = v] /\ w_inflight' = w_inflight
+slot_rw_vars == <<w_rw, ac_rw, w_inflight, ac_inflight>>
+
+\* compact_annotations: merge >= 2 live batches into one (engine.rs:2466-2508), on the writer's
+\* annotation compaction process. R models the batches in the compaction snapshot; batches that
+\* add_annotations publishes after the snapshot (the main process may run AnnUpload / Rw* "ann"
+\* steps between this step and the compaction CAS) are carried forward by
+\* replace_runs_and_annotations (catalog.rs:1528-1554), because ApplyRw keeps cur.anns \ R.
+AnnCompactUpload(w, R) ==
+    /\ w_state[w] = "active"
+    /\ ac_pc[w] = "idle"
+    /\ ~MainHoldsCompactLock(w)
+    /\ R \subseteq w_anns[w]
+    /\ Cardinality(R) >= 2
+    /\ FreshAnnAvail
+    /\ FreshTokAvail
+    /\ LET a == FreshAnn
+           t == FreshTok
+       IN
+       /\ s3_anns' = s3_anns \cup {a}
+       /\ used_runs' = used_runs \cup {a, t}
+       /\ ann_payload' = [ann_payload EXCEPT ![a] = CoveredAnns(R)]
+       /\ ac_inflight' = [ac_inflight EXCEPT ![w] = {a}]
+       /\ ac_rw' = [ac_rw EXCEPT ![w] = [NoRw EXCEPT !.kind = "acompact", !.ra = R, !.na = {a}, !.tok = t]]
+    /\ ac_pc' = [ac_pc EXCEPT ![w] = "rw_uploaded"]
+    /\ UNCHANGED <<
+        uploads,
+        s3_runs, s3_current, delayed_puts, run_payload, grace_gen,
+        w_state, view_vars, w_pc, w_rw, w_inflight, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* Kura::delete_data scan + uploads (engine.rs:1643-1891): every live run holding the subject's
+\* spans is rewritten without them (dropped if nothing survives); if any live annotation targets
+\* the subject, ALL annotation batches are replaced by one batch of the survivors (engine.rs:1804-1855).
+\* The zero-match path (engine.rs:1857-1873) is the fencing CAS in section 6b.
+GdprUpload(w) ==
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "idle"
+    /\ CompactLockFree(w)
+    /\ FreshTokAvail
+    /\ LET rr == { r \in w_live[w] : Pii \in run_payload[r] }
+           kept_runs == CoveredPayloads(rr) \ {Pii}
+           hit_anns == \E a \in w_anns[w] : PiiAnnOp \in ann_payload[a]
+           ra == IF hit_anns THEN w_anns[w] ELSE {}
+           kept_anns == CoveredAnns(ra) \ {PiiAnnOp}
+           need_run == kept_runs /= {}
+           need_ann == kept_anns /= {}
+           n == FreshRun
+           a == FreshAnn
+           t == FreshTok
+           nr == IF need_run THEN {n} ELSE {}
+           na == IF need_ann THEN {a} ELSE {}
+           drop == (IF rr /= {} THEN {Pii} ELSE {}) \cup (IF hit_anns THEN {PiiAnnOp} ELSE {})
+       IN
+       /\ drop /= {}
+       /\ need_run => FreshRunAvail
+       /\ need_ann => FreshAnnAvail
+       /\ s3_runs' = s3_runs \cup nr
+       /\ s3_anns' = s3_anns \cup na
+       /\ used_runs' = used_runs \cup nr \cup na \cup {t}
+       /\ run_payload' = IF need_run THEN [run_payload EXCEPT ![n] = kept_runs] ELSE run_payload
+       /\ ann_payload' = IF need_ann THEN [ann_payload EXCEPT ![a] = kept_anns] ELSE ann_payload
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = nr \cup na]
+       /\ w_rw' = [w_rw EXCEPT ![w] = [kind |-> "gdpr", rr |-> rr, nr |-> nr, ra |-> ra, na |-> na,
+                                         revoke |-> TRUE, strict |-> TRUE, sgen |-> w_gen[w],
+                                         tok |-> t, op |-> None, drop |-> drop]]
+    /\ w_pc' = [w_pc EXCEPT ![w] = "rw_uploaded"]
+    /\ UNCHANGED <<
+        uploads,
+        s3_current, delayed_puts, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates, comp_vars,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* run_content_retention rewrite (engine.rs:2545-2738): every expired run in R loses the spans
+\* retention does not protect; the survivors of all of them go into one new compacted run.
+RetentionUpload(w, R) ==
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "idle"
+    /\ CompactLockFree(w)
+    /\ R \subseteq w_live[w]
+    /\ R /= {}
+    /\ \A r \in R : run_payload[r] \ RetainPayloads /= {}
+    /\ FreshTokAvail
+    /\ LET kept == CoveredPayloads(R) \cap RetainPayloads
+           n == FreshRun
+           t == FreshTok
+           nr == IF kept /= {} THEN {n} ELSE {}
+       IN
+       /\ kept /= {} => FreshRunAvail
+       /\ s3_runs' = s3_runs \cup nr
+       /\ used_runs' = used_runs \cup nr \cup {t}
+       /\ run_payload' = IF kept /= {} THEN [run_payload EXCEPT ![n] = kept] ELSE run_payload
+       /\ w_inflight' = [w_inflight EXCEPT ![w] = nr]
+       /\ w_rw' = [w_rw EXCEPT ![w] = [kind |-> "retention", rr |-> R, nr |-> nr, ra |-> {}, na |-> {},
+                                         revoke |-> FALSE, strict |-> TRUE, sgen |-> w_gen[w],
+                                         tok |-> t, op |-> None, drop |-> CoveredPayloads(R) \ kept]]
+    /\ w_pc' = [w_pc EXCEPT ![w] = "rw_uploaded"]
+    /\ UNCHANGED <<
+        uploads,
+        s3_anns, s3_current, delayed_puts, ann_payload, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates, comp_vars,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* The Rw* steps below take a process slot s: "m" for add_annotations / GDPR delete / content
+\* retention (main process), "c" for compact_annotations (annotation compaction process).
+\*
+\* Checks made under publish_gate before building the next manifest:
+\*   publish_annotations: idempotency key already in recent_ops (catalog.rs:1364-1366)
+\*   replace_runs_and_annotations: strict generation (catalog.rs:1478-1485) and replaced runs /
+\*   annotation batches still live (catalog.rs:1488-1501)
+RwPrecheckOK(w, s) ==
+    LET rw == RwOf(w, s) IN
+    IF rw.kind = "ann" THEN rw.op \notin w_ops[w]
+    ELSE /\ (rw.strict => w_gen[w] = rw.sgen)
+         /\ rw.rr \subseteq w_live[w]
+         /\ rw.ra \subseteq w_anns[w]
+
+RwIdle(w, s) ==
+    /\ SetPc(w, s, "idle")
+    /\ SetRw(w, s, NoRw)
+    /\ SetInfl(w, s, {})
+
+\* What a GDPR delete's ack promises, beyond the data its CAS removed (rw.drop): subject data whose
+\* upload already finished (its ingest or add_annotations returned, so it is in no
+\* InFlightUploadGuard) is not live and never becomes live, because the delete's CAS advanced the
+\* ETag past every delayed PUT. Data still being ingested may legitimately commit after the ack.
+\* Shared by the zero-match ack (ZmPutSuccess, ZmReconcile) and the non-zero ack (GdprAckedAfter).
+ZmAck ==
+    (IF PiiRun \in used_runs /\ \A o \in Writers : PiiRun \notin InflAll(o) THEN {Pii} ELSE {})
+    \cup (IF \E a \in AnnRuns \cap used_runs :
+               /\ PiiAnnOp \in ann_payload[a]
+               /\ \A o \in Writers : a \notin InflAll(o)
+          THEN {PiiAnnOp} ELSE {})
+
+\* Ghost bookkeeping when the caller of a non-zero GDPR delete receives Ok while its writer still
+\* owns CURRENT: the removed data plus ZmAck (mixed live annotation + delayed WAL PUT cases).
+GdprAckedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_acked \cup rw.drop \cup ZmAck ELSE gdpr_acked
+\* After a CommittedThenFenced reconcile another writer may already have committed new subject data
+\* after our CAS landed, so only the data our CAS removed is promised.
+GdprAckedFencedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_acked \cup rw.drop ELSE gdpr_acked
+
+\* Precheck fails:
+\*   "ann": Ok((gen, false)) -> add_annotations deletes its unused upload (engine.rs:1463-1466)
+\*   "gdpr"/"retention": ManifestConflict while not fenced -> delete uploads, rescan
+\*                       (engine.rs:1924-1934, 2764-2770)
+\*   "acompact": ManifestConflict propagates with `?` (engine.rs:2506-2508), upload left for GC
+RwPrecheckFail(w, s) ==
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ ~RwPrecheckOK(w, s)
+    /\ LET rw == RwOf(w, s) IN
+       /\ IF rw.kind \in {"ann", "gdpr", "retention"}
+             THEN CleanupUploads(w, rw.nr \cup rw.na)
+             ELSE UNCHANGED <<s3_runs, s3_anns, fenced_deleted_obj>>
+       /\ acked_anns' = AckedAnnsAfter(rw)
+    /\ RwIdle(w, s)
+    /\ UNCHANGED <<
+        s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, gdpr_removed, gdpr_acked, gdpr_licensed,
+        lost_resp_count, fenced_mutated_cur
+       >>
+
+\* CAS succeeds synchronously (catalog.rs:1382-1389, 1573-1579). GDPR delete then runs
+\* reclaim_revoked_immediately (engine.rs:1908-1913).
+RwPutSuccess(w, s) ==
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ RwPrecheckOK(w, s)
+    /\ w_etag[w] = s3_current.etag
+    /\ s3_current.etag < MaxEtag
+    /\ w_gen[w] < MaxGen
+    /\ LET rw == RwOf(w, s)
+           g == w_gen[w] + 1
+           next == ApplyRw(PruneCur(s3_current, w), rw, g, w)
+       IN
+       /\ s3_current' = next
+       /\ w_etag' = [w_etag EXCEPT ![w] = next.etag]
+       /\ w_gen' = [w_gen EXCEPT ![w] = g]
+       /\ w_live' = [w_live EXCEPT ![w] = next.live]
+       /\ w_anns' = [w_anns EXCEPT ![w] = next.anns]
+       /\ w_ops' = [w_ops EXCEPT ![w] = next.ops \cap AnnOps]
+       /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup { [run |-> x, gen |-> g] : x \in rw.rr \cup rw.ra }]
+       /\ SetPc(w, s, IF rw.kind = "gdpr" THEN "gdpr_reclaim" ELSE "idle")
+       /\ SetRw(w, s, NoRw)
+       /\ SetInfl(w, s, {})
+       /\ expired_payloads' = ExpiredAfter(rw)
+       /\ gdpr_removed' = GdprRemovedAfter(rw)
+       /\ gdpr_acked' = GdprAckedAfter(rw)
+       /\ acked_anns' = AckedAnnsAfter(rw)
+       /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, gdpr_licensed, lost_resp_count, fenced_deleted_obj
+       >>
+
+\* CAS lands on S3, then the response is lost (catalog.rs:1416, 1608)
+RwPutLostResponse(w, s) ==
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ RwPrecheckOK(w, s)
+    /\ w_etag[w] = s3_current.etag
+    /\ s3_current.etag < MaxEtag
+    /\ w_gen[w] < MaxGen
+    /\ lost_resp_count < MaxLostResp
+    /\ LET rw == RwOf(w, s) IN
+       /\ s3_current' = ApplyRw(PruneCur(s3_current, w), rw, w_gen[w] + 1, w)
+       /\ expired_payloads' = ExpiredAfter(rw)
+       /\ gdpr_removed' = GdprRemovedAfter(rw)
+    /\ SetPc(w, s, "rw_put_ambig")
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, slot_rw_vars,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, acked_anns, gdpr_acked, gdpr_licensed, fenced_deleted_obj
+       >>
+
+\* CAS times out before reaching S3 and stays in flight (catalog.rs:1416, 1608)
+RwPutDelayed(w, s) ==
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ RwPrecheckOK(w, s)
+    /\ w_gen[w] < MaxGen
+    /\ lost_resp_count < MaxLostResp
+    /\ LET p == [writer |-> w, expected_etag |-> w_etag[w], target_gen |-> w_gen[w] + 1,
+                 kind |-> "rw", run |-> None, rw |-> RwOf(w, s)]
+       IN delayed_puts' = delayed_puts \cup {p}
+    /\ SetPc(w, s, "rw_put_ambig")
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, s3_current, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, slot_rw_vars,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* CAS receives 412 PreconditionFailed (catalog.rs:1390, 1580)
+RwPut412(w, s) ==
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ RwPrecheckOK(w, s)
+    /\ w_etag[w] /= s3_current.etag
+    /\ SetPc(w, s, "rw_put_412")
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, slot_rw_vars,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* change_present closures: annotation op_id OR batch id (catalog.rs:1377-1380); unique
+\* rewrite op_id (catalog.rs:1569-1571).
+RwPresent(w, s) ==
+    LET rw == RwOf(w, s) IN
+    IF rw.kind = "ann" THEN rw.op \in s3_current.ops \/ rw.na \subseteq s3_current.anns
+    ELSE rw.tok \in s3_current.ops
+
+\* reconcile_current for publish_annotations (catalog.rs:1390-1444) and
+\* replace_runs_and_annotations (catalog.rs:1580-1638), plus the callers' cleanup rules.
+RwReconcile(w, s) ==
+    /\ PcOf(w, s) \in {"rw_put_ambig", "rw_put_412"}
+    /\ LET rw == RwOf(w, s)
+           present == RwPresent(w, s)
+       IN
+       IF s3_current.nonce /= w THEN
+           \* CommittedThenFenced -> Ok (catalog.rs:1400-1402, 1592-1594) or FencedOut -> Err.
+           \* Fenced: no cleanup (engine.rs:1924 `!is_fenced_out()`, 2762), no immediate reclaim
+           \* (catalog.rs:1663-1665).
+           /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
+           /\ RwIdle(w, s)
+           /\ gdpr_acked' = IF present THEN GdprAckedFencedAfter(rw) ELSE gdpr_acked
+           /\ acked_anns' = IF present THEN AckedAnnsAfter(rw) ELSE acked_anns
+           /\ UNCHANGED <<view_vars, s3_runs, s3_anns, fenced_deleted_obj>>
+       ELSE IF present THEN
+           \* Committed (catalog.rs:1392-1399, 1585-1591). For "ann", used = our batch id is live;
+           \* if not, add_annotations deletes the unused upload (engine.rs:1458-1466).
+           /\ AdoptView(w)
+           /\ IF rw.kind = "ann" /\ ~(rw.na \subseteq s3_current.anns)
+                 THEN CleanupUploads(w, rw.na)
+                 ELSE UNCHANGED <<s3_runs, s3_anns, fenced_deleted_obj>>
+           /\ SetPc(w, s, IF rw.kind = "gdpr" THEN "gdpr_reclaim" ELSE "idle")
+           /\ SetRw(w, s, NoRw)
+           /\ SetInfl(w, s, {})
+           /\ gdpr_acked' = GdprAckedAfter(rw)
+           /\ acked_anns' = AckedAnnsAfter(rw)
+           /\ UNCHANGED <<w_state>>
+       ELSE IF s3_current.etag /= w_etag[w] THEN
+           \* SameOwnerAdvanced -> adopt, loop back to the prechecks (catalog.rs:1403-1408, 1595-1600)
+           /\ AdoptView(w)
+           /\ SetPc(w, s, "rw_uploaded")
+           /\ UNCHANGED <<w_state, slot_rw_vars, s3_runs, s3_anns, fenced_deleted_obj, gdpr_acked, acked_anns>>
+       ELSE
+           \* UnchangedAtExpectedEtag: after 412 -> ManifestConflict (gdpr/retention clean up their
+           \* uploads, engine.rs:1924-1934, 2764-2770); after a transport error -> orig_err, keep uploads.
+           /\ IF PcOf(w, s) = "rw_put_412" /\ rw.kind \in {"gdpr", "retention"}
+                 THEN CleanupUploads(w, rw.nr \cup rw.na)
+                 ELSE UNCHANGED <<s3_runs, s3_anns, fenced_deleted_obj>>
+           /\ RwIdle(w, s)
+           /\ UNCHANGED <<w_state, view_vars, gdpr_acked, acked_anns>>
+    /\ UNCHANGED <<
+        s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_cur_run, w_compact_inputs, w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, gdpr_removed, gdpr_licensed, lost_resp_count, fenced_mutated_cur
+       >>
+
+\* reconcile_current GET fails -> Err(orig_err); uploads are kept (catalog.rs:1440-1442, 1634-1636)
+RwReconcileTransientFail(w, s) ==
+    /\ PcOf(w, s) = "rw_put_ambig"
+    /\ RwIdle(w, s)
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* Catalog::reclaim_revoked_immediately (catalog.rs:1649-1718), called right after a GDPR delete
+\* commits (engine.rs:1912-1913), still holding compact_lock. Matches the Rust scope exactly: it
+\* targets the delete's replaced keys PLUS EVERY locally retired key (catalog.rs:1650-1659), so
+\* non-revoked compaction inputs and retention-expired runs are deleted too; it skips the deletion
+\* grace window, and only honours local reader pins (catalog.rs:1666-1685) and the local fenced
+\* flag (catalog.rs:1663-1665). Deletes are best effort and never fail the delete.
+\*
+\* Scope of FencedWriterNeverMutatesOrDeletesLive for this step: every key it deletes is checked
+\* against StrictProtected (live in CURRENT, or pinned by the new owner's readers), revoked or not;
+\* the in-grace and replica clauses do not apply to any key it deletes (gdpr_licensed). Checking
+\* non-revoked keys against the full OtherProtected FAILS on the real behaviour (10 states):
+\* A expires w2 (retired, in grace, not revoked), A's GDPR delete rewrites w1 and commits, B takes
+\* over, then A's reclaim (A has not noticed the takeover) deletes w2, which is still in grace in
+\* B's CURRENT. DST seed 3 shows the same with a lagging replica. Restricting the reclaim to
+\* revoked keys would need a Rust change in catalog.rs; see docs/FORMAL_VERIFICATION.md.
+GdprReclaim(w) ==
+    /\ w_pc[w] = "gdpr_reclaim"
+    /\ IF w_state[w] = "active" THEN
+           LET ready == { b \in w_retired[w] : BatchReadyForGdprPurge(w, b) }
+               keys == { b.run : b \in ready }
+           IN
+           /\ s3_runs' = s3_runs \ keys
+           /\ s3_anns' = s3_anns \ keys
+           /\ w_retired' = [w_retired EXCEPT ![w] = @ \ ready]
+           /\ gdpr_licensed' = gdpr_licensed \cup keys
+           /\ fenced_deleted_obj' = (fenced_deleted_obj \/ (s3_current.nonce /= w /\ \E x \in keys : StrictProtected(w, x)))
+       ELSE
+           UNCHANGED <<s3_runs, s3_anns, w_retired, gdpr_licensed, fenced_deleted_obj>>
+    /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+    /\ UNCHANGED <<
+        comp_vars, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_etag, w_gen, w_live, w_anns, w_ops, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, acked_anns, gdpr_removed, gdpr_acked,
+        lost_resp_count, fenced_mutated_cur
+       >>
+
+\* ---------------------------------------------------------------------------
+\* 6b. Zero-match GDPR delete (Kura::delete_data engine.rs:1857-1873 ->
+\*     Catalog::fence_zero_match_delete catalog.rs:710-712 -> Catalog::fencing_cas catalog.rs:719-799)
+\*     When the scan finds nothing to remove, the delete still advances CURRENT's generation and
+\*     ETag with an If-Match CAS before it acks, so a WAL or annotation PUT that timed out earlier
+\*     (its ingest already returned Uncertain) and still carries the old ETag can never land after
+\*     the ack. The CAS keeps every other field, so it never prunes revoked_run_ids. On an
+\*     ambiguous outcome it reconciles: same owner + generation >= target + exactly the scanned
+\*     live runs and annotation batches = our CAS landed (ack); same owner moved on = adopt and,
+\*     if the generation changed, rescan (modelled as ending the attempt; any later delete is a
+\*     fresh Gdpr*/Zm* step); CURRENT unchanged at our ETag or another owner = error, no ack.
+\* ---------------------------------------------------------------------------
+
+\* The scan over the writer's view found no span or annotation of the subject (engine.rs:1857).
+ZeroMatch(w) ==
+    /\ ~\E r \in w_live[w] : Pii \in run_payload[r]
+    /\ ~\E a \in w_anns[w] : PiiAnnOp \in ann_payload[a]
+
+\* A zero-match ack promises ZmAck (section 6): subject data whose upload already finished is not
+\* live and never becomes live.
+
+\* A CAS attempt starts from idle after a zero-match scan, or from zm_retry after a same-owner
+\* advance that kept the scanned generation (catalog.rs:729-735, 784-791). Model budget only: a
+\* new zero-match delete spends one RwToks token, so it shares the per-behaviour bound on deletes
+\* and rewrites (the code allocates no op id here; the token never enters CURRENT.recent_ops).
+ZmAttempt(w) ==
+    /\ w_state[w] = "active"
+    /\ \/ w_pc[w] = "idle" /\ CompactLockFree(w) /\ ZeroMatch(w) /\ FreshTokAvail
+       \/ w_pc[w] = "zm_retry"
+ZmBudget(w) == used_runs' = IF w_pc[w] = "idle" THEN used_runs \cup {FreshTok} ELSE used_runs
+ZmDesc(w) == [NoRw EXCEPT !.kind = "zero", !.sgen = IF w_pc[w] = "zm_retry" THEN w_rw[w].sgen ELSE w_gen[w]]
+
+\* put_if_match stored (catalog.rs:753-758): install_view(next) and ack the delete.
+ZmPutSuccess(w) ==
+    /\ ZmAttempt(w)
+    /\ ZmBudget(w)
+    /\ w_etag[w] = s3_current.etag
+    /\ s3_current.etag < MaxEtag
+    /\ w_gen[w] < MaxGen
+    /\ LET next == ApplyZm(s3_current, w_gen[w] + 1, w) IN
+       /\ s3_current' = next
+       /\ w_etag' = [w_etag EXCEPT ![w] = next.etag]
+       /\ w_gen' = [w_gen EXCEPT ![w] = next.gen]
+    /\ gdpr_acked' = gdpr_acked \cup ZmAck
+    /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+    /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, uploads, grace_gen,
+        w_state, w_live, w_anns, w_ops, w_retired, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, acked_anns, gdpr_removed, gdpr_licensed,
+        lost_resp_count, fenced_deleted_obj
+       >>
+
+\* The CAS lands, then the response is lost (catalog.rs:769-774).
+ZmPutLostResponse(w) ==
+    /\ ZmAttempt(w)
+    /\ ZmBudget(w)
+    /\ w_etag[w] = s3_current.etag
+    /\ s3_current.etag < MaxEtag
+    /\ w_gen[w] < MaxGen
+    /\ lost_resp_count < MaxLostResp
+    /\ s3_current' = ApplyZm(s3_current, w_gen[w] + 1, w)
+    /\ w_pc' = [w_pc EXCEPT ![w] = "zm_ambig"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = ZmDesc(w)]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_deleted_obj
+       >>
+
+\* The CAS times out before reaching S3 and stays in flight (catalog.rs:769-774).
+ZmPutDelayed(w) ==
+    /\ ZmAttempt(w)
+    /\ ZmBudget(w)
+    /\ w_gen[w] < MaxGen
+    /\ lost_resp_count < MaxLostResp
+    /\ LET p == [writer |-> w, expected_etag |-> w_etag[w], target_gen |-> w_gen[w] + 1,
+                 kind |-> "zm", run |-> None, rw |-> NoRw]
+       IN delayed_puts' = delayed_puts \cup {p}
+    /\ w_pc' = [w_pc EXCEPT ![w] = "zm_ambig"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = ZmDesc(w)]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, run_payload, ann_payload, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* The CAS receives 412 PreconditionFailed (catalog.rs:759-768).
+ZmPut412(w) ==
+    /\ ZmAttempt(w)
+    /\ ZmBudget(w)
+    /\ w_etag[w] /= s3_current.etag
+    /\ w_pc' = [w_pc EXCEPT ![w] = "zm_412"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = ZmDesc(w)]
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* change_present for the zero-match fence (catalog.rs:747-750): generation reached the target AND
+\* CURRENT lists exactly the runs and annotation batches we scanned. Without the second clause,
+\* any same-owner commit that reached the target generation (for example a delayed WAL PUT that
+\* re-published the subject) would be mistaken for our fence.
+ZmLanded(w) ==
+    /\ s3_current.gen >= w_rw[w].sgen + 1
+    /\ s3_current.live = w_live[w]
+    /\ s3_current.anns = w_anns[w]
+
+\* reconcile_current (catalog.rs:967-1008) and fencing_cas's handling of each outcome (catalog.rs:759-795).
+ZmReconcile(w) ==
+    /\ w_pc[w] \in {"zm_ambig", "zm_412"}
+    /\ IF s3_current.nonce /= w THEN
+           \* CommittedThenFenced or FencedOut -> Err, no ack (catalog.rs:792-794)
+           /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
+           /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+           /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+           /\ UNCHANGED <<view_vars, gdpr_acked>>
+       ELSE IF ZmLanded(w) THEN
+           \* Committed -> adopt and ack (catalog.rs:777-783)
+           /\ AdoptView(w)
+           /\ gdpr_acked' = gdpr_acked \cup ZmAck
+           /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+           /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+           /\ UNCHANGED w_state
+       ELSE IF s3_current.etag /= w_etag[w] THEN
+           \* SameOwnerAdvanced -> adopt; rescan if the generation moved, else retry (catalog.rs:784-791)
+           /\ AdoptView(w)
+           /\ IF s3_current.gen /= w_rw[w].sgen
+                 THEN /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+                      /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+                 ELSE /\ w_pc' = [w_pc EXCEPT ![w] = "zm_retry"]
+                      /\ UNCHANGED w_rw
+           /\ UNCHANGED <<w_state, gdpr_acked>>
+       ELSE
+           \* UnchangedAtExpectedEtag -> Err after 412 (catalog.rs:761-765) or orig_err after a
+           \* transport error (catalog.rs:772): a delayed PUT may still land, so never ack.
+           /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+           /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+           /\ UNCHANGED <<w_state, view_vars, gdpr_acked>>
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_cur_run, w_compact_inputs, w_inflight, w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, acked_anns, gdpr_removed, gdpr_licensed,
+        lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* reconcile_current's GET fails -> Err, no ack (catalog.rs:760 `?`, 772).
+ZmReconcileTransientFail(w) ==
+    /\ w_pc[w] \in {"zm_ambig", "zm_412"}
+    /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = NoRw]
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
+\* ---------------------------------------------------------------------------
+\* 7. Safe Orphan GC over runs/ AND annotations/ (run_gc_and_retention engine.rs:2779-2876,
+\*    verify_ownership_for_gc catalog.rs:666-696, confirm_gc_ownership_cas catalog.rs:700-703 ->
+\*    fencing_cas(None) catalog.rs:719-799, which prunes retired entries and treats any same-owner
+\*    CURRENT at generation >= target as committed)
 \* ---------------------------------------------------------------------------
 GcStartAndList(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
+    /\ ~CompHoldsGate(w)
     /\ IF s3_current.nonce /= w THEN
            /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
-           /\ UNCHANGED <<w_etag, w_gen, w_live, w_retired, w_pc, w_gc_candidates>>
+           /\ UNCHANGED <<view_vars, w_pc, w_gc_candidates>>
        ELSE
-           LET protected == s3_current.live \cup S3RetiredKeys \cup RetiredKeys(w) \cup {w_inflight_upload[w]}
-               cands == s3_runs \ protected
+           LET cands == S3Objs \ GcProtected(w)
            IN
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
+           \* install_view only when the ETag changed (catalog.rs:690-694)
+           /\ IF s3_current.etag /= w_etag[w] THEN AdoptView(w) ELSE UNCHANGED view_vars
            /\ IF cands = {} THEN
                   /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
                   /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = {}]
@@ -542,90 +1294,94 @@ GcStartAndList(w) ==
                   /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = cands]
            /\ UNCHANGED <<w_state>>
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_cur_run, w_compact_inputs, w_inflight_upload, w_reclaim_ready,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_cur_run, w_compact_inputs, w_inflight, w_rw, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
+
+\* After the fencing CAS, GC keeps the re-filtered candidates (engine.rs:2853-2857) and deletes them
+\* one by one in later steps (GcDeleteCandidate), with no further ownership check.
+GcFenced(w, filtered) ==
+    /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = filtered]
+    /\ w_pc' = [w_pc EXCEPT ![w] = IF filtered = {} THEN "idle" ELSE "gc_deleting"]
 
 GcConfirmCas(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "gc_listed"
+    /\ ~CompHoldsGate(w)
     /\ IF w_etag[w] = s3_current.etag THEN
            /\ s3_current.etag < MaxEtag
            /\ w_gen[w] < MaxGen
            /\ LET new_etag == s3_current.etag + 1
                   new_gen == w_gen[w] + 1
-                  post_prot == s3_current.live \cup S3RetiredKeys \cup RetiredKeys(w) \cup {w_inflight_upload[w]}
-                  filtered == w_gc_candidates[w] \ post_prot
+                  filtered == w_gc_candidates[w] \ GcProtected(w)
               IN
-              /\ s3_current' = [s3_current EXCEPT !.etag = new_etag, !.gen = new_gen]
+              /\ s3_current' = [PruneCur(s3_current, w) EXCEPT !.etag = new_etag, !.gen = new_gen]
               /\ w_etag' = [w_etag EXCEPT ![w] = new_etag]
               /\ w_gen' = [w_gen EXCEPT ![w] = new_gen]
-              /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = filtered]
-              /\ w_pc' = [w_pc EXCEPT ![w] = IF filtered = {} THEN "idle" ELSE "gc_deleting"]
+              /\ GcFenced(w, filtered)
               /\ fenced_mutated_cur' = (fenced_mutated_cur \/ s3_current.nonce /= w)
-              /\ UNCHANGED <<w_state, w_live, w_retired>>
+              /\ UNCHANGED <<w_state, w_live, w_anns, w_ops, w_retired>>
        ELSE IF s3_current.nonce /= w THEN
            /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
            /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = {}]
            /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
-           /\ UNCHANGED <<s3_current, w_etag, w_gen, w_live, w_retired, fenced_mutated_cur>>
-       ELSE
-           LET post_prot == s3_current.live \cup S3RetiredKeys \cup RetiredKeys(w) \cup {w_inflight_upload[w]}
+           /\ UNCHANGED <<s3_current, view_vars, fenced_mutated_cur>>
+       ELSE IF s3_current.gen >= w_gen[w] + 1 THEN
+           \* 412 -> reconcile Committed (generation >= target): adopt, re-filter
+           \* (catalog.rs:759-768, 777-783)
+           LET post_prot == s3_current.live \cup s3_current.anns \cup S3RetiredKeys
+                            \cup RetiredKeys(w) \cup InflAll(w)
                filtered == w_gc_candidates[w] \ post_prot
            IN
-           /\ w_etag' = [w_etag EXCEPT ![w] = s3_current.etag]
-           /\ w_gen' = [w_gen EXCEPT ![w] = s3_current.gen]
-           /\ w_live' = [w_live EXCEPT ![w] = s3_current.live]
-           /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
-           /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = filtered]
-           /\ w_pc' = [w_pc EXCEPT ![w] = IF filtered = {} THEN "idle" ELSE "gc_deleting"]
+           /\ AdoptView(w)
+           /\ GcFenced(w, filtered)
            /\ UNCHANGED <<s3_current, w_state, fenced_mutated_cur>>
+       ELSE
+           \* 412 -> SameOwnerAdvanced below the target: adopt and retry the CAS (catalog.rs:784-791)
+           /\ AdoptView(w)
+           /\ UNCHANGED <<s3_current, w_state, fenced_mutated_cur, w_gc_candidates, w_pc>>
     /\ UNCHANGED <<
-        s3_runs, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_cur_run, w_compact_inputs, w_inflight_upload, w_reclaim_ready,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_deleted_obj
+        s3_runs, s3_anns, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_cur_run, w_compact_inputs, w_inflight, w_rw, comp_vars, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
-GcDeleteCandidate(w, r) ==
+\* One io.delete_object of the delete loop (engine.rs:2856-2868). The loop runs no ownership check,
+\* so another writer may take over, and delayed PUTs, rewrites and replica polls may interleave,
+\* between the fence and any delete. The fence advanced the ETag, so no delayed PUT can publish a
+\* candidate, and no new upload reuses its ULID.
+GcDeleteCandidate(w, x) ==
     /\ w_pc[w] = "gc_deleting"
-    /\ r \in w_gc_candidates[w]
-    /\ LET rem == w_gc_candidates[w] \ {r}
-           other_protected ==
-               r \in s3_current.live
-               \/ r \in S3InGraceKeys
-               \/ r \in replica_live
-               \/ r \in replica_grace
-               \/ \E o \in Writers \ {w} : r \in reader_pin_runs[o]
-       IN
-       /\ s3_runs' = s3_runs \ {r}
-       /\ fenced_deleted_obj' = (fenced_deleted_obj \/ (s3_current.nonce /= w /\ other_protected))
+    /\ x \in w_gc_candidates[w]
+    /\ LET rem == w_gc_candidates[w] \ {x} IN
+       /\ s3_runs' = s3_runs \ {x}
+       /\ s3_anns' = s3_anns \ {x}
+       /\ fenced_deleted_obj' = (fenced_deleted_obj \/ (s3_current.nonce /= w /\ OtherProtected(w, x)))
        /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = rem]
        /\ w_pc' = [w_pc EXCEPT ![w] = IF rem = {} THEN "idle" ELSE "gc_deleting"]
     /\ UNCHANGED <<
-        s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur
+        s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw, comp_vars,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur
        >>
 
 \* ---------------------------------------------------------------------------
-\* 7. Local Reader Pins, Read-Only Replica Polling, Grace Window, Reclamation
+\* 8. Local Reader Pins, Read-Only Replica Polling, Grace Window, Reclamation
 \* ---------------------------------------------------------------------------
+
+\* Catalog::pin / pin_run_for_range hold an Arc<Manifest> (catalog.rs:571-600, 942-944)
 ReaderPin(w) ==
     /\ w_state[w] = "active"
     /\ reader_pin_gen[w] = -1
     /\ reader_pin_gen' = [reader_pin_gen EXCEPT ![w] = w_gen[w]]
-    /\ reader_pin_runs' = [reader_pin_runs EXCEPT ![w] = w_live[w]]
+    /\ reader_pin_runs' = [reader_pin_runs EXCEPT ![w] = w_live[w] \cup w_anns[w]]
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
 ReaderUnpin(w) ==
@@ -633,76 +1389,70 @@ ReaderUnpin(w) ==
     /\ reader_pin_gen' = [reader_pin_gen EXCEPT ![w] = -1]
     /\ reader_pin_runs' = [reader_pin_runs EXCEPT ![w] = {}]
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
+\* Catalog::refresh_from_s3_diff + install_view on a --read-only replica (catalog.rs:636-661,
+\* 439-538): removed runs AND annotation batches move into the replica's grace list; revoked
+\* run ids are refused by pin_run_for_range (catalog.rs:573-575).
 ReplicaRefresh ==
     /\ replica_gen < s3_current.gen
     /\ replica_gen' = s3_current.gen
     /\ replica_live' = s3_current.live
-    /\ replica_grace' = replica_grace \cup (replica_live \ s3_current.live)
+    /\ replica_anns' = s3_current.anns
+    /\ replica_grace' = replica_grace \cup ((replica_live \cup replica_anns) \ (s3_current.live \cup s3_current.anns))
+    /\ replica_revoked' = s3_current.revoked
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* Bounded-clock assumption: deletion_grace elapses after replica polling catches up past b.gen
-GraceExpire(b) ==
-    /\ b \in s3_current.retired
-    /\ b.run \notin grace_elapsed
-    /\ replica_gen >= b.gen
-    /\ grace_elapsed' = grace_elapsed \cup {b.run}
-    /\ replica_grace' = replica_grace \ {b.run}
+\* Wall-clock time passes until every entry retired at generation <= g has left grace (one step may
+\* cover a long clock jump). Bounded-clock assumption: the read-only replica has polled past g (and
+\* finished its queries) before deletion_grace elapses, so its grace entries for those objects end too.
+AllRetired == s3_current.retired \cup UNION { w_retired[w] : w \in Writers }
+GraceExpire ==
+    /\ \E g \in { b.gen : b \in { x \in AllRetired : ~Elapsed(x) } } :
+          /\ replica_gen >= g
+          /\ grace_gen' = g
+          /\ replica_grace' = replica_grace \ { b.run : b \in { x \in AllRetired : x.gen <= g } }
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_reclaim_ready, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads,
+        w_state, view_vars, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars,
+        replica_gen, replica_live, replica_anns, replica_revoked,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* catalog.rs:1180-1203
-ReclaimCollect(w) ==
+\* Catalog::reclaim_drained_retired (catalog.rs:1724-1779): select keys whose readers drained AND
+\* grace elapsed, then delete them. The delete loop is one step: these keys are retired and can
+\* never become live again.
+ReclaimDrained(w) ==
     /\ w_state[w] = "active"
     /\ LET ready == { b \in w_retired[w] : BatchReadyToReclaim(w, b) }
            ready_keys == { b.run : b \in ready }
        IN
        /\ ready /= {}
        /\ w_retired' = [w_retired EXCEPT ![w] = @ \ ready]
-       /\ w_reclaim_ready' = [w_reclaim_ready EXCEPT ![w] = @ \cup ready_keys]
+       /\ s3_runs' = s3_runs \ ready_keys
+       /\ s3_anns' = s3_anns \ ready_keys
     /\ UNCHANGED <<
-        s3_runs, s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
-       >>
-
-\* catalog.rs:1204-1206
-ReclaimDelete(w, r) ==
-    /\ r \in w_reclaim_ready[w]
-    /\ s3_runs' = s3_runs \ {r}
-    /\ w_reclaim_ready' = [w_reclaim_ready EXCEPT ![w] = @ \ {r}]
-    /\ UNCHANGED <<
-        s3_current, delayed_puts, run_payload, used_runs, grace_elapsed,
-        w_state, w_etag, w_gen, w_live, w_pc, w_cur_run, w_compact_inputs,
-        w_inflight_upload, w_retired, w_gc_candidates,
-        reader_pin_gen, reader_pin_runs, replica_gen, replica_live, replica_grace,
-        acked_payloads, expired_payloads, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+        comp_vars, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, w_etag, w_gen, w_live, w_anns, w_ops, w_pc, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
 Next ==
     \/ WriterBOpen
     \/ ReplicaRefresh
     \/ \E p \in delayed_puts : DeliverDelayedPut(p)
-    \/ \E b \in s3_current.retired : GraceExpire(b)
+    \/ GraceExpire
     \/ \E w \in Writers :
         \/ \E r \in WalRuns : WalUpload(w, r)
         \/ WalPutSuccess(w)
@@ -711,19 +1461,37 @@ Next ==
         \/ WalPut412(w)
         \/ WalReconcile(w)
         \/ WalReconcileTransientFail(w)
-        \/ \E c \in CompactRuns : \E inputs \in SUBSET (w_live[w] \cap WalRuns) : CompactUpload(w, c, inputs)
+        \/ \E inputs \in SUBSET (w_live[w] \cap WalRuns) : CompactUpload(w, inputs)
         \/ CompactPutSuccess(w)
         \/ CompactPutLostResponse(w)
         \/ CompactPut412(w)
         \/ CompactReconcile(w)
         \/ \E r \in w_live[w] : ExpireRun(w, r)
+        \/ \E k \in AnnOps : AnnUpload(w, k)
+        \/ \E R \in SUBSET w_anns[w] : AnnCompactUpload(w, R)
+        \/ GdprUpload(w)
+        \/ \E R \in SUBSET w_live[w] : RetentionUpload(w, R)
+        \/ \E s \in {"m", "c"} :
+            \/ RwPrecheckFail(w, s)
+            \/ RwPutSuccess(w, s)
+            \/ RwPutLostResponse(w, s)
+            \/ RwPutDelayed(w, s)
+            \/ RwPut412(w, s)
+            \/ RwReconcile(w, s)
+            \/ RwReconcileTransientFail(w, s)
+        \/ GdprReclaim(w)
+        \/ ZmPutSuccess(w)
+        \/ ZmPutLostResponse(w)
+        \/ ZmPutDelayed(w)
+        \/ ZmPut412(w)
+        \/ ZmReconcile(w)
+        \/ ZmReconcileTransientFail(w)
         \/ GcStartAndList(w)
         \/ GcConfirmCas(w)
-        \/ \E r \in w_gc_candidates[w] : GcDeleteCandidate(w, r)
+        \/ \E x \in w_gc_candidates[w] : GcDeleteCandidate(w, x)
         \/ ReaderPin(w)
         \/ ReaderUnpin(w)
-        \/ ReclaimCollect(w)
-        \/ \E r \in w_reclaim_ready[w] : ReclaimDelete(w, r)
+        \/ ReclaimDrained(w)
 
 Spec == Init /\ [][Next]_vars
 
@@ -733,10 +1501,14 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ s3_runs \subseteq AllRuns
+    /\ s3_anns \subseteq AnnRuns
     /\ s3_current.etag \in 1..MaxEtag
     /\ s3_current.gen \in 0..MaxGen
     /\ s3_current.nonce \in Writers
     /\ s3_current.live \subseteq AllRuns
+    /\ s3_current.anns \subseteq AnnRuns
+    /\ s3_current.revoked \subseteq AllRuns
+    /\ s3_current.ops \subseteq AnnOps \cup RwToks
     /\ \A w \in Writers : w_state[w] \in {"unstarted", "active", "fenced"}
 
 \* Invariant 1: No live CURRENT manifest ever references a deleted run or WAL object.
@@ -744,32 +1516,80 @@ TypeOK ==
 NoDanglingCurrentRef ==
     s3_current.live \subseteq s3_runs
 
-\* Invariant 2: No active owner's pinned reader, no in-grace retired run in CURRENT, and no
-\* read-only replica live/in-grace run is ever deleted out from under it.
+\* Invariant 2: No active owner's pinned reader, no in-grace retired run or annotation batch in
+\* CURRENT, and no read-only replica live/in-grace object is ever deleted out from under it.
 \* Harm if broken: concurrent trace queries or DuckDB HTTP Range reads fail mid-scan with 404.
+\*
+\* GDPR REVOCATION EXCEPTION (stated explicitly): reclaim_revoked_immediately (catalog.rs:1649-1718)
+\* deletes every locally retired object whose local readers have drained, revoked or not, WITHOUT
+\* waiting for retired_deletion_grace_secs. Objects it deleted (gdpr_licensed) are therefore exempt from the
+\* in-grace and replica clauses below: a replica mid-query on such an object gets a 404. The
+\* owner-pin clause has NO exception, and GdprEarlyPurgeScope / ReplicaRecoversAfterRevocation
+\* bound what the exception may touch and how a replica recovers.
 NoDeletedPinnedOrReplicaRun ==
-    /\ \A w \in Writers : (s3_current.nonce = w /\ reader_pin_gen[w] >= 0) => (reader_pin_runs[w] \subseteq s3_runs)
-    /\ S3InGraceKeys \subseteq s3_runs
-    /\ replica_live \subseteq s3_runs
-    /\ replica_grace \subseteq s3_runs
+    /\ \A w \in Writers : (s3_current.nonce = w /\ reader_pin_gen[w] >= 0) => (reader_pin_runs[w] \subseteq S3Objs)
+    /\ (S3InGraceKeys \ gdpr_licensed) \subseteq S3Objs
+    /\ ((replica_live \cup replica_anns) \ gdpr_licensed) \subseteq S3Objs
+    /\ (replica_grace \ gdpr_licensed) \subseteq S3Objs
 
 \* Invariant 3: A fenced writer never mutates CURRENT and never deletes objects belonging to
-\* the new writer (live, pinned, or in-grace).
+\* the new writer (live, pinned, or in-grace). GC deletes, cleanup deletes and reclaim deletes are
+\* checked against all of that. The GDPR immediate reclaim is checked against the strict part
+\* (live + owner pins) only, for revoked AND non-revoked keys, because the Rust reclaim deletes all
+\* locally retired keys (see GdprReclaim); its in-grace deletions fall under the exception above.
 \* Harm if broken: split-brain overwrite or silent data loss after failover.
 FencedWriterNeverMutatesOrDeletesLive ==
     /\ ~fenced_mutated_cur
     /\ ~fenced_deleted_obj
 
-\* Invariant 4: Every acknowledged WAL batch (not explicitly expired by retention) remains
-\* covered by CURRENT.live_runs across takeover, compaction, and GC.
+\* Invariant 4: Every acknowledged WAL batch (not removed by retention or a GDPR delete) remains
+\* covered by CURRENT.live_runs across takeover, compaction, rewrites and GC.
 \* Harm if broken: acknowledged agent traces vanish permanently.
 NoLostCommittedWrites ==
-    (acked_payloads \ expired_payloads) \subseteq CoveredPayloads(s3_current.live)
+    (acked_payloads \ expired_payloads \ gdpr_removed) \subseteq CoveredPayloads(s3_current.live)
 
 \* Invariant 5: A writer that still owns CURRENT (s3_current.nonce = w) is never falsely marked
 \* fenced out after a lost CURRENT PUT response.
 \* Harm if broken: a single transient network blip permanently wedges the sole live writer.
 OwnerNeverFalselyFenced ==
     \A w \in Writers : (s3_current.nonce = w) => (w_state[w] = "active")
+
+\* Invariant 6: Once a GDPR delete is acknowledged, no run listed live in CURRENT contains the
+\* deleted spans and no live annotation batch contains the deleted annotations, across failover,
+\* delayed PUTs, compaction, annotation compaction, retention and GC.
+\* Harm if broken: erased personal data comes back and is served again.
+NoResurrectedDeletedData ==
+    /\ gdpr_acked \cap CoveredPayloads(s3_current.live) = {}
+    /\ gdpr_acked \cap CoveredAnns(s3_current.anns) = {}
+
+\* Invariant 7: Every acknowledged annotation batch (not removed by a GDPR delete) stays
+\* represented in CURRENT.annotation_runs across retries, compaction, failover and GC.
+\* Harm if broken: evaluator scores the client was told were saved silently disappear.
+NoLostCommittedAnnotations ==
+    (acked_anns \ gdpr_removed) \subseteq CoveredAnns(s3_current.anns)
+
+\* Invariant 8: Every annotation object listed in CURRENT exists in storage.
+\* Harm if broken: every annotation query and kura_annotations scan fails with 404.
+NoDanglingAnnotationRef ==
+    s3_current.anns \subseteq s3_anns
+
+\* Invariant 9 (scope of the GDPR exception): the immediate reclaim never deletes an object that is
+\* live in CURRENT or pinned by the owner's readers; it only ever deletes retired objects.
+GdprEarlyPurgeScope ==
+    /\ gdpr_licensed \cap (s3_current.live \cup s3_current.anns) = {}
+    /\ \A w \in Writers : (s3_current.nonce = w /\ reader_pin_gen[w] >= 0) => (reader_pin_runs[w] \cap gdpr_licensed = {})
+
+\* Invariant 10 (replica recovery after revocation): once the replica has polled the current
+\* generation, every object in its live view exists and it refuses every revoked run id.
+ReplicaReadable == replica_live \cup replica_anns \cup (replica_grace \ replica_revoked)
+ReplicaRecoversAfterRevocation ==
+    replica_gen = s3_current.gen =>
+        /\ (replica_live \cup replica_anns) \subseteq S3Objs
+        /\ s3_current.revoked \cap ReplicaReadable = {}
+
+\* Invariant 11: a retried annotation batch (same idempotency_key) is published at most once.
+\* Together with NoLostCommittedAnnotations this is exactly-once publication.
+AnnotationPublishedAtMostOnce ==
+    \A k \in AnnOps : Cardinality({ a \in s3_current.anns : k \in ann_payload[a] }) <= 1
 
 =============================================================================

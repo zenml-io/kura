@@ -11,7 +11,7 @@ You can run MCP in two modes:
 
 Use **`--mcp-stdio --read-only`** when a coding agent runs on the same machine as your `--data-dir` folder or S3 credentials, and you do not want to expose a separate MCP port.
 
-Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (and optionally write annotations with `--admin-token`).
+Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (with a `read` token, or an `admin` token to also write annotations).
 
 > **Important for `--data-dir` users:** Kura acquires an exclusive lock (`.kura.lock`) in `--data-dir` for writers. If a Kura HTTP server is already writing to `./traces`, always pass `--read-only` to `--mcp-stdio`. Without `--read-only`, the MCP process fails fast with a lock conflict.
 
@@ -82,13 +82,15 @@ All Kura log output goes to `stderr`, so `--mcp-stdio` JSON-RPC frames on `stdou
 Any running Kura HTTP server serves MCP JSON-RPC 2.0 on `POST /mcp`:
 
 ```bash
-# List available tools
+# List available tools (drop the Authorization header on an open loopback server)
 curl -s http://127.0.0.1:18095/mcp \
+  -H "Authorization: Bearer $KURA_READ_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
 # Call kura_aggregate
 curl -s http://127.0.0.1:18095/mcp \
+  -H "Authorization: Bearer $KURA_READ_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
     "jsonrpc": "2.0",
@@ -105,12 +107,16 @@ curl -s http://127.0.0.1:18095/mcp \
   }'
 ```
 
-### Write authorization on HTTP `/mcp`
+### Tokens on HTTP `/mcp`
 
-Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires admin authorization:
+Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
-- On loopback (`127.0.0.1` / `::1`) with no `--admin-token` set, `kura_annotate` is allowed.
-- When `--admin-token` is set, or when Kura listens on a non-loopback interface, include `Authorization: Bearer <token>` on `POST /mcp` to allow `kura_annotate`. Without it, `kura_annotate` returns an MCP tool error (`isError: true`).
+- Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
+- The nine read tools work with a `read` token.
+- `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
+- On a loopback listener with no tokens configured, everything is allowed without a token.
+
+Most MCP clients that connect over HTTP accept headers in their server entry, for example `"headers": { "Authorization": "Bearer <token>" }`. Give each agent its own named token in `--tokens-file` so the access log shows which agent read which trace. Stdio MCP (`--mcp-stdio`) needs no token: it runs as your local user with direct storage access.
 
 ## Available MCP tools
 
@@ -124,8 +130,8 @@ Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires 
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
 | `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. |
-| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and admin auth on HTTP `/mcp`). |
-| `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. |
+| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `admin` token on HTTP `/mcp`). |
+| `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 
 ## Typical agent debugging workflow
 

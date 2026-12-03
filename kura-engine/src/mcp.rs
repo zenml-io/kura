@@ -323,6 +323,16 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// What the MCP caller may do. On HTTP `/mcp` this comes from the caller's token; stdio gets
+/// full access because it runs as the local user with direct storage credentials.
+#[derive(Clone, Copy, Debug)]
+pub struct McpAccess {
+    /// `kura_annotate` needs this (admin token on HTTP `/mcp`).
+    pub allow_writes: bool,
+    /// The HTTP server enforces tokens, so generated DuckDB HTTP SQL must carry one.
+    pub auth_enforced: bool,
+}
+
 enum ToolCallErr {
     UnknownTool(String),
     Execution(String),
@@ -332,7 +342,7 @@ async fn execute_tool(
     engine: &Kura,
     name: &str,
     args: Value,
-    allow_writes: bool,
+    access: McpAccess,
 ) -> Result<Value, ToolCallErr> {
     match name {
         "kura_stats" => serde_json::to_value(engine.stats()).map_err(|e| ToolCallErr::Execution(e.to_string())),
@@ -446,9 +456,9 @@ async fn execute_tool(
             serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_annotate" => {
-            if !allow_writes {
+            if !access.allow_writes {
                 return Err(ToolCallErr::Execution(
-                    "unauthorized: kura_annotate requires admin bearer token on HTTP /mcp".into(),
+                    "forbidden: kura_annotate requires an admin token on HTTP /mcp".into(),
                 ));
             }
             let inp: AnnotationInput = serde_json::from_value(args)
@@ -475,6 +485,7 @@ async fn execute_tool(
             let sql = engine
                 .duckdb_view_sql(source, base_url, view)
                 .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let sql = crate::auth::with_duckdb_auth(sql, source, base_url, access.auth_enforced);
             Ok(json!({ "sql": sql }))
         }
         other => Err(ToolCallErr::UnknownTool(format!("unknown MCP tool '{other}'"))),
@@ -486,11 +497,20 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
     handle_rpc_value_with_auth(engine, req, true).await
 }
 
-/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+/// Handle one MCP JSON-RPC 2.0 request object with writes allowed or refused.
 pub async fn handle_rpc_value_with_auth(
     engine: &Kura,
     req: Value,
     allow_writes: bool,
+) -> Option<Value> {
+    handle_rpc_value_with_access(engine, req, McpAccess { allow_writes, auth_enforced: false }).await
+}
+
+/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+pub async fn handle_rpc_value_with_access(
+    engine: &Kura,
+    req: Value,
+    access: McpAccess,
 ) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
@@ -560,7 +580,7 @@ pub async fn handle_rpc_value_with_auth(
                 Some(Value::Null) | None => json!({}),
                 Some(v) => v.clone(),
             };
-            match execute_tool(engine, name, args, allow_writes).await {
+            match execute_tool(engine, name, args, access).await {
                 Ok(val) => {
                     let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
                     Some(json!({
