@@ -263,7 +263,7 @@ pub fn decode_section(section: Section, bytes: &[u8]) -> bool {
                         window_start_ms: i64::MIN,
                         window_end_ms: i64::MAX,
                         top_k: 8,
-                    });
+                    }, None);
                 }
                 true
             }

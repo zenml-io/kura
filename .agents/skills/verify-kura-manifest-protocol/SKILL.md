@@ -21,10 +21,10 @@ everystate -workers 2 -deadlock \
 
   | Config | Scope | States generated / distinct | Depth | Time | Peak RSS |
   |---|---|---|---|---|---|
-  | `KuraManifestProtocol.cfg` | every feature, two writers, one WAL batch, one rewrite | 16,788,589 / 3,289,541 | 25 | 34s | 2.77 GB |
-  | `KuraManifestProtocol.annotations.cfg` | one writer, five annotation objects, two rewrites, concurrent `add_annotations` vs annotation compaction | 8,370,715 / 2,227,717 | 26 | 16s | 1.54 GB |
-  | `KuraManifestProtocol.spans.cfg` | two writers, span runs only, two rewrites | 26,117,472 / 4,684,557 | 27 | 49s | 3.81 GB |
-  | `KuraManifestProtocol.core.cfg` | pre-annotation scope at the original depth (two WAL batches, no rewrites) | 9,657,639 / 1,819,821 | 25 | 18s | 1.48 GB |
+  | `KuraManifestProtocol.cfg` | every feature, two writers, one WAL batch, one rewrite | 17,486,441 / 3,442,548 | 25 | 40s | 2.44 GB |
+  | `KuraManifestProtocol.annotations.cfg` | one writer, five annotation objects, two rewrites, concurrent `add_annotations` vs annotation compaction | 8,370,715 / 2,227,717 | 26 | 18s | 1.28 GB |
+  | `KuraManifestProtocol.spans.cfg` | two writers, span runs only, two rewrites | 29,774,891 / 5,393,704 | 27 | 66s | 4.15 GB |
+  | `KuraManifestProtocol.core.cfg` | pre-annotation scope at the original depth (two WAL batches, no rewrites; re-sends and zero-output compaction) | 17,211,458 / 3,292,041 | 25 | 42s | 2.29 GB |
 
   ```bash
   for c in "" .annotations .spans .core; do
@@ -35,8 +35,8 @@ everystate -workers 2 -deadlock \
 
   | Config | Scope | States generated / distinct | Depth | Time (4 workers) | Peak RSS |
   |---|---|---|---|---|---|
-  | `KuraManifestProtocol.deep.cfg` | the previous main bounds: two WAL batches, two compaction outputs, three annotation objects | 71,612,954 / 14,024,189 | 30 | 81s | 6.41 GB |
-  | `KuraManifestProtocol.annotations_deep.cfg` | `.annotations` with two lost responses per behaviour | 64,904,361 / 16,223,906 | 30 | 68s | 8.68 GB |
+  | `KuraManifestProtocol.deep.cfg` | the previous main bounds: two WAL batches, two compaction outputs, three annotation objects (plus re-sends and zero-output compaction) | 96,326,536 / 19,170,598 | 30 | 133s | 12.92 GB |
+  | `KuraManifestProtocol.annotations_deep.cfg` | `.annotations` with two lost responses per behaviour | 64,904,361 / 16,223,906 | 30 | 79s | 8.53 GB |
 - **Conform checks (real Rust DST traces against the same spec; CI runs both):**
   ```bash
   KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl KURA_DST_TRACE_PIN_GC=/tmp/kura_dst_trace_pin_gc.jsonl \
@@ -48,8 +48,8 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `0995df4a7818f33e7e34173e2c2953cd7c0fdea7eae86eb5f3bcab81963ce556`
-- **Last confirmed sync commit:** `b7b2f04af2cec22c6550de9f1dbfc893c66c80fb` (`b7b2f04`, human provenance only)
+- **Covered-files digest (SHA-256):** `741eaa8f5fca969292127507151298465c259028ab7e257df0266f6a6e526089`
+- **Last confirmed sync commit:** `067c478271090ef299d73e24cdb0b83725185c8e` (`067c478`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**
   - `formal/KuraManifestProtocol.tla`
@@ -61,14 +61,14 @@ everystate -workers 2 -deadlock \
   - `kura-engine/src/engine.rs`: `Kura::ingest_with_permit`, `Kura::read_run_range`, `Kura::add_annotations`, `Kura::delete_data`, `compact_one_batch`, `compact_annotations`, `run_content_retention`, `run_gc_and_retention`
   - `kura-engine/src/store.rs`: `RunIo::put_if_absent`, `RunIo::put_if_match`, `RunIo::get_with_etag`, `RunIo::head_etag`, `RunIo::list_direct_keys`, `RunIo::delete_object`, `RunIo::invalidate_key`
   - `kura-engine/src/local_store.rs`: `LocalCasStore::open` (`.kura.lock`), `put_opts`, `get_opts`, `delete`
-  - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batches`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order).
+  - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batches`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order). Likewise `publish_wal` stores `RunRef.commit_gen = next.generation` and rewrites / compaction outputs copy their sources' `commit_gen` (the span-dedup tie-break); the model tracks run identity, not row order.
   - `compact_annotations` and the GDPR rewrite in `Kura::delete_data` can publish several `.kannot` objects when the survivors would encode past 512 MiB (`stamped_annotation_batches`). The model's single annotation-compaction / rewrite output stands for that set: every object is uploaded under one `InFlightUploadGuard` before the one `replace_runs_and_annotations` CAS that publishes them all, so they are written, protected from GC, published and retired together. `compact_annotations` now also returns without publishing when the split would not reduce the number of objects; skipping a compaction is always allowed in the model.
 
 Check whether a branch touched any covered file since the model was last verified:
 
 ```bash
 uv run scripts/check_manifest_sync.py            # fails and prints the new digest if so
-git diff b7b2f04af2cec22c6550de9f1dbfc893c66c80fb -- kura-engine/src/{catalog,engine,store,local_store}.rs
+git diff 067c478271090ef299d73e24cdb0b83725185c8e -- kura-engine/src/{catalog,engine,store,local_store}.rs
 ```
 
 ## Properties Verified (Plain English)
@@ -97,7 +97,8 @@ git diff b7b2f04af2cec22c6550de9f1dbfc893c66c80fb -- kura-engine/src/{catalog,en
   - GC's use of `fencing_cas` is modelled as one atomic step for "CAS landed" (stored, or lost response reconciled as committed) and for the 412 outcomes. Not modelled: a GC fence PUT that is delayed, makes GC give up without deleting, and lands later (it only advances the generation and prunes the retired list it computed when sent). GC's object deletes after the fence are separate steps (`GcDeleteCandidate`, one per object), so failover, delayed PUTs and rewrites interleave between the fence and every delete. The zero-match delete's use of the same `fencing_cas` is modelled for every outcome (stored, lost response, delayed PUT, 412, reconcile, failed reconcile GET).
   - Each writer has a main process and an annotation compaction process. They share the writer's view, the InFlightUploadGuard set and `publish_gate`; a process holds the gate while it is in an ambiguous / 412 phase (the code keeps the lock through `reconcile_current`). The model releases the gate between a same-owner-advanced reconcile and the retry CAS, which only adds interleavings. `compact_lock` serialises WAL compaction, annotation compaction, GDPR delete and content retention inside one writer.
   - When a non-zero GDPR delete is acknowledged by a writer that still owns `CURRENT`, its promise also covers subject data whose upload call already returned (the same rule as the zero-match ack), so a delayed WAL PUT holding the subject cannot resurrect it after a delete that only removed annotations.
-- **Out of scope for the TLA+ model:** Parquet/FTS/Cols byte encoding, HTTP routing/auth, RAM/NVMe cache eviction, and OS crash/power-loss filesystem semantics (`fsync` behavior in `local_store.rs`).
+  - Span dedup (`dedup.rs`) is modelled at payload level: `WalResendUpload` uploads a WAL batch that also carries a copy of an earlier batch's payload (a client re-send, never the GDPR subject), and `CompactDropAll` is a compaction whose every input payload has a copy in another live run of the writer's view, so it uploads nothing and publishes no output run. Its CAS records a fresh op id (a never-uploaded `CompactRuns` symbol) in `recent_ops`, and `CompactReconcile` treats it as committed only when that op id is in `recent_ops` and every input left `CURRENT`, exactly like `publish_compaction`. `CompactPutFailed` (a compaction PUT that errors and never reaches S3) is modelled so the reconcile after a failed zero-output PUT is explored. A compaction PUT that lands later is still not modelled. `ExpireRun` and retention rewrites count a payload as expired only when no other live run still holds a copy.
+- **Out of scope for the TLA+ model:** which copy of a repeated span wins and which rows a compaction keeps (`dedup.rs`; the model tracks payloads per run, not rows), Parquet/FTS/Cols byte encoding, HTTP routing/auth, RAM/NVMe cache eviction, and OS crash/power-loss filesystem semantics (`fsync` behavior in `local_store.rs`).
 
 ## Workflow When Changing Covered Code
 
@@ -109,4 +110,4 @@ git diff b7b2f04af2cec22c6550de9f1dbfc893c66c80fb -- kura-engine/src/{catalog,en
    - If the real Rust code genuinely permits the failing sequence, you found a real concurrency bug — fix the Rust code (and add a regression test), then update the model to match the fix and re-run.
    - Only revise the model if the real Rust code already contains a guard that the model omitted.
 4. **Record the new digest** in this `SKILL.md` and in the header of `formal/KuraManifestProtocol.tla` **only after** confirming the spec matches the new code, `everystate` exits `0` on all four CI configs (and the two deep configs), `everystate conform` accepts both fresh DST traces, and `cargo test --locked` passes. Get the digest from `uv run scripts/check_manifest_sync.py --print-digest`, and set the provenance commit in both files to the commit you verified (any commit; it can be the parent of a one-commit PR). Then run `uv run scripts/check_manifest_sync.py` again.
-5. **Prove the checker can still fail** when you change an invariant-relevant path: apply a scratch mutation that removes the guard, confirm `everystate` exits `12`, revert it. Record results in `docs/FORMAL_VERIFICATION.md`.
+5. **Prove the checker can still fail** when you change an invariant-relevant path: apply a scratch mutation that removes the guard, confirm `everystate` exits `12`, revert it. Record results in `docs/FORMAL_VERIFICATION.md`. Example: making `CompactReconcile`'s zero-output `present` vacuously `TRUE` (the pre-fix `publish_compaction`) fails `.core` with `NoDanglingCurrentRef` in 11 steps (re-send, zero-output compaction, failed PUT, reconcile retires the still-live input, reclaim deletes it).

@@ -207,6 +207,31 @@ fn max_growing_token_streak(runs: &[LoadedRun], sorted_spans: &[CompactSpanRef])
     best
 }
 
+/// Rows of one trace in one run, minus superseded copies in `mask`.
+fn live_ords(
+    intervals: &[(u32, u32)],
+    n_rows: usize,
+    mask: Option<&roaring::RoaringBitmap>,
+    run_idx: u32,
+) -> Vec<CompactSpanRef> {
+    let mut out = Vec::new();
+    for &(lo, hi) in intervals {
+        let (start, end) = ((lo as usize).min(n_rows) as u32, (hi as usize).min(n_rows) as u32);
+        out.extend(
+            (start..end)
+                .filter(|&ord| mask.is_none_or(|m| !m.contains(ord)))
+                .map(|ord| CompactSpanRef { run_idx, ord }),
+        );
+    }
+    out
+}
+
+fn scan_limit_error() -> KuraError {
+    KuraError::InvalidInput(format!(
+        "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
+    ))
+}
+
 /// Execute tree-aware, sequence, loop, stuck-agent, open-trace, cost, and score trace queries (`POST /v1/traces/query`).
 pub(crate) async fn execute_trace_pattern_query(
     io: &RunIo,
@@ -215,6 +240,7 @@ pub(crate) async fn execute_trace_pattern_query(
     req: &TracePatternQuery,
     now_ms: i64,
 ) -> Result<TracePatternResponse> {
+    let dd = crate::dedup::superseded(io, manifest).await?;
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
@@ -292,27 +318,22 @@ pub(crate) async fn execute_trace_pattern_query(
             ));
         }
         let routes = load_routes(io, run).await?;
+        let mask = dd.mask(run);
         let n_rows = cols.start_time_ms.len();
         let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
         let run_idx = loaded_runs.len() as u32;
         for &(tid, ref intervals) in &routes.traces {
-            let entry = traces.entry(tid).or_default();
-            for &(lo, hi) in intervals {
-                let start = (lo as usize).min(n_rows);
-                let end = (hi as usize).min(n_rows);
-                scanned_spans += end.saturating_sub(start);
-                if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
-                    return Err(KuraError::InvalidInput(format!(
-                        "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
-                    )));
-                }
-                for ord in start..end {
-                    entry.push(CompactSpanRef {
-                        run_idx,
-                        ord: ord as u32,
-                    });
-                }
+            // Superseded copies are dropped first: a stale copy must neither make its trace a
+            // candidate (its winner may sit outside the window) nor use up the scan budget.
+            let live = live_ords(intervals, n_rows, mask, run_idx);
+            if live.is_empty() {
+                continue;
             }
+            scanned_spans += live.len();
+            if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                return Err(scan_limit_error());
+            }
+            traces.entry(tid).or_default().extend(live);
         }
         loaded_runs.push(LoadedRun {
             cols,
@@ -335,6 +356,7 @@ pub(crate) async fn execute_trace_pattern_query(
                 continue;
             }
             let routes = load_routes(io, run).await?;
+            let mask = dd.mask(run);
             let mut present: Vec<(TraceId, Vec<(u32, u32)>)> = Vec::new();
             for tid in matching_tids {
                 if let Ok(pos) = routes.traces.binary_search_by_key(&tid, |(t, _)| *t) {
@@ -360,23 +382,12 @@ pub(crate) async fn execute_trace_pattern_query(
             let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
             let run_idx = loaded_runs.len() as u32;
             for (tid, intervals) in present {
-                let entry = traces.entry(tid).or_default();
-                for (lo, hi) in intervals {
-                    let start = (lo as usize).min(n_rows);
-                    let end = (hi as usize).min(n_rows);
-                    scanned_spans += end.saturating_sub(start);
-                    if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
-                        return Err(KuraError::InvalidInput(format!(
-                            "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
-                        )));
-                    }
-                    for ord in start..end {
-                        entry.push(CompactSpanRef {
-                            run_idx,
-                            ord: ord as u32,
-                        });
-                    }
+                let live = live_ords(&intervals, n_rows, mask, run_idx);
+                scanned_spans += live.len();
+                if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                    return Err(scan_limit_error());
                 }
+                traces.entry(tid).or_default().extend(live);
             }
             loaded_runs.push(LoadedRun {
                 cols,
@@ -732,6 +743,7 @@ pub(crate) async fn execute_thread_pattern_query(
     annotations: &[Annotation],
     req: &ThreadPatternQuery,
 ) -> Result<ThreadPatternResponse> {
+    let dd = crate::dedup::superseded(io, manifest).await?;
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
             return Err(KuraError::InvalidInput(format!(
@@ -788,6 +800,7 @@ pub(crate) async fn execute_thread_pattern_query(
     let accumulate_run = |threads: &mut BTreeMap<String, ThreadAccum>,
                           cols: &ColsSidecar,
                           routes: &RoutesSidecar,
+                          mask: Option<&roaring::RoaringBitmap>,
                           filter_threads: Option<&HashSet<String>>,
                           scanned_spans: &mut usize|
      -> Result<()> {
@@ -798,6 +811,9 @@ pub(crate) async fn execute_thread_pattern_query(
                 let start = (lo as usize).min(n_rows);
                 let end = (hi as usize).min(n_rows);
                 for ord in start..end {
+                    if mask.is_some_and(|m| m.contains(ord as u32)) {
+                        continue;
+                    }
                     let th_name = ord_threads[ord];
                     if th_name.is_empty() {
                         continue;
@@ -873,7 +889,7 @@ pub(crate) async fn execute_thread_pattern_query(
             ));
         }
         let routes = load_routes(io, run).await?;
-        accumulate_run(&mut threads, &cols, &routes, None, &mut scanned_spans)?;
+        accumulate_run(&mut threads, &cols, &routes, dd.mask(run), None, &mut scanned_spans)?;
     }
 
     // Phase 2: complete multi-run candidate threads across non-overlapping runs via Bloom pruning.
@@ -907,6 +923,7 @@ pub(crate) async fn execute_thread_pattern_query(
                 &mut threads,
                 &cols,
                 &routes,
+                dd.mask(run),
                 Some(&candidate_threads),
                 &mut scanned_spans,
             )?;

@@ -94,6 +94,15 @@ pub(crate) struct RunRef {
     #[serde(default)]
     pub cols: Option<Extent>,
     pub object_bytes: u64,
+    /// `CURRENT` generation whose commit made these rows visible (WAL publish generation;
+    /// rewrites and compaction outputs keep the newest generation of their sources). `0` on
+    /// manifests written before span dedup. First key of the cross-run commit-order tie-break.
+    #[serde(default)]
+    pub commit_gen: u64,
+    /// True when the run holds at most one copy of each `(trace_id, span_id)` (every run built
+    /// since span dedup). Legacy runs default to `false`, so their in-run repeats are masked too.
+    #[serde(default)]
+    pub deduped: bool,
 }
 
 impl RunRef {
@@ -801,6 +810,8 @@ pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32, layout: Page
 }
 
 /// Build one packed immutable run (`parquet | routes | filter | fts`) sorted thread-major.
+/// Callers pass spans with distinct `(trace_id, span_id)` (run them through `dedup_batch`), because
+/// the result is marked `deduped` and `commit_gen` is left for the caller / publish step to set.
 pub(crate) fn build_run(
     mut spans: Vec<Span>,
     kind: RunKind,
@@ -1043,6 +1054,8 @@ pub(crate) fn build_run(
         fts_dict_len: built_fts.dict_len,
         cols: Some(cols_ext),
         object_bytes: object_bytes.len() as u64,
+        commit_gen: 0,
+        deduped: true,
     };
     Ok(BuiltRun {
         run_ref,
@@ -1836,7 +1849,13 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
 }
 
 impl FilterSidecar {
-    pub(crate) fn query_top_k(&self, filter: &MetadataFilter) -> Vec<MetadataRow> {
+    /// Newest `top_k` rows of one `(agent, status)` group, skipping identities in `exclude`
+    /// (copies superseded by a newer copy in another run).
+    pub(crate) fn query_top_k(
+        &self,
+        filter: &MetadataFilter,
+        exclude: Option<&std::collections::HashSet<(u128, u128)>>,
+    ) -> Vec<MetadataRow> {
         let Ok(idx) = self.groups.binary_search_by(|g| {
             g.agent
                 .cmp(&filter.agent)
@@ -1858,6 +1877,9 @@ impl FilterSidecar {
             if r.start_time_ms < filter.window_start_ms {
                 break; // rows are sorted start_time_ms DESC
             }
+            if exclude.is_some_and(|ex| ex.contains(&(r.trace_id, r.span_id))) {
+                continue;
+            }
             out.push(MetadataRow {
                 trace_id: TraceId(r.trace_id).to_ulid_string(),
                 span_id: SpanId(r.span_id).to_ulid_string(),
@@ -1877,7 +1899,7 @@ impl FilterSidecar {
 /// Contiguous byte window covering the physical chunks of `columns` inside one row group.
 /// Always ONE range per row group: chunks between two selected columns are read through instead of
 /// paying another S3 round trip.
-fn column_chunk_window(
+pub(crate) fn column_chunk_window(
     metadata: &ParquetMetaData,
     rg: &RowGroupRange,
     columns: &[usize],

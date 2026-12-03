@@ -52,6 +52,8 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | `POST /v1/traces` | ingest | Ingest OTLP/protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`). Supports `Content-Encoding: gzip` and `zstd`. Max 256 MiB decompressed. |
 | `POST /v1/ingest` | ingest | Ingest canonical JSON `{ "batch_id"?, "spans": [...] }`. Supports `gzip` and `zstd`. Max 256 MiB decompressed. |
 
+Both ingest routes store each span identity `(trace_id, span_id)` once as far as every read is concerned. When the same identity arrives more than once, the winner is the copy with the largest `arrival_time_ms`, then the largest `end_time_ms`, then the latest commit (later position in a batch; across runs, the run whose rows were committed at the later `CURRENT` generation, which a rewrite or compaction output keeps from its sources; inside one run, the later row). Losing copies are dropped before the WAL run is written (repeats inside one batch), at compaction, or hidden at read time when they sit in another run, so `stats.total_rows`, search counts and hits, aggregates, trajectory queries, trace and thread loads, exports and `kura_spans` all count each span once. `spans_accepted` in the ingest receipt counts the rows written after in-batch repeats are dropped. The raw per-run files from `GET /v1/runs/{id}.parquet` still hold every stored copy until compaction removes it, and `GET /v1/tail` emits each ingested batch as it commits, so a re-sent span appears in the tail stream again. Runs written before span dedup may hold two copies of one span in the same file; reads hide the losing copy there too, and compaction removes it.
+
 ### Query, search, and analytics
 
 | Method & Path | Role | Description |
@@ -67,7 +69,7 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | `POST /v1/spans/filter` | read | Top-K narrow metadata filter. Body: `{ agent, status, window_start_ms, window_end_ms, top_k }`. |
 | `GET /v1/search/count-by-agent` | read | Legacy substring count grouped by agent (`?q=...`). |
 | `GET /v1/search/spans` | read | Legacy substring search with snippets (`?q=...&limit=50`). |
-| `GET /v1/tail` | read | Live Server-Sent Events stream of newly committed spans matching `?q=...`. Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
+| `GET /v1/tail` | read | Live Server-Sent Events stream of newly committed spans matching `?q=...`. It emits each ingested batch as it commits, so a re-sent span is emitted again (no [repeated-span](#ingest) dedup). Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
 
 ### Annotations, export, DuckDB, and MCP
 
@@ -92,7 +94,7 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | `POST /v1/admin/delete` | admin | Targeted GDPR/PII erasure (`{ thread_id?, trace_id?, attr_path?, attr_value? }` with `AND` semantics). |
 | `GET /` | public | Built-in zero-dependency trace explorer web UI. |
 | `GET /v1/healthz` | public | Liveness check (`200 OK`). |
-| `GET /v1/readyz` | public | Readiness check (`200 OK` if active, `503` if fenced out). |
+| `GET /v1/readyz` | public | Readiness check (`200 OK` if active, `503` if fenced out). Does no storage I/O. |
 | `GET /v1/stats` | read | Live engine generation, run counts, storage bytes, and cache metrics. |
 | `GET /metrics` | read | Prometheus text exposition metrics (`0.0.4`). |
 
@@ -233,7 +235,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 | 12 | `tool_name` | `Utf8` | Yes | Tool name for tool spans. |
 | 13 | `start_time_ms` | `Int64` | No | Span start timestamp in epoch milliseconds. |
 | 14 | `end_time_ms` | `Int64` | No | Span end timestamp in epoch milliseconds. |
-| 15 | `arrival_time_ms` | `Int64` | No | Server arrival timestamp in epoch milliseconds (used by retention). |
+| 15 | `arrival_time_ms` | `Int64` | No | Server arrival timestamp in epoch milliseconds (used by retention, and to pick the winner when a span is sent more than once). |
 | 16 | `input_tokens` | `Int32` | No | Input / prompt token count. |
 | 17 | `output_tokens` | `Int32` | No | Output / completion token count. |
 | 18 | `cost_usd` | `Float64` | No | Estimated span cost in USD. |

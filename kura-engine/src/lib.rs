@@ -6,10 +6,12 @@
 
 mod access_log;
 mod aggregate;
+mod aggregate_util;
 mod annotation_order;
 pub mod auth;
 mod bloom;
 mod catalog;
+mod dedup;
 mod disk_cache;
 mod engine;
 #[cfg(any(test, feature = "fuzzing"))]
@@ -34,6 +36,7 @@ mod step_pattern;
 pub mod server;
 mod store;
 mod trace_align;
+mod trace_load;
 mod traj_span;
 mod trajectory;
 mod wire;
@@ -49,6 +52,10 @@ mod crash_checks;
 mod crash_harness;
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod dedup_regress_tests;
+#[cfg(test)]
+mod dedup_tests;
 #[cfg(test)]
 mod dst;
 #[cfg(test)]

@@ -11,7 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use roaring::RoaringBitmap;
 
+use crate::aggregate_util::{
+    build_ordinal_threads, build_ordinal_traces, dict_val, dict_val_u32, percentile_sorted,
+};
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
+use crate::dedup::{superseded, Superseded};
 use crate::index::fetch_postings_batch;
 use crate::model::{
     AggregateBucketRow, AggregateGrain, AggregateRequest, AggregateResponse, Annotation,
@@ -560,54 +564,6 @@ struct GroupMetrics {
     avg_cost_usd: f64,
 }
 
-fn percentile_sorted(sorted: &[i64], q: f64) -> i64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let idx = (((sorted.len() - 1) as f64) * q).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-fn build_ordinal_traces(routes: &RoutesSidecar, n_rows: usize) -> Vec<Option<TraceId>> {
-    let mut out = vec![None; n_rows];
-    for &(tid, ref intervals) in &routes.traces {
-        for &(lo, hi) in intervals {
-            let start = (lo as usize).min(n_rows);
-            let end = (hi as usize).min(n_rows);
-            for slot in &mut out[start..end] {
-                *slot = Some(tid);
-            }
-        }
-    }
-    out
-}
-
-fn build_ordinal_threads<'a>(routes: &'a RoutesSidecar, n_rows: usize) -> Vec<&'a str> {
-    let mut out = vec![""; n_rows];
-    for (th, lo, hi) in &routes.threads {
-        let start = (*lo as usize).min(n_rows);
-        let end = (*hi as usize).min(n_rows);
-        for slot in &mut out[start..end] {
-            *slot = th.as_str();
-        }
-    }
-    out
-}
-
-fn dict_val<'a>(dict: &'a [String], ids: &[u16], ord: usize) -> &'a str {
-    ids.get(ord)
-        .and_then(|&id| dict.get(id as usize))
-        .map(String::as_str)
-        .unwrap_or("")
-}
-
-fn dict_val_u32<'a>(dict: &'a [String], ids: &[u32], ord: usize) -> &'a str {
-    ids.get(ord)
-        .and_then(|&id| dict.get(id as usize))
-        .map(String::as_str)
-        .unwrap_or("")
-}
-
 #[inline]
 fn is_error_status(status: &str) -> bool {
     status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("timeout")
@@ -621,6 +577,7 @@ async fn matched_ordinals_in_run(
     routes: &RoutesSidecar,
     expr: Option<&Expr>,
     parsed_anns: &[crate::search::ParsedAnnotation],
+    dd: &Superseded,
     cancelled: &AtomicBool,
 ) -> Result<RoaringBitmap> {
     check_cancelled(cancelled)?;
@@ -628,6 +585,7 @@ async fn matched_ordinals_in_run(
     let Some(expr) = expr else {
         let mut all = RoaringBitmap::new();
         all.insert_range(0..n_rows);
+        dd.strip(run, &mut all);
         return Ok(all);
     };
     let fts = load_fts(io, run).await?;
@@ -637,7 +595,9 @@ async fn matched_ordinals_in_run(
                 .into(),
         ));
     }
-    let eval = eval_expr_in_run(io, run, &fts, Some(cols), Some(routes), parsed_anns, expr).await?;
+    let mut eval = eval_expr_in_run(io, run, &fts, Some(cols), Some(routes), parsed_anns, expr).await?;
+    dd.strip(run, &mut eval.surely);
+    dd.strip(run, &mut eval.maybe);
     let mut matched = eval.surely;
     if !eval.maybe.is_empty() {
         let (need_p, need_c, need_t) = expr_verify_columns(expr);
@@ -813,6 +773,7 @@ pub(crate) async fn execute_aggregate_query(
         (Vec::new(), None)
     };
 
+    let dd = superseded(io, manifest).await?;
     // Runs that overlap the requested time window and `q`'s time bounds.
     let mut primary_runs = Vec::new();
     let mut secondary_runs = Vec::new();
@@ -849,6 +810,7 @@ pub(crate) async fn execute_aggregate_query(
                     &routes,
                     expr.as_ref(),
                     &parsed_anns,
+                    &dd,
                     cancelled,
                 )
                 .await?;
@@ -996,6 +958,7 @@ pub(crate) async fn execute_aggregate_query(
                         &routes,
                         expr.as_ref(),
                         &parsed_anns,
+                        &dd,
                         cancelled,
                     )
                     .await?;
@@ -1095,6 +1058,7 @@ pub(crate) async fn execute_aggregate_query(
                 if !has_filter {
                     run_ords.insert_range(0..(n_rows as u32));
                 }
+                dd.strip(run, &mut run_ords);
                 let ord_traces = build_ordinal_traces(&routes, n_rows);
                 let ord_threads = build_ordinal_threads(&routes, n_rows);
                 let attr_maps =
@@ -1310,6 +1274,7 @@ pub(crate) async fn execute_aggregate_query(
                         &routes,
                         expr.as_ref(),
                         &parsed_anns,
+                        &dd,
                         cancelled,
                     )
                     .await?;
@@ -1410,6 +1375,7 @@ pub(crate) async fn execute_aggregate_query(
                 if !has_filter {
                     run_ords.insert_range(0..(n_rows as u32));
                 }
+                dd.strip(run, &mut run_ords);
                 let ord_traces = build_ordinal_traces(&routes, n_rows);
                 let ord_threads = build_ordinal_threads(&routes, n_rows);
                 let attr_maps =

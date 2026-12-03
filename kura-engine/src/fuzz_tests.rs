@@ -348,7 +348,7 @@ fn random_text(rng: &mut Rng, words: usize) -> String {
     parts.join(sep)
 }
 
-fn random_spans(rng: &mut Rng, n: usize) -> Vec<Span> {
+pub(crate) fn random_spans(rng: &mut Rng, n: usize) -> Vec<Span> {
     (0..n)
         .map(|i| {
             let start = 1_700_000_000_000 + (rng.below(5_000_000) as i64);
@@ -415,7 +415,7 @@ fn random_clause(rng: &mut Rng) -> String {
     }
 }
 
-fn random_query(rng: &mut Rng, depth: usize) -> String {
+pub(crate) fn random_query(rng: &mut Rng, depth: usize) -> String {
     if depth == 0 || rng.chance(40) {
         return random_clause(rng);
     }
@@ -430,7 +430,7 @@ fn random_query(rng: &mut Rng, depth: usize) -> String {
     }
 }
 
-fn search_req(q: &str, limit: usize, count: SearchCountMode, mode: SearchReturnMode) -> SearchRequest {
+pub(crate) fn search_req(q: &str, limit: usize, count: SearchCountMode, mode: SearchReturnMode) -> SearchRequest {
     SearchRequest {
         q: q.to_string(),
         limit,
@@ -478,8 +478,8 @@ async fn metamorphic_search_is_invariant_to_run_layout() {
             .unwrap();
     }
     compacted.compact_all().await.unwrap();
-    assert!(wal.stats().wal_runs > 5, "layout A should keep many WAL runs");
-    assert_eq!(compacted.stats().wal_runs, 0);
+    assert!(wal.stats().await.wal_runs > 5, "layout A should keep many WAL runs");
+    assert_eq!(compacted.stats().await.wal_runs, 0);
 
     let mut checked = 0usize;
     let mut nonzero = 0usize;
@@ -560,7 +560,7 @@ async fn metamorphic_search_is_invariant_to_run_layout() {
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
-enum RefMatch {
+pub(crate) enum RefMatch {
     Exact(String),
     Prefix(String),
     Infix(String),
@@ -568,7 +568,7 @@ enum RefMatch {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum RefScope {
+pub(crate) enum RefScope {
     All,
     Prompt,
     Completion,
@@ -576,7 +576,7 @@ enum RefScope {
 }
 
 #[derive(Clone, Debug)]
-enum RefNode {
+pub(crate) enum RefNode {
     Text(RefScope, RefMatch),
     Agent(String),
     Status(String),
@@ -719,7 +719,7 @@ fn ref_field_match(text: Option<&str>, m: &RefMatch) -> bool {
     }
 }
 
-fn ref_eval(n: &RefNode, s: &Span) -> bool {
+pub(crate) fn ref_eval(n: &RefNode, s: &Span) -> bool {
     match n {
         RefNode::Text(scope, m) => match scope {
             RefScope::Prompt => ref_field_match(s.prompt.as_deref(), m),
@@ -819,7 +819,7 @@ fn ref_random_clause(rng: &mut Rng) -> (String, RefNode) {
     }
 }
 
-fn ref_random_query(rng: &mut Rng, depth: usize) -> (String, RefNode) {
+pub(crate) fn ref_random_query(rng: &mut Rng, depth: usize) -> (String, RefNode) {
     if depth == 0 || rng.chance(40) {
         return ref_random_clause(rng);
     }
