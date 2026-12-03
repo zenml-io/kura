@@ -41,6 +41,9 @@ pub(crate) enum CursorKind {
     AggregateRows,
     /// MCP `kura_diff_traces` step window.
     DiffSteps,
+    /// `POST /v1/sql` / MCP `kura_sql` row offset.
+    #[cfg(feature = "sql")]
+    SqlRows,
 }
 
 impl CursorKind {
@@ -58,6 +61,8 @@ impl CursorKind {
             CursorKind::ThreadSpans => b"mcp.thread.spans",
             CursorKind::AggregateRows => b"mcp.aggregate.rows",
             CursorKind::DiffSteps => b"mcp.diff.steps",
+            #[cfg(feature = "sql")]
+            CursorKind::SqlRows => b"sql.rows",
         }
     }
 }

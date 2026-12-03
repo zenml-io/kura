@@ -38,7 +38,7 @@ GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late
 GET|HEAD /v1/annotations.parquet Cached Zstd Parquet snapshot of effective live annotations with strong ETag + If-Match/Range support for DuckDB's `kura_annotations` view (auth off loopback)
 POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes; auth off loopback)
 GET|POST /v1/rules (+ /{name}, /dry-run, /{name}/backfill)  Saved rules: stored trace/thread pattern queries kept in `rules/CURRENT` (own ETag CAS, never in the manifest); the writer judges every settled trace from the change feed and writes `rule:<name>` pass/violation annotations (progress in `rules/STATE`)
-POST /mcp                       Built-in MCP JSON-RPC 2.0 server (18 byte-budgeted tools including `kura_aggregate`, `kura_changes`, `kura_trace_variants`, `kura_get_span_field` and the saved-rule tools; also available via `--mcp-stdio`)
+POST /mcp                       Built-in MCP JSON-RPC 2.0 server (18 byte-budgeted tools, 19 with `kura_sql` in `--features sql` builds, including `kura_aggregate`, `kura_changes`, `kura_trace_variants`, `kura_get_span_field` and the saved-rule tools; also available via `--mcp-stdio`)
 GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
 GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
 GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)
@@ -48,6 +48,7 @@ GET  /v1/search/spans?q=...&limit=50          → {"total_matches","by_agent","h
 GET  /v1/runs                   JSON list of live runs in CURRENT (with http_path, s3_uri, local_path)
 GET  /v1/runs/{id}.parquet      Cached HTTP Range endpoint (206 Partial Content / HEAD) for DuckDB & Polars
 GET  /v1/duckdb/view.sql        Ready-to-run DuckDB CREATE OR REPLACE VIEW SQL for `kura_spans`, `kura_traces`, `kura_threads` (plus `kura_annotations` when `?source=http`) over live CURRENT runs (?source=http|s3|local)
+POST /v1/sql                    One read-only SQL SELECT over `kura_spans`, `kura_traces`, `kura_threads`, `kura_annotations` (embedded DataFusion; only in builds with `--features sql`, otherwise 501; also MCP `kura_sql`)
 GET  /                          Zero-dependency embedded debug explorer UI
 GET  /metrics                   Prometheus text exposition metrics
 GET  /v1/readyz | /v1/stats     Readiness probe (503 if fenced out) and live storage/cache/manifest stats
@@ -102,7 +103,39 @@ Three multi-model candidates were produced independently in `.data/arena-phase2/
 - We accept a single active writer process per S3 prefix (fenced on startup via `CURRENT` CAS) in exchange for zero Postgres dependency, instant snapshot visibility, and zero warm S3 `HEAD`s.
 - We accept two serial S3 PUTs on live ingest (`PUT runs/{id}.krun` + `If-Match` CAS on `CURRENT`, ~45–60 ms at 20 ms RTT) in exchange for strict crash atomicity and zero ghost rows on ambiguous failures.
 - We accept a small amount of narrow-column duplication in the `filter` sidecar (~0.5 MB on 50k spans) in exchange for 1-GET cold metadata filtering with zero wide-column reads.
-- We accept typed query endpoints rather than a full SQL parser in exchange for fixed, predictable S3 fetch plans (1–2 GETs cold, 0 warm) and a small, auditable codebase.
+- We accept typed query endpoints as the fast path rather than a full SQL parser in exchange for fixed, predictable S3 fetch plans (1–2 GETs cold, 0 warm) and a small, auditable codebase. Arbitrary SQL exists only as an opt-in build (`--features sql`, see the decision below) and never replaces the typed endpoints.
+
+## Decision: embedded SQL is opt-in DataFusion (issue #14)
+
+**Problem.** An agent that only has an MCP connection could not run joins, window functions, `HAVING`, computed expressions or cohort comparisons. The typed endpoints (`/v1/aggregate`, `/v1/search`, pattern queries) cover the common questions but not these. DuckDB over `GET /v1/duckdb/view.sql` covers them too, but only for a client that can run DuckDB itself.
+
+**Decision.** Kura embeds Apache DataFusion 49.0.2 behind a Cargo feature that is off by default: `cargo build --release --features sql`. That build adds `POST /v1/sql` and the MCP tool `kura_sql`. A default build still has the route (so the auth route table, role policy and test matrix are identical) but answers `501 Not Implemented` and does not list `kura_sql`. The typed endpoints stay the fast path.
+
+Three options were measured in the spike (100,000 spans, macOS arm64; full numbers in the issue):
+
+| | Embedded DataFusion 49.0.2 (chosen) | Embedded DuckDB 2.0.1 | No embedded SQL |
+|---|---|---|---|
+| Binary size | 17.6 MB -> 61.6 MB, only in `sql` builds | 17.6 MB -> 66.0 MB | 17.6 MB |
+| Arrow fit | Needs arrow/parquet 55.2 and object_store 0.12, exactly what Kura already uses: `cargo tree -d --features sql` shows no second copy | Brings a second Arrow stack (60.2 next to Kura's 55.2) | n/a |
+| S3 mode | Reads through Kura's own `RunIo`, so S3 and `--data-dir` work the same | Its S3 reader cannot be built statically from the published crate; it would download `httpfs` at run time or need a vendored C++ build | n/a |
+| Deleted rows | Can only read files Kura hands it | Read 200,000 rows on a 100,000-span store: `read_parquet('<data-dir>/runs/*.krun')` also saw retired runs still in their deletion grace, which can hold rows `POST /v1/admin/delete` removed | n/a |
+| Build CPU | about 2.7x, only in `sql` builds | about 3.7x | none |
+
+**Why not DuckDB.** Each of these is a blocker on its own: no static S3 reader, two Arrow copies, and a sandbox that must be configured exactly right on every connection to keep erased rows unreachable, while S3 reads would bypass `RunIo` and its revocation checks.
+
+**Why not "no embedded SQL".** It costs nothing and stays a sound answer for deployments that do not need it, which is why the feature is opt-in. But MCP-only agents would have no SQL at all.
+
+**How the SQL build keeps Kura's guarantees** (`sql.rs`, `sql_guard.rs`, `sql_views.rs`, `sql_store.rs`, `sql_cancel.rs`):
+
+- **One snapshot per query.** A query pins one `Manifest` when it starts and every table reads only that snapshot, so `kura_spans` and `kura_annotations` always come from the same generation (the external DuckDB view cannot promise this for `kura_annotations`). Holding the snapshot keeps its runs safe from GC until the query ends.
+- **Kura does every storage read.** DataFusion's only object store is a read-only store over `RunIo` that knows exactly the snapshot's live runs (`runs/<id>.krun`). Every other key is "not found", writes and deletes are refused, and a run revoked by a GDPR erasure after the query started is refused on its next read. DataFusion's default registry (which maps `file://` to the local disk) is replaced, URL tables stay off, and there is no spill directory.
+- **Same rows as the native reads.** `kura_spans` skips losing copies of repeated spans at the Parquet scan, using the exact `dedup::superseded` masks every native read path subtracts. Promoted `attr.<path>` columns fall back to `attributes_json` with the same lookup function promotion uses. `kura_annotations` is the snapshot's `effective_annotations`, with the schema of `/v1/annotations.parquet`. CI checks every query in `tests/test_sql_duckdb_parity.py` against stock DuckDB over the same files.
+- **Read-only, one statement.** The text is parsed before planning; anything but one query (`INSERT`, `DROP`, `COPY`, `SET`, `EXPLAIN`, `SELECT ... INTO`, file paths, `read_parquet(...)`, a second statement) is a `400`. Planning then runs with DDL, DML and statements disabled as a second lock.
+- **Bounded.** `--max-concurrent-queries` (`429`) and `--query-timeout-secs` (`504`) apply as for every read; a per-query memory pool (`--sql-memory-limit-mb`, default 256) turns a runaway join into an error instead of an out-of-memory kill; pages hold at most 1,000 rows and 8 MiB (MCP: `max_bytes`). Queries run on their own thread pool (at most 8 threads), so a heavy query cannot take the threads HTTP and ingest need, and every plan node checks the deadline before each batch, so a timed-out query stops within one batch of work.
+
+**Dialect.** DataFusion parses with its DuckDB dialect, so `count(*) FILTER (WHERE ...)`, `ILIKE`, `NULLS FIRST` and most common SQL run unchanged. Not available: `arg_min` / `any_value` (use `first_value(x ORDER BY y)`), `QUALIFY` (filter a window function in a subquery), `epoch_ms`, `regexp_matches`, DuckDB's JSON functions (Kura adds `kura_attr_f64 / _i64 / _bool / _str(attributes_json, 'path')`), and file or URL table functions.
+
+**What we accept.** A SQL dialect close to DuckDB's, not identical. Staying on DataFusion 49.x until Kura moves arrow and parquet past 55 (49.x is the last line on arrow 55). A bigger, slower build for the people who opt in. Cold SQL queries send more storage requests than the typed endpoints (DataFusion reads each footer itself; it has no metadata cache in 49), which is one more reason the typed endpoints stay the fast path. Possible follow-ups: a `RunIo`-backed `ParquetFileReaderFactory` that serves footers from the `routes` sidecar, and the `datafusion-functions-json` crate.
 
 ## Alternatives considered
 

@@ -42,6 +42,7 @@ Run `kura --help` to inspect the installed binary's options.
 | `--query-timeout-secs <S>` | `KURA_QUERY_TIMEOUT_SECS` | `30` | Per-query deadline in seconds (`1..=3600`; timeout returns `504`). |
 | `--rules-poll-ms <MS>` | `KURA_RULES_POLL_MS` | `1000` | Pause between passes of the [saved-rule](#saved-rule-reference) watcher on the writer. |
 | `--rules-settled-ms <MS>` | `KURA_RULES_SETTLED_MS` | `30000` | How long a trace must receive no new spans before saved rules judge it, for rules without their own `settled_for_ms`. |
+| `--sql-memory-limit-mb <MB>` | `KURA_SQL_MEMORY_LIMIT_MB` | `256` | Memory one `POST /v1/sql` / `kura_sql` query may use (`16..=65536`); a query that needs more fails with `400`. Only used by `--features sql` builds. |
 | `--promote-attr <PATH:TYPE,...>` | `KURA_PROMOTE_ATTRS` | unset | Attributes written as typed `attr.<path>` Parquet columns plus `cols` sidecar numbers in new runs (`f64`, `i64`, `bool`, `string`; up to 32; repeatable). See [Promote attributes](instrumentation.md#promote-attributes-to-typed-columns). |
 
 ## HTTP endpoints
@@ -86,6 +87,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `GET /v1/annotations.parquet` | read | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
 | `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit?, cursor?, sample? }`) as `"jsonl"` (default) or `"parquet"`. Caps per page: 2,000 traces, 50,000 spans, 64 MiB. `"cursor": ""` starts a paged export; the next cursor comes back in the `X-Kura-Next-Cursor` header. |
 | `GET /v1/duckdb/view.sql` | read | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. With `source=http` on a server that enforces tokens, the SQL starts with a DuckDB `CREATE OR REPLACE SECRET` that sends `Authorization: Bearer <KURA_READ_TOKEN>`; replace the placeholder with a real token. |
+| `POST /v1/sql` | read | Run one read-only SQL `SELECT` over `kura_spans`, `kura_traces`, `kura_threads`, `kura_annotations` (`--features sql` builds; otherwise `501 Not Implemented` with `{"error": "..."}`). Body `{ sql, limit?, cursor? }`. See [SQL reference](#sql-reference). |
 | `GET /v1/runs` | read | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
 | `GET /v1/runs/{id}.parquet` | read | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
 | `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read`; the `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` tools also need `admin` (otherwise they return an MCP tool error). |
@@ -132,6 +134,7 @@ See [Check every new trace with saved rules](querying.md#check-every-new-trace-w
 | `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |
 | `503 Service Unavailable` | Storage unavailable, fenced out (`/v1/readyz`), ingest failover retry, or `/v1/tail` subscriber cap reached. |
 | `504 Gateway Timeout` | Query exceeded `--query-timeout-secs`. |
+| `501 Not Implemented` | `POST /v1/sql` on a build without `--features sql`. |
 
 ## Search query grammar
 
@@ -313,6 +316,20 @@ Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the de
 
 **`ordering.within_ms`.** In `POST /v1/traces/query` and in rules, an earlier `first` span only counts if it started at most `within_ms` before the `second` span started (`second.start_time_ms - first.start_time_ms <= within_ms`). With `must_precede: true` the trace matches when some `second` has such a `first`; with `must_precede: false` it matches when some `second` has none.
 
+## SQL reference
+
+`POST /v1/sql` and MCP `kura_sql` exist only in builds compiled with `cargo build --release --features sql` (Apache DataFusion 49.0.2). A default build answers `POST /v1/sql` with `501 Not Implemented` and `{"error": "SQL endpoint is not enabled in this build; rebuild with --features sql"}`, and does not list `kura_sql`. Walkthrough and dialect table: [Run SQL inside Kura](querying.md#run-sql-inside-kura-with-post-v1sql).
+
+**Request.** `{ "sql": "<one SELECT>", "limit": 100, "cursor": "<next_cursor>" }`. Unknown fields are rejected. `limit` is `1..=1000` (default `100`); `sql` is at most 64 KiB.
+
+**Response.** `{ columns: [{ name, data_type }], rows: [[...], ...], row_count, has_more, next_cursor?, truncated, row_offset, manifest_generation, elapsed_ms }`. `data_type` is the Arrow type (`Utf8`, `LargeUtf8`, `Int64`, `Float64`, `Boolean`, ...). `truncated` is `true` when the 8 MiB row cap, not `limit`, ended the page. `manifest_generation` is the snapshot every table of this page read.
+
+**Tables.** `kura_spans` (the 22 [span columns](#parquet-span-schema), one row per `(trace_id, span_id)`, plus one typed `attr.<path>` column per promoted attribute), `kura_traces` and `kura_threads` (the DuckDB view rollups), `kura_annotations` (effective annotations: `id`, `trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `created_at_ms`).
+
+**Functions.** DataFusion's built-in scalar, aggregate and window functions, plus `kura_attr_f64`, `kura_attr_i64`, `kura_attr_bool`, `kura_attr_str` `(attributes_json, 'path')`, which read one attribute with the `attr.<path>` key rules. Table functions: `generate_series`, `range`, `unnest`.
+
+**Errors.** `400` for anything but one read-only query, parse and planning errors, a query over `--sql-memory-limit-mb`, a single row over the 8 MiB cap, a cursor sent with different SQL, or a cursor past 100,000 rows. `429` / `504` from `--max-concurrent-queries` / `--query-timeout-secs`. `503` when a storage read fails (including a run erased by a GDPR delete while the query ran; retry).
+
 ## Parquet span schema
 
 Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`). Runs written with `--promote-attr` add one nullable column per promoted attribute after column 22, named `attr.<path>` and typed `Float64` (`f64`), `Int64` (`i64`), `Boolean` (`bool`), or `Utf8` (`string`):
@@ -344,7 +361,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 18 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token.
+All 18 tools are served on both `POST /mcp` and `kura --mcp-stdio`, plus `kura_sql` in builds with `--features sql` (19). Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token.
 
 Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`content[0].text` in the `tools/call` result, error messages included) is never longer; the JSON-RPC envelope is not counted. Tools that return trace content or lists default to `32768`, as do `kura_list_rules` and `kura_dry_run_rule`; `kura_stats`, `kura_annotate`, `kura_save_rule`, `kura_delete_rule`, `kura_backfill_rule` and `kura_duckdb_view_sql` default to `4194304`. See [Answer budgets](#mcp-answer-budgets-and-markers).
 
@@ -361,6 +378,7 @@ Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`conten
 - `kura_trace_variants` (same body as [`POST /v1/traces/variants`](#trace-variants-reference) plus `max_bytes?`; `by` is an alias for `sequence_by`)
 - `kura_annotate` (`{ trace_id?, span_id? | step?, thread_id?, key, score?, label?, comment?, source?, idempotency_key?, max_bytes? }`)
 - `kura_duckdb_view_sql` (`{ source?, base_url?, view?, max_bytes? }`)
+- `kura_sql` (`{ sql, limit?, cursor?, max_bytes?, format? }`; `--features sql` builds only; see [`POST /v1/sql`](#sql-reference))
 - `kura_list_rules` (`{ name?, max_bytes? }`)
 - `kura_dry_run_rule` (`{ name? | rule?, window_start_ms?, window_end_ms?, limit?, include_passes?, max_bytes? }`)
 - `kura_save_rule` (`{ rule, backfill?, max_bytes? }`; `admin`)

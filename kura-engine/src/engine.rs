@@ -106,6 +106,9 @@ pub struct Config {
     /// (`--promote-attr`, see `promoted_attrs.rs`). Empty (the default) writes the plain layout.
     #[serde(default)]
     pub promoted_attrs: PromotedAttrs,
+    /// Memory ceiling in MiB for one `POST /v1/sql` / `kura_sql` query (`--features sql` builds).
+    #[serde(default = "crate::sql_http::default_sql_memory_limit_mb")]
+    pub sql_memory_limit_mb: u64,
 }
 
 fn default_max_concurrent_queries() -> usize {
@@ -142,6 +145,7 @@ impl Default for Config {
             query_timeout_secs: default_query_timeout_secs(),
             admin_token: None,
             promoted_attrs: PromotedAttrs::default(),
+            sql_memory_limit_mb: crate::sql_http::default_sql_memory_limit_mb(),
         }
     }
 }
@@ -5038,11 +5042,11 @@ mod tests {
         .await
         .is_none());
 
-        // tools/list returns all 18 tools (13 core + 5 saved-rule tools)
+        // tools/list returns all 18 tools (13 core + 5 saved-rule tools), plus `kura_sql` in `sql` builds
         let list = handle_rpc_value(&engine, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), if cfg!(feature = "sql") { 19 } else { 18 });
 
         // tools/call -> kura_annotate -> kura_search with score filter -> kura_get_trace!
         let ann = handle_rpc_value(

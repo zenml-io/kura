@@ -49,10 +49,12 @@ fn to_value(v: impl serde::Serialize) -> Result<Value, String> {
 }
 
 async fn execute_tool(engine: &Kura, name: &str, mut args: Value, access: McpAccess) -> Result<String, ToolCallErr> {
-    const TOOLS: [&str; 18] = [
+    const TOOLS: &[&str] = &[
         "kura_stats", "kura_search", "kura_aggregate", "kura_query_traces", "kura_query_threads", "kura_get_trace", "kura_get_thread",
         "kura_get_span_field", "kura_diff_traces", "kura_trace_variants", "kura_annotate", "kura_changes", "kura_duckdb_view_sql",
         "kura_list_rules", "kura_dry_run_rule", "kura_save_rule", "kura_delete_rule", "kura_backfill_rule",
+        #[cfg(feature = "sql")]
+        "kura_sql",
     ];
     if !TOOLS.contains(&name) {
         let msg = format!("unknown MCP tool '{name}'; available: {}", TOOLS.join(", "));
@@ -75,6 +77,8 @@ async fn execute_tool(engine: &Kura, name: &str, mut args: Value, access: McpAcc
         "kura_stats" => to_value(engine.stats().await).and_then(|v| json_answer(v, b.max_bytes)),
         "kura_annotate" => annotate(engine, args, access).await.and_then(|v| json_answer(v, b.max_bytes)),
         "kura_duckdb_view_sql" => duckdb_view_sql(engine, &args, access, b.max_bytes).await,
+        #[cfg(feature = "sql")]
+        "kura_sql" => crate::sql_mcp::tool(engine, args, b).await,
         rule_tool => match crate::rules_mcp::execute(engine, rule_tool, args, access.allow_writes).await {
             Some(res) => res.and_then(|v| json_answer(v, b.max_bytes)),
             None => Err(format!("unknown MCP tool '{rule_tool}'")),

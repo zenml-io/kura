@@ -94,16 +94,19 @@ pub(crate) fn empty_columns(configured: &PromotedAttrs) -> String {
         .collect()
 }
 
-/// The `SELECT` body of the spans view over `uris` (see `dedup::duckdb_spans_select_with`), adding one
-/// typed column per promoted attribute: the configured list first, then attributes that only
-/// live runs promoted (typed as the newest run that promoted them).
-pub(crate) async fn spans_select(
-    io: &RunIo,
-    live_runs: &[RunRef],
-    configured: &PromotedAttrs,
-    uris: &[String],
-    repeats: bool,
-) -> Result<String> {
+/// One promoted column of a spans view: the attribute, whether any live run stored a Parquet
+/// column for its path, and whether those stored columns can be read (every run that stored the
+/// path stored it with the view's type; otherwise every row reads the JSON fallback).
+pub(crate) struct ViewAttr {
+    pub attr: PromotedAttr,
+    pub stored_any: bool,
+    pub use_stored: bool,
+}
+
+/// The promoted columns of a spans view over `live_runs`: the configured list first, then
+/// attributes that only live runs promoted (typed as the newest run that promoted them). Shared by
+/// the DuckDB view SQL below and the embedded SQL `kura_spans` table (`sql_views.rs`).
+pub(crate) async fn view_attrs(io: &RunIo, live_runs: &[RunRef], configured: &PromotedAttrs) -> Result<Vec<ViewAttr>> {
     // One `cols` sidecar per live run (RAM-cached after the first query that read it), newest
     // commit first so an attribute no one configured takes the newest run's type.
     let futs: Vec<_> = runs_by_commit_order(live_runs).into_iter().rev().map(|r| load_cols(io, r)).collect();
@@ -123,17 +126,35 @@ pub(crate) async fn spans_select(
             attrs.push(a.clone());
         }
     }
+    Ok(attrs
+        .into_iter()
+        .map(|attr| {
+            let stored: Vec<PromotedType> = in_runs.iter().filter(|b| b.path == attr.path).map(|b| b.ty).collect();
+            let use_stored = !stored.is_empty() && stored.iter().all(|&t| t == attr.ty);
+            ViewAttr { stored_any: !stored.is_empty(), use_stored, attr }
+        })
+        .collect())
+}
+
+/// The `SELECT` body of the spans view over `uris` (see `dedup::duckdb_spans_select_with`), adding one
+/// typed column per promoted attribute (see [`view_attrs`]).
+pub(crate) async fn spans_select(
+    io: &RunIo,
+    live_runs: &[RunRef],
+    configured: &PromotedAttrs,
+    uris: &[String],
+    repeats: bool,
+) -> Result<String> {
     let mut exclude = Vec::new();
     let mut extra = Vec::new();
-    for a in &attrs {
-        let col = a.column_name();
-        let fallback = json_fallback(&a.path, a.ty);
-        let stored: Vec<PromotedType> = in_runs.iter().filter(|b| b.path == a.path).map(|b| b.ty).collect();
-        if !stored.is_empty() {
+    for v in view_attrs(io, live_runs, configured).await? {
+        let col = v.attr.column_name();
+        let fallback = json_fallback(&v.attr.path, v.attr.ty);
+        if v.stored_any {
             // Stored columns are dropped from `*` either way; the view re-adds the column below.
             exclude.push(format!("\"{col}\""));
         }
-        if !stored.is_empty() && stored.iter().all(|&t| t == a.ty) {
+        if v.use_stored {
             extra.push(format!("COALESCE(\"{col}\", {fallback}) AS \"{col}\""));
         } else {
             extra.push(format!("{fallback} AS \"{col}\""));

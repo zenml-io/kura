@@ -32,15 +32,15 @@ fn err(e: impl std::fmt::Display) -> String {
 /// Fields of one list item that are never shortened: JSON keys, and the number of leading compact
 /// cells (the ids a caller needs to fetch the item).
 #[derive(Clone, Copy)]
-struct Keep<'a> {
-    fields: &'a [&'a str],
-    cells: usize,
+pub(crate) struct Keep<'a> {
+    pub fields: &'a [&'a str],
+    pub cells: usize,
 }
 
 /// `head + items[..k] + foot(k)` for the largest `k` that fits. An item too large on its own is
 /// shortened, never its `keep` fields: JSON strings and arrays are cut, compact cells are cut one
 /// by one so the row keeps every column. An error when even that does not fit.
-fn list_page(b: Budget, nonce: &str, head_text: &str, mut items: Vec<String>, keep: Keep, foot: &dyn Fn(usize) -> String) -> ToolResult {
+pub(crate) fn list_page(b: Budget, nonce: &str, head_text: &str, mut items: Vec<String>, keep: Keep, foot: &dyn Fn(usize) -> String) -> ToolResult {
     let sep = if b.format == Format::Json { "," } else { "" };
     let render = |items: &[String], k: usize| format!("{head_text}{}{}", items[..k].join(sep), foot(k));
     if let Some((_, text)) = fit_prefix(b.max_bytes, items.len(), |k| render(&items, k)) {
@@ -90,18 +90,18 @@ fn row(cells: &[String]) -> String {
     s
 }
 
-fn cols_line(nonce: &str, cols: &[&str]) -> String {
+pub(crate) fn cols_line(nonce: &str, cols: &[&str]) -> String {
     format!("#{nonce} cols {}\n", cols.join("\t"))
 }
 
-fn end_line(nonce: &str, what: &str, k: usize, next: &Option<String>) -> String {
+pub(crate) fn end_line(nonce: &str, what: &str, k: usize, next: &Option<String>) -> String {
     match next {
         Some(c) => format!("#{nonce} end {what}={k} next_cursor={c}\n"),
         None => format!("#{nonce} end {what}={k} complete\n"),
     }
 }
 
-fn nonce_for(v: &impl serde::Serialize) -> String {
+pub(crate) fn nonce_for(v: &impl serde::Serialize) -> String {
     let text = serde_json::to_string(v).unwrap_or_default();
     pick_nonce(|n| text.contains(n))
 }

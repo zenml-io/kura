@@ -94,6 +94,11 @@ struct Cli {
     /// bool, string), e.g. `retrieval.latency_ms:f64,customer.id:string`. Repeatable.
     #[arg(long = "promote-attr", env = "KURA_PROMOTE_ATTRS")]
     promote_attr: Vec<String>,
+    /// Memory ceiling per `POST /v1/sql` / `kura_sql` query in MiB (16..=65536, default 256). A query
+    /// that needs more fails with an error instead of growing the process. Only used by builds
+    /// with `--features sql`.
+    #[arg(long, env = "KURA_SQL_MEMORY_LIMIT_MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(16..=65_536))]
+    sql_memory_limit_mb: u64,
 }
 
 #[tokio::main]
@@ -148,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         query_timeout_secs: cli.query_timeout_secs,
         admin_token: cli.admin_token,
         promoted_attrs: PromotedAttrs::parse(&cli.promote_attr.join(","))?,
+        sql_memory_limit_mb: cli.sql_memory_limit_mb,
     };
 
     // Load and validate token flags / `--tokens-file` once before `Kura::open`: opening writes a

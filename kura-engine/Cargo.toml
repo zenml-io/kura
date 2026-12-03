@@ -23,6 +23,9 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
+# Opt-in embedded SQL (`--features sql`, issue #14). Pinned to 49.0.2: the last DataFusion line on
+# arrow/parquet 55 and object_store 0.12, so the `sql` build shares one copy of each with Kura.
+datafusion = { version = "=49.0.2", default-features = false, features = ["parquet", "unicode_expressions", "string_expressions", "regex_expressions", "datetime_expressions", "nested_expressions"], optional = true }
 flate2 = "1"
 fst = "0.4"
 futures = "0.3"
@@ -40,15 +43,26 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
+# Only for DataFusion's object store registry in the `sql` feature (already a transitive dependency).
+url = { version = "2", optional = true }
 zstd = "0.13"
 
 [features]
 # Exposes `kura_engine::fuzz_api` (thin, `#[doc(hidden)]` entry points over private parsers and
 # decoders) for the cargo-fuzz targets in `fuzz/`. Never enabled in normal builds.
 fuzzing = []
+# Embedded read-only SQL over the pinned live runs: `POST /v1/sql` and MCP `kura_sql` (issue #14).
+# Off by default; without it `POST /v1/sql` answers 501.
+sql = ["dep:datafusion", "dep:url"]
 
 [dev-dependencies]
 tempfile = "3"
+
+# The `sql` feature pulls in `parquet`'s default `simdutf8` string check. Unoptimised, its NEON
+# helpers are not inlined and checking long prompts made one debug test take over 10 minutes
+# instead of 47 s, so debug and test builds optimise this one crate.
+[profile.dev.package.simdutf8]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
