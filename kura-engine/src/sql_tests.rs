@@ -23,9 +23,9 @@ use crate::sql::SqlResponse;
 use crate::sql_http::SqlRequest;
 use crate::sql_store::{run_key, PinnedRunStore};
 
-const T0: i64 = 1_700_000_000_000;
+pub(crate) const T0: i64 = 1_700_000_000_000;
 
-fn span(trace: u128, id: u128, thread: &str, agent: &str, status: &str, start: i64, attrs: &str) -> Span {
+pub(crate) fn span(trace: u128, id: u128, thread: &str, agent: &str, status: &str, start: i64, attrs: &str) -> Span {
     Span {
         trace_id: TraceId(trace),
         span_id: SpanId(id),
@@ -53,7 +53,7 @@ fn span(trace: u128, id: u128, thread: &str, agent: &str, status: &str, start: i
     }
 }
 
-fn cfg(promote: &str) -> Config {
+pub(crate) fn cfg(promote: &str) -> Config {
     Config {
         auto_compact_wal_runs: 0,
         auto_compact_wal_rows: 0,
@@ -62,46 +62,46 @@ fn cfg(promote: &str) -> Config {
     }
 }
 
-async fn open_cfg(store: &Arc<dyn ObjectStore>, c: Config) -> Kura {
+pub(crate) async fn open_cfg(store: &Arc<dyn ObjectStore>, c: Config) -> Kura {
     Kura::open_with_store_and_clock(c, store.clone(), Arc::new(SystemClock)).await.unwrap()
 }
 
-async fn fresh() -> (Arc<dyn ObjectStore>, Kura) {
+pub(crate) async fn fresh() -> (Arc<dyn ObjectStore>, Kura) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let k = open_cfg(&store, cfg("")).await;
     (store, k)
 }
 
-async fn ingest(k: &Kura, spans: Vec<Span>) {
+pub(crate) async fn ingest(k: &Kura, spans: Vec<Span>) {
     k.ingest(SpanBatch { batch_id: None, spans }).await.unwrap();
 }
 
-async fn query(k: &Kura, sql: &str) -> SqlResponse {
+pub(crate) async fn query(k: &Kura, sql: &str) -> SqlResponse {
     k.sql(&SqlRequest { sql: sql.into(), limit: Some(1000), cursor: None }).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
-async fn query_err(k: &Kura, sql: &str) -> KuraError {
+pub(crate) async fn query_err(k: &Kura, sql: &str) -> KuraError {
     match k.sql(&SqlRequest { sql: sql.into(), limit: None, cursor: None }).await {
         Ok(r) => panic!("{sql} must fail, got {} rows", r.row_count),
         Err(e) => e,
     }
 }
 
-fn scalar(r: &SqlResponse) -> Value {
+pub(crate) fn scalar(r: &SqlResponse) -> Value {
     assert_eq!(r.rows.len(), 1, "{:?}", r.rows);
     r.rows[0][0].clone()
 }
 
-fn tid(n: u128) -> String {
+pub(crate) fn tid(n: u128) -> String {
     TraceId(n).to_ulid_string()
 }
 
-fn sid(n: u128) -> String {
+pub(crate) fn sid(n: u128) -> String {
     SpanId(n).to_ulid_string()
 }
 
 /// Three traces over two threads, ingested as two WAL runs.
-async fn seed(k: &Kura) {
+pub(crate) async fn seed(k: &Kura) {
     ingest(k, vec![
         span(1, 11, "th-a", "planner", "ok", T0, "{}"),
         span(1, 12, "th-a", "retriever", "error", T0 + 100, "{}"),
@@ -322,6 +322,13 @@ async fn only_one_read_only_select_is_accepted() {
         ("SELECT 1; DROP TABLE kura_spans", "exactly one"),
         ("", "empty"),
         (" ;  ", "empty"),
+        ("/* hello */", "empty"),
+        ("-- hello", "empty"),
+        ("/* a */ ; -- b", "empty"),
+        ("VALUES (1), (2)", "VALUES"),
+        ("SELECT 1 UNION ALL VALUES (2)", "VALUES"),
+        ("(VALUES (1))", "VALUES"),
+        ("TABLE kura_spans", "TABLE"),
         ("SELECT * FROM '/etc/passwd'", "file and URL"),
         ("SELECT * FROM 'runs/x.krun'", "file and URL"),
         ("SELECT * FROM read_parquet('/etc/passwd')", "table function"),
@@ -338,7 +345,7 @@ async fn only_one_read_only_select_is_accepted() {
     for sql in ["SELECT * FROM secret_table", "SELECT * FROM \"file:///etc/passwd\""] {
         assert!(matches!(query_err(&k, sql).await, KuraError::InvalidInput(_)), "{sql}");
     }
-    for sql in ["SELECT 1;", "WITH x AS (SELECT 1 AS a) SELECT a FROM x", "SELECT * FROM generate_series(1, 3)", "VALUES (1), (2)"] {
+    for sql in ["SELECT 1;", "WITH x AS (SELECT 1 AS a) SELECT a FROM x", "SELECT * FROM generate_series(1, 3)", "SELECT x FROM (VALUES (1), (2)) AS t(x)", "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2"] {
         query(&k, sql).await;
     }
     assert_eq!(scalar(&query(&k, "SELECT count(*) FROM kura_spans").await), json!(5), "rejected statements changed nothing");
@@ -435,7 +442,7 @@ async fn pinned_store_refuses_everything_but_snapshot_reads() {
     assert_eq!(listed, want);
 }
 
-async fn mcp_sql(k: &Kura, args: Value) -> (bool, String) {
+pub(crate) async fn mcp_sql(k: &Kura, args: Value) -> (bool, String) {
     let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kura_sql", "arguments": args}});
     let resp = handle_rpc_value(k, req).await.unwrap();
     let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();

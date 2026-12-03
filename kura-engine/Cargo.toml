@@ -25,7 +25,7 @@ clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 # Opt-in embedded SQL (`--features sql`, issue #14). Pinned to 49.0.2: the last DataFusion line on
 # arrow/parquet 55 and object_store 0.12, so the `sql` build shares one copy of each with Kura.
-datafusion = { version = "=49.0.2", default-features = false, features = ["parquet", "unicode_expressions", "string_expressions", "regex_expressions", "datetime_expressions", "nested_expressions"], optional = true }
+datafusion = { version = "=49.0.2", default-features = false, features = ["parquet", "unicode_expressions", "string_expressions", "regex_expressions", "datetime_expressions", "nested_expressions", "recursive_protection"], optional = true }
 flate2 = "1"
 fst = "0.4"
 futures = "0.3"

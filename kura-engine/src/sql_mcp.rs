@@ -5,17 +5,21 @@
 //! `next_cursor` that resumes right after that row. JSON pages carry `columns` and one array per
 //! row; compact pages are a tab-separated table whose cells are escaped (`mcp_budget::cell`) and
 //! whose NULLs are written `\N` (a literal `\N` string escapes to `\\N`), so only lines starting
-//! with the answer's marker are structure. The tool is registered only in `sql` builds, so an
+//! with the answer's marker are structure. A row is never shown with fewer cells than `columns`:
+//! when one row alone does not fit, its text cells are cut (each cut marked with the answer's
+//! marker), and when even that does not fit the answer is an error naming the ways out. When the
+//! next offset would pass the SQL paging cap, the page has no cursor but says so (`notice`, or a
+//! `paging_capped` end line). The tool is registered only in `sql` builds, so an
 //! agent talking to a default build never sees a tool it cannot use.
 
 use serde_json::{json, Value};
 
 use crate::engine::Kura;
-use crate::mcp_budget::{cell, compact_banner, Budget, Format};
+use crate::mcp_budget::{cell, compact_banner, head, Budget, Format};
 use crate::mcp_hints::parse_args;
 use crate::mcp_lists::{cols_line, end_line, list_page, nonce_for, Keep};
 use crate::mcp_spans::{json_foot, json_head};
-use crate::sql::sql_cursor;
+use crate::sql::{page_cursor, PAGING_CAP_NOTICE};
 use crate::sql_http::SqlRequest;
 
 /// `kura_sql` tool definition.
@@ -50,14 +54,35 @@ fn compact_row(r: &[Value]) -> String {
     format!("{}\n", cells.join("\t"))
 }
 
+/// JSON row `r` within `room` bytes with every cell kept: text cells are cut to shorter and shorter
+/// heads, each ending in a marked notice. `None` when even empty heads do not fit.
+fn fit_json_row(r: &[Value], room: usize, nonce: &str) -> Option<String> {
+    [4096, 1024, 256, 64, 16, 0].into_iter().find_map(|max| {
+        let cut: Vec<Value> = r
+            .iter()
+            .map(|v| match v {
+                Value::String(s) if s.len() > max.max(format!("[#{nonce} omitted {} bytes]", s.len()).len()) => {
+                    let h = head(s, max);
+                    Value::String(format!("{h}[#{nonce} omitted {} bytes]", s.len() - h.len()))
+                }
+                other => other.clone(),
+            })
+            .collect();
+        let text = Value::Array(cut).to_string();
+        (text.len() <= room).then_some(text)
+    })
+}
+
 /// `kura_sql` within the budget.
 pub(crate) async fn tool(engine: &Kura, args: Value, b: Budget) -> Result<String, String> {
     let req: SqlRequest = parse_args("kura_sql", args)?;
     let resp = engine.sql_with_cap(&req, b.max_bytes, true).await.map_err(|e| e.to_string())?;
     let nonce = nonce_for(&resp);
     let next = |k: usize| -> Option<String> {
-        if k < resp.rows.len() { sql_cursor(&req.sql, resp.row_offset + k).ok() } else { resp.next_cursor.clone() }
+        if k < resp.rows.len() { page_cursor(&req.sql, resp.row_offset + k) } else { resp.next_cursor.clone() }
     };
+    // More rows exist, but the next offset is past the paging cap, so there is no cursor.
+    let capped = |k: usize| (k < resp.rows.len() || resp.has_more) && next(k).is_none();
     let head_text = match b.format {
         Format::Json => json_head(
             json!({"columns": resp.columns, "row_offset": resp.row_offset, "manifest_generation": resp.manifest_generation, "marker_nonce": nonce}),
@@ -76,7 +101,7 @@ pub(crate) async fn tool(engine: &Kura, args: Value, b: Budget) -> Result<String
             )
         }
     };
-    let items: Vec<String> = resp
+    let mut items: Vec<String> = resp
         .rows
         .iter()
         .map(|r| match b.format {
@@ -87,9 +112,26 @@ pub(crate) async fn tool(engine: &Kura, args: Value, b: Budget) -> Result<String
     let foot = |k: usize| match b.format {
         Format::Json => {
             let n = next(k);
-            json_foot(json!({"row_count": k, "has_more": n.is_some(), "next_cursor": n}))
+            let mut foot = json!({"row_count": k, "has_more": n.is_some() || capped(k), "next_cursor": n});
+            if capped(k) {
+                foot["notice"] = json!(PAGING_CAP_NOTICE);
+            }
+            json_foot(foot)
         }
+        Format::Compact if capped(k) => format!("#{nonce} end rows={k} paging_capped (no next_cursor: {PAGING_CAP_NOTICE})\n"),
         Format::Compact => end_line(&nonce, "rows", k, &next(k)),
     };
+    if b.format == Format::Json && !items.is_empty() {
+        let room = b.max_bytes.saturating_sub(head_text.len() + foot(1).len());
+        if items[0].len() > room {
+            items[0] = fit_json_row(&resp.rows[0], room, &nonce).ok_or_else(|| {
+                format!(
+                    "max_bytes {} is too small to show one row of {} columns, even with every text cell cut; use format \"compact\", select fewer columns, or raise max_bytes",
+                    b.max_bytes,
+                    resp.columns.len()
+                )
+            })?;
+        }
+    }
     list_page(b, &nonce, &head_text, items, Keep { fields: &[], cells: 0 }, &foot)
 }

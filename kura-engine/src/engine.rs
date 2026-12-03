@@ -798,6 +798,19 @@ impl Kura {
         self.run_guarded_query_cancellable(|_| fut).await
     }
 
+    /// One `--max-concurrent-queries` slot, or `429 Too Many Requests` when all are taken. Held
+    /// for as long as the returned permit lives (the SQL path keeps it inside its worker task, so a
+    /// query still winding down after its caller timed out keeps counting).
+    pub(crate) fn try_query_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.query_sem.clone().try_acquire_owned().map_err(|_| {
+            self.metrics.query_rejected_429.fetch_add(1, Ordering::Relaxed);
+            let max_q = self.cfg.max_concurrent_queries.clamp(1, 1_024);
+            KuraError::RateLimited(format!(
+                "concurrent query limit ({max_q}) reached; retry shortly or route analytics to a --read-only replica"
+            ))
+        })
+    }
+
     /// Like `run_guarded_query`, but supplies an `Arc<AtomicBool>` cancellation flag that is
     /// flipped to `true` immediately if the query times out or the caller disconnects.
     async fn run_guarded_query_cancellable<T, F, Make>(&self, make_fut: Make) -> Result<T>
@@ -812,18 +825,7 @@ impl Kura {
             }
         }
 
-        let max_q = self.cfg.max_concurrent_queries.clamp(1, 1_024);
-        let _permit = match self.query_sem.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                self.metrics
-                    .query_rejected_429
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(KuraError::RateLimited(format!(
-                    "concurrent query limit ({max_q}) reached; retry shortly or route analytics to a --read-only replica"
-                )));
-            }
-        };
+        let _permit = self.try_query_permit()?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(cancelled.clone());
         let timeout_secs = self.cfg.query_timeout_secs.clamp(1, 3_600);
@@ -2085,13 +2087,17 @@ impl Kura {
                  -- CREATE OR REPLACE VIEW \"{annotations_view}\" AS SELECT * FROM read_parquet('{ann_url}');\n"
             )
         };
+        // Per-trace and per-thread "first span" columns take the span with the smallest
+        // `(start_time_ms, span_id)`: a total order, so tied start times and traces that span
+        // several threads always pick the same row, here and in `sql_views.rs` (`first_value(...
+        // ORDER BY start_time_ms, span_id)`).
         let derived_views = format!(
             "\nCREATE OR REPLACE VIEW \"{traces_view}\" AS\n\
              SELECT\n\
                trace_id,\n\
-               any_value(thread_id) AS thread_id,\n\
-               arg_min(agent, start_time_ms) AS root_agent,\n\
-               arg_min(status, start_time_ms) AS root_status,\n\
+               arg_min(thread_id, (start_time_ms, span_id)) AS thread_id,\n\
+               arg_min(agent, (start_time_ms, span_id)) AS root_agent,\n\
+               arg_min(status, (start_time_ms, span_id)) AS root_status,\n\
                min(start_time_ms) AS start_time_ms,\n\
                max(end_time_ms) AS end_time_ms,\n\
                max(end_time_ms) - min(start_time_ms) AS duration_ms,\n\
@@ -2107,7 +2113,7 @@ impl Kura {
              CREATE OR REPLACE VIEW \"{threads_view}\" AS\n\
              SELECT\n\
                thread_id,\n\
-               arg_min(agent, start_time_ms) AS agent,\n\
+               arg_min(agent, (start_time_ms, span_id)) AS agent,\n\
                count(DISTINCT trace_id) AS trace_count,\n\
                count(*) AS span_count,\n\
                min(start_time_ms) AS first_start_ms,\n\

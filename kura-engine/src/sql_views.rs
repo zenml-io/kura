@@ -11,18 +11,26 @@
 //!   same lookup that promotion uses (`kura_attr_*` functions below).
 //! - `kura_traces` / `kura_threads`: rollups over `kura_spans` with the same columns as the
 //!   DuckDB view SQL (`arg_min` becomes `first_value(... ORDER BY ...)`).
-//! - `kura_annotations`: the snapshot's effective (latest-wins) annotations, built in memory from
-//!   its own `annotation_runs`, with the exact schema of `/v1/annotations.parquet`.
+//! - `kura_annotations`: the snapshot's effective (latest-wins) annotations, with the exact schema
+//!   of `/v1/annotations.parquet`. Nothing is loaded until a query actually scans the table, and
+//!   the table then records that it was read ([`SqlSession::annotations_read`]), so `sql.rs` can
+//!   check before answering that no annotation delete committed while the query ran.
 //!
 //! The session is closed by construction: DuckDB parser dialect, no `information_schema`, no
 //! URL tables, an object store registry that knows only the pinned store, a bounded memory pool
 //! and no spill directory (a query that needs more memory fails instead of growing the process).
+//! The functions that build large values from small inputs (`repeat`, `lpad`, `range`, ...) are
+//! replaced by capped wrappers (`sql_limits.rs`), because the memory pool never sees their output.
 
 use std::any::Any;
+use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray};
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Float64Builder, Int64Array, Int64Builder, LargeStringArray, StringArray, StringBuilder,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -33,36 +41,45 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::logical_expr::{create_udf, ColumnarValue, Expr, ScalarUDF, Volatility};
+use datafusion::logical_expr::{create_udf, when, ColumnarValue, Expr, ScalarUDF, Volatility};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{project_schema, ExecutionPlan};
-use datafusion::prelude::{coalesce, lit, SessionConfig, SessionContext};
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection};
+use datafusion::prelude::{lit, SessionConfig, SessionContext};
+use parquet::arrow::arrow_reader::RowSelection;
 use serde_json::Value;
 
-use crate::catalog::{effective_annotations, encode_annotations_parquet, load_all_annotations, Manifest};
+use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
 use crate::dedup::{live_intervals, superseded};
-use crate::model::{KuraError, Result};
+use crate::model::{Annotation, KuraError, Result};
 use crate::promoted_attrs::{lookup, PromotedType};
 use crate::promoted_view::view_attrs;
 use crate::run::{load_routes, RunRef};
 use crate::span_parquet::span_arrow_schema;
 use crate::sql::SqlEnv;
 use crate::sql_store::{run_key, PinnedRegistry, PinnedRunStore, STORE_URL};
+use crate::store::RunIo;
 
 fn df_internal(e: impl std::fmt::Display) -> KuraError {
     KuraError::Internal(format!("SQL session: {e}"))
 }
 
+/// A query's session and what it learned while planning.
+pub(crate) struct SqlSession {
+    pub ctx: SessionContext,
+    /// Set once a plan scans `kura_annotations`.
+    pub annotations_read: Arc<AtomicBool>,
+}
+
 /// A fresh, closed session over `snap` (see the module docs).
-pub(crate) async fn session(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<SessionContext> {
+pub(crate) async fn session(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<SqlSession> {
     let store = Arc::new(PinnedRunStore::new(env.io.clone(), env.catalog.clone(), snap.clone()));
     let limit_bytes = usize::try_from(env.memory_mb.clamp(16, 65_536) * 1024 * 1024).unwrap_or(usize::MAX);
     let top = NonZeroUsize::new(3).unwrap_or(NonZeroUsize::MIN);
@@ -77,6 +94,7 @@ pub(crate) async fn session(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<Sessio
     config.options_mut().sql_parser.dialect = "duckdb".into();
     let state = SessionStateBuilder::new().with_config(config).with_runtime_env(runtime).with_default_features().build();
     let ctx = SessionContext::new_with_state(state);
+    crate::sql_limits::register_bounded(&ctx, limit_bytes).map_err(df_internal)?;
     for ty in [PromotedType::F64, PromotedType::I64, PromotedType::Bool, PromotedType::String] {
         ctx.register_udf(attr_udf(ty));
     }
@@ -85,8 +103,10 @@ pub(crate) async fn session(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<Sessio
         let view = ctx.sql(sql).await.map_err(df_internal)?.into_view();
         ctx.register_table(name, view).map_err(df_internal)?;
     }
-    ctx.register_table("kura_annotations", annotations_table(env, snap).await?).map_err(df_internal)?;
-    Ok(ctx)
+    let annotations_read = Arc::new(AtomicBool::new(false));
+    let annotations = AnnotationsTable { io: env.io.clone(), snap: snap.clone(), read: annotations_read.clone() };
+    ctx.register_table("kura_annotations", Arc::new(annotations)).map_err(df_internal)?;
+    Ok(SqlSession { ctx, annotations_read })
 }
 
 /// Same columns as the DuckDB `kura_traces` view; ties on `start_time_ms` break by `span_id`.
@@ -191,7 +211,13 @@ async fn register_spans(env: &SqlEnv, snap: &Arc<Manifest>, ctx: &SessionContext
         let name = a.attr.column_name();
         let json = Expr::Column(Column::from_name("attributes_json"));
         let fallback = attr_udf(a.attr.ty).call(vec![json, lit(a.attr.path.clone())]);
-        let e = if a.use_stored { coalesce(vec![Expr::Column(Column::from_name(&name)), fallback]) } else { fallback };
+        // CASE, not COALESCE: a row whose stored column is set never parses its JSON.
+        let e = if a.use_stored {
+            let stored = Expr::Column(Column::from_name(&name));
+            when(stored.clone().is_not_null(), stored).otherwise(fallback).map_err(df_internal)?
+        } else {
+            fallback
+        };
         exprs.push(e.alias(name));
     }
     let view = df.select(exprs).map_err(df_internal)?.into_view();
@@ -199,12 +225,13 @@ async fn register_spans(env: &SqlEnv, snap: &Arc<Manifest>, ctx: &SessionContext
     Ok(())
 }
 
-/// One `PartitionedFile` per live run, oldest commit first, with an access plan that skips the
-/// run's losing copies when it holds any.
+/// One `PartitionedFile` per live, unrevoked run (the same runs `PinnedRunStore::new` allows),
+/// oldest commit first, with an access plan that skips the run's losing copies when it holds any.
 async fn run_files(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<Vec<PartitionedFile>> {
     let dd = superseded(&env.io, snap).await?;
+    let revoked: std::collections::HashSet<&str> = snap.revoked_run_ids.iter().map(String::as_str).collect();
     let mut files = Vec::with_capacity(snap.live_runs.len());
-    for r in crate::dedup::runs_by_commit_order(&snap.live_runs) {
+    for r in crate::dedup::runs_by_commit_order(&snap.live_runs).into_iter().filter(|r| !revoked.contains(r.id.as_str())) {
         let file = PartitionedFile::new(run_key(&r.id), r.parquet_http_len());
         files.push(match dd.mask(r) {
             Some(mask) if !mask.is_empty() => file.with_extensions(Arc::new(access_plan(env, r, mask).await?)),
@@ -272,19 +299,84 @@ impl TableProvider for SpanRuns {
     }
 }
 
-/// `kura_annotations`: the snapshot's effective annotations, decoded from the same Parquet
-/// encoder `/v1/annotations.parquet` uses so the schema is identical.
-async fn annotations_table(env: &SqlEnv, snap: &Arc<Manifest>) -> Result<Arc<dyn TableProvider>> {
-    let raw = load_all_annotations(&env.io, snap).await?;
-    let batches = tokio::task::spawn_blocking(move || -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let bytes = bytes::Bytes::from(encode_annotations_parquet(&effective_annotations(&raw), 1)?);
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(df_internal)?;
-        let schema = reader.schema().clone();
-        let batches = reader.build().map_err(df_internal)?.collect::<std::result::Result<Vec<_>, _>>().map_err(df_internal)?;
-        Ok((schema, batches))
-    })
-    .await
-    .map_err(|e| KuraError::Internal(format!("annotations join: {e}")))??;
-    let (schema, batches) = batches;
-    Ok(Arc::new(MemTable::try_new(schema, vec![batches]).map_err(df_internal)?))
+/// Schema of `kura_annotations`, identical to `/v1/annotations.parquet`
+/// (`catalog::encode_annotations_parquet`; `sql_tests.rs` checks they match).
+fn annotations_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("trace_id", DataType::Utf8, true),
+        Field::new("span_id", DataType::Utf8, true),
+        Field::new("thread_id", DataType::Utf8, true),
+        Field::new("key", DataType::Utf8, false),
+        Field::new("score", DataType::Float64, true),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("comment", DataType::Utf8, true),
+        Field::new("source", DataType::Utf8, false),
+        Field::new("created_at_ms", DataType::Int64, false),
+    ]))
+}
+
+/// `anns` as one Arrow batch with [`annotations_schema`].
+fn annotations_batch(anns: &[Annotation]) -> DfResult<RecordBatch> {
+    let n = anns.len();
+    let text = |f: &dyn Fn(&Annotation) -> Option<&str>| -> ArrayRef {
+        let mut b = StringBuilder::with_capacity(n, n * 16);
+        anns.iter().for_each(|a| b.append_option(f(a)));
+        Arc::new(b.finish())
+    };
+    let mut score = Float64Builder::with_capacity(n);
+    let mut created = Int64Builder::with_capacity(n);
+    for a in anns {
+        score.append_option(a.score);
+        created.append_value(a.created_at_ms);
+    }
+    let cols: Vec<ArrayRef> = vec![
+        text(&|a| Some(a.id.as_str())),
+        text(&|a| a.trace_id.as_deref()),
+        text(&|a| a.span_id.as_deref()),
+        text(&|a| a.thread_id.as_deref()),
+        text(&|a| Some(a.key.as_str())),
+        Arc::new(score.finish()),
+        text(&|a| a.label.as_deref()),
+        text(&|a| a.comment.as_deref()),
+        text(&|a| Some(a.source.as_str())),
+        Arc::new(created.finish()),
+    ];
+    Ok(RecordBatch::try_new(annotations_schema(), cols)?)
+}
+
+/// `kura_annotations`: the snapshot's effective annotations, read from its own `annotation_runs`
+/// only when a plan scans the table.
+struct AnnotationsTable {
+    io: Arc<RunIo>,
+    snap: Arc<Manifest>,
+    read: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for AnnotationsTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AnnotationsTable(generation {})", self.snap.generation)
+    }
+}
+
+#[async_trait]
+impl TableProvider for AnnotationsTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn schema(&self) -> SchemaRef {
+        annotations_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(&self, _state: &dyn Session, projection: Option<&Vec<usize>>, _filters: &[Expr], _limit: Option<usize>) -> DfResult<Arc<dyn ExecutionPlan>> {
+        self.read.store(true, Ordering::SeqCst);
+        let raw = load_all_annotations(&self.io, &self.snap).await.map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let batch = annotations_batch(&effective_annotations(&raw))?;
+        Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], annotations_schema(), projection.cloned())?)
+    }
 }

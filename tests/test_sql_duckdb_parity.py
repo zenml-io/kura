@@ -119,6 +119,25 @@ def batch(spans: list[dict[str, Any]]) -> dict[str, Any]:
     return {"spans": spans}
 
 
+def tie_spans() -> list[dict[str, Any]]:
+    """Spans whose "first span" is decided only by `span_id`: trace 30's first two spans start at the
+    same millisecond in different threads, and threads `th-tie` gets two traces whose first spans
+    tie too. The larger span id is sent first, so insertion order would pick the wrong one."""
+    def at(trace: int, span: int, start: int, thread: str, agent: str, status: str) -> dict[str, Any]:
+        s = make_span(trace, 0, {})
+        s.update(span_id=ulid(9_000_000 + span), parent_span_id=None, start_time_ms=start, end_time_ms=start + 5,
+                 thread_id=thread, agent=agent, status=status)
+        return s
+    t0 = BASE_MS + 900_000
+    return [
+        at(30, 9, t0, "th-z", "writer", "error"),
+        at(30, 1, t0, "th-y", "critic", "ok"),
+        at(30, 5, t0 + 1, "th-x", "planner", "ok"),
+        at(31, 8, t0 + 50, "th-tie", "late-id", "ok"),
+        at(32, 2, t0 + 50, "th-tie", "early-id", "ok"),
+    ]
+
+
 def build_store(data_dir: str) -> tuple[str, str]:
     """Write the dataset across three server starts; return (victim trace id, annotated trace id)."""
     victim = ulid(10_000 + 3)
@@ -145,6 +164,7 @@ def build_store(data_dir: str) -> tuple[str, str]:
         post(url, "/v1/annotations", [{"thread_id": "th-1", "key": "frustrated", "label": "yes", "source": "judge"},
                                       {"trace_id": victim, "key": "helpfulness", "score": 0.1, "source": "judge"}])
         post(url, "/v1/admin/delete", {"trace_id": victim})
+        post(url, "/v1/ingest", batch(tie_spans()))
     return victim, ulid(10_000 + 5)
 
 
@@ -229,8 +249,15 @@ def test_sql_endpoint_matches_duckdb_on_the_same_live_runs() -> None:
             con = duckdb_conn(url, Path(tmp))
             for sql in QUERIES:
                 assert_parity(url, con, sql)
-            # Span dedup: 72 + 40 + 8 stored originals minus the erased trace's 6; re-sent copies count once.
-            assert kura_sql(url, "SELECT count(*) FROM kura_spans")[1] == [[114]]
+            # Span dedup: 72 + 40 + 8 stored originals minus the erased trace's 6, plus the 5 tie spans;
+            # re-sent copies count once.
+            assert kura_sql(url, "SELECT count(*) FROM kura_spans")[1] == [[119]]
+            # Ties on start_time_ms (and a trace across threads) break by span_id in both engines.
+            ties = assert_parity(url, con, "SELECT trace_id, thread_id, root_agent, root_status FROM kura_traces "
+                                 f"WHERE trace_id IN ('{ulid(10_030)}', '{ulid(10_031)}', '{ulid(10_032)}') ORDER BY trace_id")
+            assert ties == [[ulid(10_030), "th-y", "critic", "ok"], [ulid(10_031), "th-tie", "late-id", "ok"],
+                            [ulid(10_032), "th-tie", "early-id", "ok"]]
+            assert assert_parity(url, con, "SELECT agent, trace_count FROM kura_threads WHERE thread_id = 'th-tie'") == [["early-id", 2]]
             resent = assert_parity(url, con, "SELECT completion FROM kura_spans WHERE completion LIKE 're-sent %' ORDER BY completion")
             assert len(resent) == 9  # 4 traces x 3 spans re-sent, minus the erased trace's 3
             # Latest-wins annotations.
@@ -243,4 +270,4 @@ def test_sql_endpoint_matches_duckdb_on_the_same_live_runs() -> None:
             for bad in ["DROP TABLE kura_spans", f"SELECT * FROM '{data_dir}/CURRENT'", "SELECT 1; SELECT 2"]:
                 resp = httpx.post(f"{url}/v1/sql", json={"sql": bad}, headers={"Authorization": f"Bearer {READ}"}, timeout=30)
                 assert resp.status_code == 400, (bad, resp.text)
-            assert kura_sql(url, "SELECT count(*) FROM kura_spans")[1] == [[114]]
+            assert kura_sql(url, "SELECT count(*) FROM kura_spans")[1] == [[119]]

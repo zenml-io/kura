@@ -328,7 +328,7 @@ Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the de
 
 **Functions.** DataFusion's built-in scalar, aggregate and window functions, plus `kura_attr_f64`, `kura_attr_i64`, `kura_attr_bool`, `kura_attr_str` `(attributes_json, 'path')`, which read one attribute with the `attr.<path>` key rules. Table functions: `generate_series`, `range`, `unnest`.
 
-**Errors.** `400` for anything but one read-only query, parse and planning errors, a query over `--sql-memory-limit-mb`, a single row over the 8 MiB cap, a cursor sent with different SQL, or a cursor past 100,000 rows. `429` / `504` from `--max-concurrent-queries` / `--query-timeout-secs`. `503` when a storage read fails (including a run erased by a GDPR delete while the query ran; retry).
+**Errors.** `400` for anything but one read-only query, parse and planning errors, a query over `--sql-memory-limit-mb`, a single row over the 8 MiB cap, a cursor sent with different SQL, a cursor past 100,000 rows, a query over the size limits (4,096 tokens, 256 chained operators, 128 `UNION` branches), or a value-building function (`repeat`, `lpad`, `rpad`, `array_repeat`, `array_resize`, list `range` / `generate_series`) over its cap (1 MiB or 10,000 elements per value, `--sql-memory-limit-mb / 16` per batch, 16 calls per query). `503` when a GDPR delete committed during the query and erased something it read (retry). `429` / `504` from `--max-concurrent-queries` / `--query-timeout-secs`. `503` when a storage read fails (including a run erased by a GDPR delete while the query ran; retry).
 
 ## Parquet span schema
 

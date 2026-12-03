@@ -47,6 +47,11 @@ use crate::model::{KuraError, Result};
 
 /// Most threads (and DataFusion partitions) all SQL queries together may use.
 const MAX_SQL_THREADS: usize = 8;
+/// Stack of each `kura-sql` thread. Checking, planning and evaluating a query walk its syntax tree
+/// recursively; `sql_guard.rs` caps how deep that tree can be, and this leaves a wide margin above
+/// what the deepest accepted query needs (a 2 MiB default stack was what overflowed before the
+/// caps). Only the pages a thread touches are ever committed.
+const SQL_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Worker threads of the SQL runtime; also each query's DataFusion `target_partitions`.
 pub(crate) fn sql_threads() -> usize {
@@ -54,7 +59,12 @@ pub(crate) fn sql_threads() -> usize {
 }
 
 static SQL_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread().worker_threads(sql_threads()).thread_name("kura-sql").enable_all().build()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(sql_threads())
+        .thread_name("kura-sql")
+        .thread_stack_size(SQL_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
 });
 
 /// Aborts the task when the waiting request is dropped.
@@ -68,7 +78,8 @@ impl<T> Drop for AbortOnDrop<T> {
 
 /// Run the future `make` builds on the SQL runtime and wait for it. `make` receives the cancel
 /// flag that trips when this call is dropped (timeout or client disconnect); the task is also
-/// aborted then.
+/// aborted then. Whatever the future owns (such as the query's concurrency permit) is dropped
+/// only when the task itself ends, not when this call returns early.
 pub(crate) async fn run_on_sql_runtime<T, F, Fut>(make: F) -> Result<T>
 where
     F: FnOnce(Arc<AtomicBool>) -> Fut,
@@ -94,7 +105,8 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    fn passed(&self) -> bool {
+    /// The deadline is past or the query was cancelled.
+    pub(crate) fn passed(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.at
     }
 }

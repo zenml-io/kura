@@ -64,6 +64,8 @@ mod sql_cancel;
 mod sql_guard;
 mod sql_http;
 #[cfg(feature = "sql")]
+mod sql_limits;
+#[cfg(feature = "sql")]
 mod sql_mcp;
 #[cfg(feature = "sql")]
 mod sql_store;
@@ -83,6 +85,8 @@ mod wire;
 mod auth_tests;
 #[cfg(all(test, feature = "sql"))]
 mod sql_tests;
+#[cfg(all(test, feature = "sql"))]
+mod sql_limits_tests;
 #[cfg(test)]
 mod auth_runtime_tests;
 #[cfg(test)]

@@ -617,12 +617,14 @@ Tables:
 - `kura_traces`, `kura_threads`: the same rollup columns as the DuckDB views.
 - `kura_annotations`: the effective (latest-wins) scores and labels, with the columns of `/v1/annotations.parquet`.
 
-Every table of one query reads the same snapshot (`manifest_generation` in the answer). Rows removed by `POST /v1/admin/delete` never appear, even while the old run files wait for deletion.
+Every table of one query reads the same snapshot (`manifest_generation` in the answer). Rows removed by `POST /v1/admin/delete` never appear, even while the old run files wait for deletion. If a delete commits while a query runs and touches what the query read, the query answers `503` instead of returning erased rows; send it again.
 
 Rules and limits:
 
-- **One read-only `SELECT`.** `INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `COPY`, `SET`, `SHOW`, `EXPLAIN`, `SELECT ... INTO`, file paths (`FROM '/path'`), `read_parquet(...)` and a second `;`-separated statement are rejected with `400`. `generate_series`, `range` and `unnest` are the only table functions.
-- **Pages.** `limit` is 1 to 1000 rows (default 100). When more rows exist, the answer has `"has_more": true` and a `next_cursor`; send the same `sql` with `"cursor": "<next_cursor>"` for the next page. Each page runs the query again on the newest snapshot, so add an `ORDER BY` that sorts every row uniquely if pages must not overlap. Cursors stop after 100,000 rows. A page also ends early (with `"truncated": true`) when its rows reach 8 MiB of JSON; a single row larger than that is a `400` (select `substr(prompt, 1, 2000)` instead of `prompt`).
+- **One read-only `SELECT`.** `INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `COPY`, `SET`, `SHOW`, `EXPLAIN`, `SELECT ... INTO`, a bare `VALUES (...)` or `TABLE t`, file paths (`FROM '/path'`), `read_parquet(...)` and a second `;`-separated statement are rejected with `400`. `WITH ... SELECT` and `UNION` / `INTERSECT` / `EXCEPT` of `SELECT`s are fine. `generate_series`, `range` and `unnest` are the only table functions.
+- **Size.** At most 64 KiB and 4,096 tokens of SQL, at most 256 operators chained into one another (`a + b + c` is 2; use `IN (...)` instead of a long `OR` chain), and at most 128 `SELECT`s in one `UNION` chain.
+- **Value-building functions.** `repeat`, `lpad`, `rpad`, `array_repeat`, `array_resize` and the list-returning `range(...)` / `generate_series(...)` in a `SELECT` list may build at most 1 MiB (lists: 10,000 elements) per value, at most `--sql-memory-limit-mb / 16` bytes per batch of rows, and a query may call them at most 16 times, because the memory limit cannot see what they build. The `generate_series(...)` table function in `FROM` streams rows and has no such cap.
+- **Pages.** `limit` is 1 to 1000 rows (default 100). When more rows exist, the answer has `"has_more": true` and a `next_cursor`; send the same `sql` with `"cursor": "<next_cursor>"` for the next page. Each page runs the query again on the newest snapshot, so add an `ORDER BY` that sorts every row uniquely if pages must not overlap. Cursors stop after 100,000 rows: a page whose next offset would pass that has `"has_more": true`, no `next_cursor`, and a `notice` (add a `WHERE` on the `ORDER BY` key to read further). A page also ends early (with `"truncated": true`) when the whole answer would pass 8 MiB of JSON; a single row larger than that is a `400` (select `substr(prompt, 1, 2000)` instead of `prompt`).
 - **Values.** Numbers and booleans are JSON numbers and booleans, text is a string, NULL is `null`, non-finite floats are `"NaN"`, `"inf"`, `"-inf"`, and other types (timestamps, decimals, lists) are their text form.
 - **Guards.** The usual `--max-concurrent-queries` (`429`) and `--query-timeout-secs` (`504`) apply; a timed-out query stops running. Each query may use `--sql-memory-limit-mb` of memory (default 256); a query that needs more fails with `400` and a hint instead of growing the process. SQL runs on its own pool of at most 8 threads.
 
@@ -630,7 +632,7 @@ Rules and limits:
 
 | DuckDB | In `POST /v1/sql` |
 |---|---|
-| `arg_min(agent, start_time_ms)`, `any_value(x)` | `first_value(agent ORDER BY start_time_ms)` |
+| `arg_min(agent, (start_time_ms, span_id))`, `any_value(x)` | `first_value(agent ORDER BY start_time_ms, span_id)` |
 | `... QUALIFY row_number() OVER (...) = 1` | filter the window function in a subquery: `SELECT * FROM (SELECT ..., row_number() OVER (...) AS rn FROM kura_spans) WHERE rn = 1` |
 | `json_extract_string(attributes_json, '$.customer.tier')` | `kura_attr_str(attributes_json, 'customer.tier')` (also `kura_attr_f64`, `kura_attr_i64`, `kura_attr_bool`; same key rules as `attr.<path>` search) |
 | `epoch_ms(start_time_ms)` | `to_timestamp_millis(start_time_ms)` |
