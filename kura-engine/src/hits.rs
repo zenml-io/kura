@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
@@ -29,6 +30,31 @@ const TEXT_COLS: [usize; 3] = [18, 19, 20];
 const MULTI_PAGE_OFFSET_INDEX_BYTES: i32 = 48;
 const MAX_COALESCED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GAP_BYTES: u64 = 64 * 1024;
+const MAX_CONCURRENT_WINDOW_FETCHES: usize = 8;
+const MAX_CONCURRENT_RG_DECODES: usize = 8;
+
+fn decode_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, MAX_CONCURRENT_RG_DECODES)
+}
+
+async fn fetch_window_chunk(
+    io: &RunIo,
+    run: &RunRef,
+    chunk: &[(u64, u64, Vec<RowGroupRange>)],
+) -> Result<Vec<Bytes>> {
+    let fetches = chunk.iter().map(|(win_start, win_end, _)| async move {
+        let abs_off = run
+            .parquet
+            .offset
+            .checked_add(*win_start)
+            .ok_or_else(|| KuraError::CorruptData("parquet window offset overflow".into()))?;
+        io.get_range_cached(&run.object_key, abs_off, win_end - win_start).await
+    });
+    futures::future::try_join_all(fetches).await
+}
 
 /// True when any wide text column of the given row groups spans several data pages.
 fn has_multi_page_text(md: &ParquetMetaData, rgs: &[&RowGroupRange]) -> bool {
@@ -83,7 +109,7 @@ pub(crate) async fn read_hit_spans(
     let want_page_index = has_multi_page_text(&footer_md, &rgs);
 
     // Coalesce adjacent row groups into fetch windows.
-    let mut windows: Vec<(u64, u64, Vec<&RowGroupRange>)> = Vec::new();
+    let mut windows: Vec<(u64, u64, Vec<RowGroupRange>)> = Vec::new();
     for &rg in &rgs {
         let rg_start = rg.byte_offset;
         let rg_end = rg.byte_offset.checked_add(rg.byte_len).ok_or_else(|| {
@@ -94,27 +120,22 @@ pub(crate) async fn read_hit_spans(
             let new_len = rg_end.saturating_sub(last.0);
             if rg_start >= last.1 && gap <= MAX_GAP_BYTES && new_len <= MAX_COALESCED_BYTES {
                 last.1 = rg_end;
-                last.2.push(rg);
+                last.2.push(rg.clone());
                 continue;
             }
         }
-        windows.push((rg_start, rg_end, vec![rg]));
+        windows.push((rg_start, rg_end, vec![rg.clone()]));
     }
 
-    let fetch_windows = async {
-        let fetches = windows.iter().map(|(win_start, win_end, _)| async move {
-            let abs_off = run.parquet.offset.checked_add(*win_start).ok_or_else(|| {
-                KuraError::CorruptData("parquet window offset overflow".into())
-            })?;
-            io.get_range_cached(&run.object_key, abs_off, win_end - win_start).await
-        });
-        futures::future::try_join_all(fetches).await
-    };
-    let (page_meta, window_bytes) = if want_page_index {
-        let (meta, bytes) = tokio::join!(load_page_skip_metadata(io, run, routes), fetch_windows);
+    let first_end = windows.len().min(MAX_CONCURRENT_WINDOW_FETCHES);
+    let (page_meta, first_bytes) = if want_page_index {
+        let (meta, bytes) = tokio::join!(
+            load_page_skip_metadata(io, run, routes),
+            fetch_window_chunk(io, run, &windows[..first_end])
+        );
         (meta?, bytes?)
     } else {
-        (None, fetch_windows.await?)
+        (None, fetch_window_chunk(io, run, &windows[..first_end]).await?)
     };
     let reader_meta = match page_meta {
         Some(meta) => meta,
@@ -124,41 +145,62 @@ pub(crate) async fn read_hit_spans(
 
     let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
     let intervals = Arc::new(intervals);
-    let mut jobs = Vec::with_capacity(rgs.len());
-    for ((win_start, _, win_rgs), win_bytes) in windows.iter().zip(window_bytes) {
-        for rg in win_rgs {
-            let rel_s = (rg.byte_offset - win_start) as usize;
-            let rel_e = rel_s
-                .checked_add(rg.byte_len as usize)
-                .filter(|&e| e <= win_bytes.len())
-                .ok_or_else(|| {
-                    KuraError::CorruptData(format!(
-                        "row group {} slice exceeds fetched window {}",
-                        rg.rg_index,
-                        win_bytes.len()
-                    ))
-                })?;
-            let reader = SingleRowGroupReader {
-                parquet_len: routes.parquet_len,
-                rg_offset: rg.byte_offset,
-                rg_bytes: win_bytes.slice(rel_s..rel_e),
-                footer_offset: routes.parquet_footer_offset,
-                footer_bytes: footer_bytes.clone(),
-            };
-            let rg_owned = (*rg).clone();
-            let meta = reader_meta.clone();
-            let intervals = intervals.clone();
-            jobs.push(tokio::task::spawn_blocking(move || {
-                decode_hit_row_group(reader, meta, &rg_owned, &intervals)
-            }));
-        }
-    }
+    let max_decodes = decode_concurrency();
     let mut out = Vec::with_capacity(sorted.len());
-    for job in jobs {
-        out.extend(
-            job.await
-                .map_err(|e| KuraError::Internal(format!("parquet hit decode join: {e}")))??,
-        );
+
+    let mut chunk_start = 0usize;
+    let mut pending_bytes = Some(first_bytes);
+    while chunk_start < windows.len() {
+        let chunk_end = (chunk_start + MAX_CONCURRENT_WINDOW_FETCHES).min(windows.len());
+        let chunk_bytes = match pending_bytes.take() {
+            Some(bytes) => bytes,
+            None => fetch_window_chunk(io, run, &windows[chunk_start..chunk_end]).await?,
+        };
+        let mut rg_jobs = Vec::new();
+        for ((win_start, _, win_rgs), win_bytes) in
+            windows[chunk_start..chunk_end].iter().zip(chunk_bytes)
+        {
+            for rg in win_rgs {
+                let rel_s = (rg.byte_offset - win_start) as usize;
+                let rel_e = rel_s
+                    .checked_add(rg.byte_len as usize)
+                    .filter(|&e| e <= win_bytes.len())
+                    .ok_or_else(|| {
+                        KuraError::CorruptData(format!(
+                            "row group {} slice exceeds fetched window {}",
+                            rg.rg_index,
+                            win_bytes.len()
+                        ))
+                    })?;
+                let reader = SingleRowGroupReader {
+                    parquet_len: routes.parquet_len,
+                    rg_offset: rg.byte_offset,
+                    rg_bytes: win_bytes.slice(rel_s..rel_e),
+                    footer_offset: routes.parquet_footer_offset,
+                    footer_bytes: footer_bytes.clone(),
+                };
+                rg_jobs.push((reader, rg.clone()));
+            }
+        }
+        let decoded_groups: Vec<Vec<TraceSpan>> = stream::iter(rg_jobs)
+            .map(|(reader, rg_owned)| {
+                let meta = reader_meta.clone();
+                let intervals = intervals.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        decode_hit_row_group(reader, meta, &rg_owned, &intervals)
+                    })
+                    .await
+                    .map_err(|e| KuraError::Internal(format!("parquet hit decode join: {e}")))?
+                }
+            })
+            .buffered(max_decodes)
+            .try_collect()
+            .await?;
+        for spans in decoded_groups {
+            out.extend(spans);
+        }
+        chunk_start = chunk_end;
     }
     Ok(out)
 }
