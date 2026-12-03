@@ -330,19 +330,19 @@ def render_scale_1m_svg() -> str:
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.62 MB total) incl. adversarial
+# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.78 MB total) incl. adversarial
 # token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts AND newest-20 hit IDs/order.
 # Measured on a 2-vCPU / 8 GB cloud container (absolute numbers are slower than a laptop).
 # Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.26, 6.35, 58.20, 62.28),
-    ("Prefix wildcard (tool:rate_limit*)", 0.36, 6.33, 58.43, 56.56),
-    ("Metadata + range + JSON (duration>30s)", 0.94, 3.78, 64.44, 57.78),
-    ("NOT quoted phrase + agent + JSON tier", 1.37, 10.90, 53.48, 41.90),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 14.27, 13.55, 97.41, 65.41),
-    ("Infix wildcard (*watchdog* across all fields)", 14.44, 214.90, 79.35, 319.06),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 15.55, 79.52, 100.32, 142.29),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 18.84, 12.36, 79.73, 59.85),
+    ("Exact error ID (tool:rate_limit_exceeded)", 0.40, 6.41, 19.44, 76.03),
+    ("NOT quoted phrase + agent + JSON tier", 0.88, 11.21, 16.75, 52.30),
+    ("Metadata + range + JSON (duration>30s)", 0.87, 4.03, 26.86, 47.99),
+    ("Prefix wildcard (tool:rate_limit*)", 0.98, 9.58, 23.60, 67.22),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 15.26, 63.14, 32.01, 95.15),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 16.64, 12.98, 32.74, 72.66),
+    ("Infix wildcard (*watchdog* across all fields)", 17.52, 285.46, 35.85, 289.04),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 18.25, 15.11, 33.06, 59.02),
 ]
 
 
@@ -422,7 +422,7 @@ def render_complex_search_svg() -> str:
     py = h - 44
     lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Token/metadata counts: 4–24× faster · phrase counts: at par · newest-20 hits: decode-bound, at par except infix (4×)</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Token/metadata counts: 5–16× faster · phrase counts: at par · count + newest 20 hits: 1.8–8× faster (page-skipping reads)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

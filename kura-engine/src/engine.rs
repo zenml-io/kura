@@ -3035,6 +3035,107 @@ mod tests {
         }
     }
 
+    /// Offset-index page skipping must be a pure optimization: for any row selection, decoding
+    /// with page-skip metadata returns exactly the rows a full decode returns.
+    #[tokio::test]
+    async fn page_skip_reads_match_full_decode_on_wide_prompts() {
+        use crate::run::{
+            load_page_skip_metadata, read_row_groups_trace_spans,
+            read_text_columns_for_ordinals_uncached,
+        };
+
+        let engine = Kura::open_in_memory(Config::default()).await.unwrap();
+        // ~16 KB distinct prompts => the `prompt` column spans many 512 KiB data pages.
+        let n: u128 = 600;
+        let mut spans = Vec::new();
+        for i in 0..n {
+            let prompt = format!("row-{i} marker{} ", i % 7).repeat(1_200);
+            let status = if i % 13 == 0 { "error" } else { "ok" };
+            let thread = format!("thread-{:03}", i / 18);
+            spans.push(make_span(
+                1_000 + i / 6,
+                50_000 + i,
+                &thread,
+                (i % 6) as i32,
+                "agent-wide",
+                status,
+                10_000 + i as i64 * 7,
+                &prompt,
+            ));
+        }
+        engine
+            .ingest(SpanBatch {
+                batch_id: Some("wide".into()),
+                spans,
+            })
+            .await
+            .unwrap();
+        engine.compact_all().await.unwrap();
+
+        let snap = engine.catalog.pin();
+        assert_eq!(snap.live_runs.len(), 1);
+        let run = snap.live_runs[0].clone();
+        assert_eq!(run.kind, RunKind::Compacted);
+        let routes = load_routes(&engine.io, &run).await.unwrap();
+        let meta = load_page_skip_metadata(&engine.io, &run, &routes)
+            .await
+            .unwrap()
+            .expect("new runs must carry Parquet offset indexes");
+        let offsets = meta.metadata().offset_index().expect("offset index loaded");
+        let prompt_pages = offsets[0][18].page_locations.len();
+        assert!(prompt_pages > 4, "prompt column should be paged finely, got {prompt_pages} pages");
+
+        // Reference: full uncached decode of every row, in row order.
+        let all = read_all_run_spans_uncached(&engine.io, &run).await.unwrap();
+        assert_eq!(all.len(), n as usize);
+
+        let selections: Vec<Vec<u32>> = vec![
+            vec![0],
+            vec![599],
+            vec![5, 300, 599],
+            (100..140).collect(),
+            (0..600).step_by(37).collect(),
+            (0..600).filter(|o| o % 13 == 0 || o % 50 == 49).collect(),
+        ];
+        for ords in selections {
+            let mut intervals: Vec<(u32, u32)> = Vec::new();
+            for &o in &ords {
+                match intervals.last_mut() {
+                    Some(last) if last.1 == o => last.1 = o + 1,
+                    _ => intervals.push((o, o + 1)),
+                }
+            }
+            let rgs: Vec<_> = routes
+                .row_groups
+                .iter()
+                .filter(|rg| intervals.iter().any(|&(lo, hi)| lo < rg.row_end && hi > rg.row_start))
+                .collect();
+            let got = read_row_groups_trace_spans(&engine.io, &run, &routes, &rgs, &intervals)
+                .await
+                .unwrap();
+            assert_eq!(got.len(), ords.len(), "row count for selection {ords:?}");
+            for (span, &o) in got.iter().zip(&ords) {
+                let want = &all[o as usize];
+                assert_eq!(span.span_id, want.span_id, "span id at ordinal {o}");
+                assert_eq!(span.prompt, want.prompt, "prompt at ordinal {o}");
+                assert_eq!(span.completion, want.completion, "completion at ordinal {o}");
+            }
+
+            let texts = read_text_columns_for_ordinals_uncached(
+                &engine.io, &run, &routes, &ords, true, true, true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(texts.len(), ords.len());
+            for (o, p, c, t) in texts {
+                let want = &all[o as usize];
+                assert_eq!(p, want.prompt, "verify prompt at ordinal {o}");
+                assert_eq!(c, want.completion, "verify completion at ordinal {o}");
+                assert_eq!(t, want.tool_io_text, "verify tool_io at ordinal {o}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn end_to_end_ingest_compact_and_all_four_queries_zero_visibility_gap() {
         let engine = Kura::open_in_memory(Config::default()).await.unwrap();
@@ -3368,8 +3469,10 @@ mod tests {
         let rows = engine.query_thread(&ThreadId("thread-000051".into())).await.unwrap();
         assert_eq!(rows.len(), 1);
         let gets_used = engine.io.s3_range_gets() - before_gets;
-        // 1 GET for routes + 1 GET for row group in the 1 matching run = 2 GETs (not 4+!)
-        assert_eq!(gets_used, 2, "bloom filter should prune overlapping non-matching runs");
+        // In the 1 matching run: 1 GET for routes + 1 GET for its Parquet offset index (fetched
+        // concurrently with the row group and cached per run) + 1 GET for the row group = 3 GETs.
+        // Without Bloom pruning the 2 non-matching runs would add at least 2 more.
+        assert_eq!(gets_used, 3, "bloom filter should prune overlapping non-matching runs");
     }
 
     #[tokio::test]
