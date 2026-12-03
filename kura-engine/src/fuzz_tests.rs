@@ -134,7 +134,7 @@ fn fuzz_parse_query_never_panics() {
                 let c = char::from_u32((rng.next() % 0x11_0000) as u32).unwrap_or('?');
                 q.push(c);
             } else {
-                q.push_str(rng.pick(QUERY_PIECES));
+                q.push_str(*rng.pick(QUERY_PIECES));
             }
         }
         let _ = parse_query(&q, now);
