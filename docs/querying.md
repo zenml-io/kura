@@ -116,6 +116,88 @@ curl -s http://127.0.0.1:18095/v1/traces/query \
   }'
 ```
 
+### Ordered step patterns
+
+`step_pattern` matches an **ordered** sequence of steps inside one trace: "tool A failed → retried A → B → success", "the same call three times in a row", "submit without a verify before it". It runs on the same sidecars as the rest of `/v1/traces/query` (zero Parquet reads), combines with every other field (`window_start_ms`, `agent`, `limit`, `score_filter`, ...), and each hit carries a `step_match` naming the steps that matched.
+
+A pattern is a `sequence` of elements. A `step` element matches consecutive steps that satisfy a span predicate (`min`/`max`/`or_more` set how many). A `gap` element skips steps. Two elements are **adjacent** unless a gap sits between them, and the match may start and end anywhere unless you set `anchor_start` / `anchor_end`.
+
+**1. A tool failed, the agent retried the same tool within 3 steps, and `submit` succeeded later:**
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{
+    "step_pattern": {
+      "sequence": [
+        { "step": { "span_type": "tool", "status": "error" } },
+        { "gap": { "max_steps": 3 } },
+        { "step": { "span_type": "tool" }, "same_tool_as_prev": true },
+        { "gap": {} },
+        { "step": { "tool_name": "submit", "status": "ok" } }
+      ]
+    }
+  }'
+```
+
+`same_tool_as_prev` is a back-reference: the step must call the same tool as the last step matched by the previous step element. Add `"same_input_as_prev": true` to also require identical tool input (`tool_io_hash`).
+
+**2. The same tool called at least 3 times in a row with identical input (a loop), looking only at tool spans:**
+
+```json
+{
+  "step_pattern": {
+    "among": { "span_type": "tool" },
+    "sequence": [
+      { "step": {}, "min": 3, "or_more": true, "repeat_same_tool": true, "repeat_same_input": true }
+    ]
+  }
+}
+```
+
+`among` narrows which spans count as steps, so LLM spans between the tool calls do not break the run.
+
+**3. `submit` happened without a preceding `verify` (absence):**
+
+```json
+{
+  "step_pattern": {
+    "sequence": [ { "step": { "tool_name": "submit" } } ],
+    "absent": [ { "step": { "tool_name": "verify" }, "before": 0 } ]
+  }
+}
+```
+
+An `absent` rule forbids matching steps strictly between sequence elements `after` and `before` (indexes into `sequence`). Omit `after` to start at the beginning of the trace; omit `before` to run to its end.
+
+**4. An LLM step, later a tool error, and then nothing else:**
+
+```json
+{
+  "step_pattern": {
+    "sequence": [
+      { "step": { "span_type": "llm" } },
+      { "gap": {} },
+      { "step": { "span_type": "tool", "status": "error" } }
+    ],
+    "anchor_end": true
+  }
+}
+```
+
+Each hit adds one witness (the steps consumed by `step` elements, in order):
+
+```json
+"step_match": {
+  "steps": [
+    { "element": 0, "step_index": 2, "span_hash": "9c1f4e0a77b3d215", "start_time_ms": 1767225600200 },
+    { "element": 2, "step_index": 4, "span_hash": "03ab5d91c2e86f40", "start_time_ms": 1767225600400 }
+  ]
+}
+```
+
+`step_index` is the 0-based position of the span in the trace's step order: spans sorted by `start_time_ms`, then tree depth (a parent before its children), then `span_hash`. See [the step pattern reference](reference.md#step-pattern-reference) for every field, the limits, and the matching guarantees.
+
 ### In-flight or stalled traces
 
 Find open traces that already have child spans, still have no root span, and have been idle for at least 10 minutes (`600000` ms):

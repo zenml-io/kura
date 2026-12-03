@@ -125,7 +125,7 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | `kura_stats` | Returns live engine generation, run counts, total rows, storage bytes, and cache metrics. |
 | `kura_search` | Runs `POST /v1/search` queries (text, phrases, wildcards, boolean logic, metadata ranges, `attr.*`, `score.*`, `label.*`). |
 | `kura_aggregate` | Computes grouped and time-bucketed rollups across `spans`, `traces`, or `threads` with error rates, p50/p95/p99 latency, tokens, cost, and average scores. |
-| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, handoff depth, cost thresholds, and open/idle in-flight traces. |
+| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, ordered step patterns (`step_pattern`: retries, loops, missing steps), handoff depth, cost thresholds, and open/idle in-flight traces. |
 | `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. |
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
@@ -134,6 +134,29 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 
 ## Typical agent debugging workflow
+
+`kura_query_traces` also accepts `step_pattern` for ordered questions that a single predicate cannot express. The arguments are the same JSON as `POST /v1/traces/query`:
+
+```json
+{
+  "name": "kura_query_traces",
+  "arguments": {
+    "window_start_ms": 1767225600000,
+    "step_pattern": {
+      "among": { "span_type": "tool" },
+      "sequence": [
+        { "step": { "status": "error" } },
+        { "step": { "status": "ok" }, "same_tool_as_prev": true },
+        { "gap": {} },
+        { "step": { "tool_name": "submit", "status": "ok" } }
+      ],
+      "absent": [ { "step": { "tool_name": "verify" }, "before": 3 } ]
+    }
+  }
+}
+```
+
+That finds traces where a tool failed, the very next tool call retried the same tool successfully, and `submit` then succeeded without any `verify` call before it. Other useful shapes: `{"step": {}, "min": 3, "or_more": true, "repeat_same_tool": true, "repeat_same_input": true}` (a loop), `"anchor_end": true` after a `{"status": "error"}` step (the run died there), and `"absent": [{"step": {...}, "after": 0}]` (something never happened afterwards). Each hit returns `step_match.steps` with the matched `step_index` positions; see [the step pattern reference](reference.md#step-pattern-reference).
 
 When you ask a coding agent "Why did our checkout agent's error rate spike in the last 6 hours?", a strong tool sequence is:
 

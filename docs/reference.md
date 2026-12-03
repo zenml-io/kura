@@ -58,7 +58,7 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | :--- | :---: | :--- |
 | `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. |
 | `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
-| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
+| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
 | `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "..." }`. |
 | `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
@@ -150,6 +150,39 @@ Used by `POST /v1/search`, `POST /v1/aggregate` (`q`), `POST /v1/export` (`q`), 
 
 Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`).
 
+## Step pattern reference
+
+`step_pattern` is an optional field of `POST /v1/traces/query` (and of the `kura_query_traces` MCP tool). Requests without it behave exactly as before; hits only carry `step_match` when the request set `step_pattern`.
+
+**Steps and their order.** The steps of a trace are its spans sorted by `start_time_ms`, then by tree depth (a parent sorts before its children), then by `span_hash` (the 64-bit blake3 prefix of the span id stored in the `cols` sidecar). The order is identical before and after compaction. `among` keeps only the spans matching one predicate as steps.
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `sequence` | array, 1–32 elements | Elements matched in order. Consecutive elements are adjacent unless a `gap` sits between them. |
+| `among` | `SpanPredicate` | Only spans matching it count as steps. |
+| `anchor_start` | bool (default `false`) | The first element starts at the first step. |
+| `anchor_end` | bool (default `false`) | The last element ends at the last step ("then no further steps"). |
+| `absent` | array, up to 16 rules | Negation: `{ "step": SpanPredicate, "after"?: i, "before"?: j }`. |
+
+Each `sequence` element sets exactly one of `step` or `gap`:
+
+| Element field | Meaning |
+| :--- | :--- |
+| `step` | `SpanPredicate` (`agent`, `status`, `span_type`, `tool_name`, `model`, `name`, `min_duration_ms`, `max_duration_ms`, `min_input_tokens`, `min_cost_usd`; strings compare case-insensitively; `{}` matches any step). |
+| `min`, `max`, `or_more` | Consecutive repeats of `step`. `min` defaults to `1` (`0` makes the element optional), `max` defaults to `min` (or `1` when `min` is `0`), and `"or_more": true` removes the upper bound. |
+| `same_tool_as_prev` | The element's first step calls the same tool as the **last step matched by the preceding step element**. That element must be mandatory (`min >= 1`) and at most one `gap` may sit between the two. |
+| `same_input_as_prev` | Same rule, comparing `tool_io_hash` (the hash of the tool input/output payload). Set both for "same tool, same input". |
+| `repeat_same_tool`, `repeat_same_input` | Every repeat after the first has the same tool / `tool_io_hash` as the repeat before it. |
+| `gap` | `{ "min_steps"?: n, "max_steps"?: m }` skips between `n` (default `0`) and `m` (default unbounded) steps. `{}` skips any number. |
+
+A step without a tool never satisfies a `*_tool` comparison, and a step without a tool payload never satisfies a `*_input` comparison.
+
+**`absent` rules.** No step matching `step` may be consumed by an element positioned strictly between `sequence[after]` and `sequence[before]`. Omit `after` to cover everything from the start of the trace (including the steps before an unanchored match), and omit `before` to cover everything to the end of the trace. The elements `after` and `before` themselves are not restricted. With neither bound, no step of the trace may match.
+
+**Result.** Matching traces are returned like any other `/v1/traces/query` hit (newest first, `limit` `1..=500`, `total_matched_traces` counts all matches) with `"step_pattern(<n>)"` in `matched_reasons` and a `step_match.steps` array of `{ element, step_index, span_hash, start_time_ms }`: one entry per step consumed by a `step` element. `element` indexes `sequence`; `step_index` is the position in the trace's step order (all spans, before `among`); `span_hash` is 16 hex digits. One witness is reported per trace; it is deterministic, and when the end is unanchored and no `absent` rule covers the tail it is a match that ends at the earliest possible step.
+
+**Limits and cost.** A pattern has at most 32 elements and 16 `absent` rules, and must expand to at most 512 matcher states (each element costs `1 + max` states, or `1 + max(min, 1)` when unbounded; a gap costs `1 + max_steps`). Violations return `400`. Matching is a single pass of a non-backtracking automaton: a trace costs at most `steps x states` operations for any pattern, so no pattern can blow up on a long trace. Back-references are deliberately local (the previous step element, or the previous repeat) so they keep that bound; to relate steps that are further apart, use `among` to drop the steps in between. Like the other tree queries, `step_pattern` needs runs with tree columns (run `POST /v1/compact` on legacy v1 runs) and is subject to the 500,000-span scan limit per query.
+
 ## Parquet span schema
 
 Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
@@ -186,7 +219,7 @@ All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, e
 - `kura_stats` (`{}`)
 - `kura_search` (`{ q, limit?, count?, group_by?, return? }`)
 - `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`)
-- `kura_query_traces` (`TracePatternQuery`, `limit` default `25`)
+- `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`)
 - `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`)
 - `kura_get_trace` (`{ trace_id }`)
 - `kura_get_thread` (`{ thread_id }`)
