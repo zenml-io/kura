@@ -20,7 +20,7 @@ How local mode works:
 
 ### S3-backed mode (production)
 
-Omit `--data-dir` to run against AWS S3, Cloudflare R2, MinIO, VersityGW, or any S3-compatible store that supports conditional `PUT` (`If-Match` / `If-None-Match`).
+Omit `--data-dir` to run against an S3-compatible store that supports conditional `PUT` (`If-Match` / `If-None-Match`). Run `kura --check-store` against your bucket before the first deploy; see [Check your object store first](#check-your-object-store-first) for which stores have actually been tested.
 
 ```bash
 export KURA_S3_ENDPOINT="https://s3.us-east-1.amazonaws.com"
@@ -43,7 +43,46 @@ kura \
   --retention-keep-annotated
 ```
 
-> **S3 requirement:** Kura coordinates its `CURRENT` manifest using S3 conditional writes (`If-Match` and `If-None-Match`). Verify your object store supports conditional `PUT`s before deploying (AWS S3, Cloudflare R2, GCS S3-interop, and VersityGW all support them).
+> **S3 requirement:** Kura coordinates its `CURRENT` manifest using S3 conditional writes (`If-Match` and `If-None-Match`). A store that accepts these headers but does not enforce them will silently lose data, so check the store with `kura --check-store` (next section) rather than trusting its documentation.
+
+### Check your object store first
+
+Kura's safety rests on a few promises from the object store: a create-only write never overwrites, a replace with a stale ETag is refused, only one of several racing writers wins, and a write is visible to the next read and list. `kura --check-store` tests those promises against the real bucket, using the same storage code the server uses.
+
+```bash
+kura --check-store                       # uses the same --s3-* / KURA_S3_* settings as the server
+kura --check-store --data-dir ./traces   # local directory mode
+kura --check-store --check-store-rounds 50 --check-store-writers 16
+```
+
+It writes only under a fresh `<prefix>/check-store-<id>/` folder, deletes that folder when done, never touches `CURRENT` or any run, and exits `0` only if every check passed. It is safe to run next to a live server.
+
+| Check | What a failure would mean |
+|-------|---------------------------|
+| Create-only write stores / refuses overwrite | Two writers could both "create" the same run or manifest |
+| Replace with current ETag / stale ETag refused / missing key refused | A stale writer could overwrite newer manifest state |
+| Racing replaces: exactly one wins (N writers, M rounds) | Two writers could both believe they committed |
+| Racing creates: exactly one wins | Two servers could both bootstrap `CURRENT` |
+| Read and list right after write | Replicas or orphan cleanup could act on a stale view |
+| Delete, then read and list | Deleted runs could reappear |
+
+Stores checked so far (December 2026):
+
+| Store | Result | How it was run |
+|-------|--------|----------------|
+| Cloudflare R2 | **Pass**: 50 rounds x 16 racing writers, one winner every round, 750 losers all refused, 0 errors, 0 list misses | Real R2 bucket over the public internet |
+| VersityGW (POSIX backend) | **Pass**: 25 rounds x 8 writers | Local Docker (`deploy/docker-compose.bench.yml`) |
+| Local directory (`--data-dir`) | **Pass**: 25 rounds x 8 writers | Also runs in `cargo test` |
+| AWS S3, GCS (S3 interop), MinIO, others | **Not tested yet** | Run `kura --check-store` and please report the output |
+
+How the server reacts to each answer from the store when it updates `CURRENT`:
+
+| Store answers | Kura does |
+|---------------|-----------|
+| Stored (new ETag) | Commit is done; the new manifest is installed before the request returns |
+| Precondition failed (`412`) | Re-reads `CURRENT`. If its own write is there (a lost response), it counts as committed; if another owner took over, this writer is fenced and stops; otherwise the commit fails and is retried by the caller |
+| Timeout or connection error | Same re-read. If `CURRENT` is unchanged the write may still land later, so the request fails without ever claiming success |
+| `409` conflict ("try again", which AWS S3 can return for concurrent conditional writes) | The S3 client retries a few times. If it still fails, a replace is treated like the ambiguous error above (safe, but the request fails). A create is treated as "already exists": for `CURRENT` that is confirmed by a re-read, but for a new run object it is **not** re-checked today (known gap, not reachable on R2 or VersityGW in testing; tracked in issue #22) |
 
 ### Local S3 testing with Docker
 

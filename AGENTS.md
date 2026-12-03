@@ -88,6 +88,9 @@ uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/
 # A/B regression gate: baseline binary vs current binary on this machine
 uv run scripts/bench_regression.py --base-bin /path/to/base/kura --new-bin .cache/.bin/kura --dataset-dir .data/medium
 
+# Check that an object store keeps the promises Kura relies on (scratch prefix only; add --s3-* or --data-dir)
+.cache/.bin/kura --check-store
+
 # Check the 1000-line file length limit (also runs in CI)
 uv run scripts/check_file_length.py
 

@@ -10,6 +10,7 @@ mod annotation_order;
 pub mod auth;
 mod bloom;
 mod catalog;
+pub mod check_store;
 mod disk_cache;
 mod engine;
 #[cfg(any(test, feature = "fuzzing"))]

@@ -23,6 +23,9 @@ Run `kura --help` to inspect the installed binary's options.
 | `--read-only` | — | `false` | Open without fencing or locking; reject write APIs with `405`. |
 | `--replica-poll-ms <MS>` | — | `2000` | Interval for `--read-only` replicas to poll `CURRENT` ETag (minimum effective `100` ms). |
 | `--mcp-stdio` | — | `false` | Serve MCP JSON-RPC 2.0 on stdin/stdout instead of HTTP. |
+| `--check-store` | — | `false` | Test the configured object store's conditional writes, listing and deletes under a scratch prefix, print a report, and exit (`0` = all passed). |
+| `--check-store-rounds <N>` | — | `25` | Rounds of racing writers for `--check-store`. |
+| `--check-store-writers <N>` | — | `8` | Concurrent writers per round for `--check-store`. |
 | `--admin-token <TOKEN>` | `KURA_ADMIN_TOKEN` | unset | Bearer token with the `admin` role (every route). Logged as `admin`. |
 | `--read-token <TOKEN>` | `KURA_READ_TOKEN` | unset | Bearer token with the `read` role (read, search, export, tail, MCP read tools). Logged as `read`. |
 | `--ingest-token <TOKEN>` | `KURA_INGEST_TOKEN` | unset | Bearer token with the `ingest` role (`POST /v1/traces`, `POST /v1/ingest` only). Logged as `ingest`. |

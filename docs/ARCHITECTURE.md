@@ -68,7 +68,7 @@ let report = kura.compact_all().await?;                         // atomic CURREN
 
 1. **One authoritative S3 manifest (`CURRENT`) with `If-Match` CAS (zero Postgres, zero visibility gap):**
    - `CURRENT` holds the generation counter, a random fencing nonce, the complete list of live immutable runs (`RunRef`), and a bounded ring of recent idempotency receipts (capped at 1,000).
-   - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (verified on VersityGW + `S3Proxy`), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
+   - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (checked with `kura --check-store` on Cloudflare R2 and VersityGW; see `docs/operations.md`), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
    - Queries clone one `Arc<Manifest>` at entry and read only the immutable runs in that snapshot. Compaction atomically swaps out exactly the compacted input run IDs while carrying forward any WAL runs appended concurrently. There is no second catalog store and no TTL cache that can hide committed rows.
 2. **Unified packed immutable Parquet-polyglot run format (same reader for WAL and compacted runs):**
    - Each run is a single immutable object (`runs/{run_id}.krun`) laid out **footer-last**: `[parquet_row_groups | routes | filter | fts_v3 | cols | parquet_footer]`. Placing the Parquet footer at the very end makes every `.krun` a 100% valid standard Parquet file readable directly by DuckDB, PyArrow, Polars, and Athena with zero extra bytes, while every row group stays at its exact original byte offset from byte 0:

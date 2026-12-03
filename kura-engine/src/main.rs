@@ -83,6 +83,16 @@ struct Cli {
     tokens_file: Option<PathBuf>,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
+    /// Test whether the configured bucket (or `--data-dir`) gives the storage guarantees Kura
+    /// relies on, print a pass/fail report, and exit. Writes only under a scratch prefix
+    #[arg(long)]
+    check_store: bool,
+    /// Rounds of racing conditional writes for `--check-store`
+    #[arg(long, default_value_t = 25)]
+    check_store_rounds: usize,
+    /// Concurrent writers per round for `--check-store`
+    #[arg(long, default_value_t = 8)]
+    check_store_writers: usize,
 }
 
 #[tokio::main]
@@ -137,6 +147,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         query_timeout_secs: cli.query_timeout_secs,
         admin_token: cli.admin_token,
     };
+
+    if cli.check_store {
+        let report = kura_engine::check_store::check_store(
+            &cfg,
+            cli.check_store_rounds.max(1),
+            cli.check_store_writers.max(2),
+        )
+        .await?;
+        print!("{}", report.render());
+        std::process::exit(if report.passed() { 0 } else { 1 });
+    }
 
     // Load and validate token flags / `--tokens-file` once before `Kura::open`: opening writes a
     // new fencing nonce to `CURRENT`, so a bad config must abort before it fences out a healthy
