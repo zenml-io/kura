@@ -18,7 +18,7 @@ Before writing a line of engine code, we built a realistic agent-trace benchmark
 - **Zero S3 calls after a container restart** when local NVMe caching is enabled (**6–48 ms** post-restart across all 4 queries at 1M spans).
 - **Sustained concurrent throughput:** **943 QPS** across 16 concurrent readers (writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while simultaneously committing live gzipped OTLP/protobuf writes at `p95 = 66.9 ms` with **0 errors**.
 - **Production-ready ops:** stateless `--read-only` replicas (ETag polling, replica deletion grace window, zero Postgres), `--data-dir` local single-process mode (zero Docker/S3), `--retention-days` TTL + fenced orphan GC, CRC32-verified NVMe cache, Prometheus `/metrics`, optional `--admin-token` auth, graceful `SIGTERM` task draining, and native OTLP/protobuf (`gzip`/`zstd`) + OTLP/JSON.
-- **Complex text search, sidecar analytics & zero-ETL DuckDB views:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), JSON paths (`attr.customer.tier:enterprise`), and evaluator scores (`score.correctness:<0.5`, `label.cluster:tool-timeout`, `label.swarm:user_frustrated:yes`) — exact counts in **0.4–18 ms** and count + newest 20 hits with snippets in **17–36 ms**, with 100% DuckDB parity (counts + newest-20 hit IDs) on a 45k-word vocabulary. `POST /v1/aggregate` computes grouped and time-bucketed rollups (counts, error rates, p50/p95/p99 latency, token/cost totals, and per-key score averages) across `spans`, `traces`, or `threads` straight from Kura sidecars without touching Parquet. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (via `GET /v1/duckdb/view.sql`, `/v1/runs/{id}.parquet`, and cached `/v1/annotations.parquet`) with zero ETL.
+- **Complex text search, sidecar analytics & zero-ETL DuckDB views:** `POST /v1/search` supports boolean `AND`/`OR`/`NOT`, exact `"quoted phrases"`, `prefix*` & `*infix*` wildcards, exact identifiers (`rate_limit_exceeded`), field scopes (`prompt:`, `completion:`, `tool:`, `error:`), metadata ranges (`duration:>30s`, `start:>now-24h`, `cost:>0.05`), JSON paths (`attr.customer.tier:enterprise`), and evaluator scores (`score.correctness:<0.5`, `label.cluster:tool-timeout`, `label.swarm:user_frustrated:yes`) — exact counts in **0.34–6.3 ms** and count + newest 20 hits with snippets in **5.0–12.1 ms** (Apple M5 Pro), with 100% DuckDB parity (counts + newest-20 hit IDs) on a 45k-word vocabulary. `POST /v1/aggregate` computes grouped and time-bucketed rollups (counts, error rates, p50/p95/p99 latency, token/cost totals, and per-key score averages) across `spans`, `traces`, or `threads` straight from Kura sidecars without touching Parquet. Every `.krun` file puts the Parquet footer last, so stock **DuckDB, PyArrow, and Polars** query `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (via `GET /v1/duckdb/view.sql`, `/v1/runs/{id}.parquet`, and cached `/v1/annotations.parquet`) with zero ETL.
 - **Agent-native trajectory queries, live SSE tail, thread annotations, query guardrails & built-in MCP:** `POST /v1/traces/query`, `/v1/threads/query`, and `/v1/traces/diff` detect hidden child tool failures under `ok` roots, tool loops, stuck growing-token streaks, in-flight/idle `open` traces, high-cost traces (`min_total_cost_usd`), repeated user prompts, and exact step-level divergence with zero Parquet reads (`KRCL2`). `GET /v1/tail?q=...` streams live newly-committed spans over Server-Sent Events (SSE) using the full `/v1/search` filter language (with `gap` events on lag/compaction and clean `SIGTERM` closing). `POST /v1/annotations` attaches late evaluator scores/labels to traces, spans, or whole conversation threads (`thread_id`) in immutable automatically compacted `.kannot` objects (see [examples/kura_swarm.py](examples/kura_swarm.py) for an external classifier loop); `POST /v1/admin/retention` (`--retention-keep-errors` / `--retention-keep-annotated`) and `POST /v1/admin/delete` handle content-aware retention and targeted GDPR erasure; `POST /v1/export` exports JSONL or Parquet eval datasets; `--max-concurrent-queries` / `--query-timeout-secs` enforce `429 Too Many Requests` (`Retry-After: 1`) and `504 Gateway Timeout` guardrails; and Kura speaks **MCP JSON-RPC 2.0** (10 tools including `kura_aggregate`) over both `POST /mcp` and `--mcp-stdio` out of the box.
 
 ---
@@ -41,12 +41,10 @@ At 20× the data (1,000,008 spans, 462 MB on S3), DuckDB's linear prompt search 
 
 ### 3. Complex text search & zero-ETL DuckDB (Bench v2)
 
-On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
+On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; ingest 2.55 s, compact 1.70 s, 15.78 MB total on Apple M5 Pro, 18 cores / 24 GB RAM), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
 
-- **Counts:** token and metadata queries answer in **0.4–1.0 ms** (5–16× faster than DuckDB); phrase-verified queries take ~15–18 ms (at par with DuckDB); `*infix*` is ~16× faster.
-- **Count + newest 20 hits** (what a UI needs): **17–36 ms**, 1.8–8× faster than DuckDB. Runs are written with 512 KiB data pages, and each run's Parquet offset index lets hit, trace and phrase-verification reads skip pages that hold no selected rows without decompressing them (previously 53–100 ms, because every touched row group's whole `prompt` column was inflated).
-
-Numbers in the chart below come from a 2-vCPU / 8 GB cloud container; rerun `uv run scripts/bench_complex_search.py --spans 20000` locally for laptop numbers.
+- **Counts:** token and metadata queries answer in **0.34–0.52 ms** over local HTTP (2.4–3.6× faster than 18-thread in-process DuckDB; 5–16× faster on a 2-vCPU box); phrase-verified queries take **4.4–5.1 ms**; `*infix*` takes **6.1 ms** (3.2× faster than DuckDB).
+- **Count + newest 20 hits** (what a UI needs): **5.0–12.1 ms** across all 8 queries. Runs are written with 512 KiB data pages, each run's Parquet offset index skips untouched pages without decompressing them, and phrase verification fetches only the contiguous byte window covering the needed text column(s).
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
@@ -56,16 +54,16 @@ Numbers in the chart below come from a 2-vCPU / 8 GB cloud container; rerun `uv 
 
 | Query (5-run median, ms) | Kura count | ClickHouse count | Kura count + top 20 | ClickHouse count + top 20 |
 | :--- | ---: | ---: | ---: | ---: |
-| Exact identifier `rate_limit_exceeded` | **0.52** | 5.39 | 59.8 | **29.5** |
-| Prefix `rate_limit*` | **0.38** | 5.31 | 55.8 | **9.8** |
-| Metadata + range + JSON | **1.08** | 6.01 | 62.5 | **14.9** |
-| NOT phrase + agent + tier | **0.95** | 12.16 | 58.1 | **11.6** |
-| Scoped phrase | 13.40 | **7.77** | 87.7 | **19.2** |
-| `*infix*` (no index help for ClickHouse) | 14.75 | **7.63** | 79.2 | **24.9** |
-| Boolean OR + NOT | 14.35 | **11.77** | 79.4 | **18.8** |
-| Boolean combo (phrase + tier + >24h) | 15.16 | **8.96** | 85.2 | **29.0** |
+| Exact identifier `rate_limit_exceeded` | **0.46** | 1.70 | **6.17** | 7.72 |
+| Prefix `rate_limit*` | **0.40** | 1.60 | 5.47 | **3.09** |
+| Metadata + range + JSON | **0.69** | 1.76 | 7.95 | **4.11** |
+| NOT phrase + agent + tier | **0.54** | 4.32 | **5.17** | 7.37 |
+| Scoped phrase | **4.73** | 6.66 | 11.02 | **7.11** |
+| `*infix*` (no index help for ClickHouse) | 6.23 | **2.60** | 12.62 | **8.33** |
+| Boolean OR + NOT | 6.34 | **3.72** | 11.87 | **6.07** |
+| Boolean combo (phrase + tier + >24h) | 4.57 | **4.24** | 10.28 | **10.09** |
 
-Storage is similar (Kura 15.6 MB vs ClickHouse 15.0 MB on disk, incl. 2.9 MB of text indexes). Read it honestly: Kura's sidecar indexes win token and metadata **counts** by 6–13×, but a well-configured ClickHouse is ~2× faster on phrase-verified counts and `*infix*`, and much faster at returning the newest 20 rows with text. This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure. Same 2-vCPU / 8 GB container as Bench v2.
+Storage is similar (Kura 15.78 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; load+index 0.7 s on Apple M5 Pro). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token, metadata, and scoped-phrase **counts** (up to 8× faster), and with page-skipping + column-window reads Kura is now competitive on **count + newest 20 hits** (5.2–12.6 ms over local HTTP vs ClickHouse's 3.1–10.1 ms in-process — ahead on exact ID and NOT-phrase, tied on boolean combo, ~1.5–1.9× behind on prefix/metadata/infix/OR). ClickHouse's SIMD scan still wins `*infix*` counts by ~2.4×. This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
 
 ### Scorecard
 

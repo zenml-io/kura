@@ -330,19 +330,20 @@ def render_scale_1m_svg() -> str:
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode, 20,000 realistic 45k-vocab agent spans (15.78 MB total) incl. adversarial
-# token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts AND newest-20 hit IDs/order.
-# Measured on a 2-vCPU / 8 GB cloud container (absolute numbers are slower than a laptop).
+# Local --data-dir mode on Apple M5 Pro (18 cores, 24 GB RAM), combined main binary (column-window reads +
+# 512 KiB page-skipping + HashMap postings): 20,000 realistic 45k-vocab agent spans (15.78 MB total,
+# ingest 2.55s, compact 1.70s) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity
+# on counts AND newest-20 hit IDs/order.
 # Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.40, 6.41, 19.44, 76.03),
-    ("NOT quoted phrase + agent + JSON tier", 0.88, 11.21, 16.75, 52.30),
-    ("Metadata + range + JSON (duration>30s)", 0.87, 4.03, 26.86, 47.99),
-    ("Prefix wildcard (tool:rate_limit*)", 0.98, 9.58, 23.60, 67.22),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 15.26, 63.14, 32.01, 95.15),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 16.64, 12.98, 32.74, 72.66),
-    ("Infix wildcard (*watchdog* across all fields)", 17.52, 285.46, 35.85, 289.04),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 18.25, 15.11, 33.06, 59.02),
+    ("Prefix wildcard (tool:rate_limit*)", 0.34, 1.22, 5.38, 5.47),
+    ("Exact error ID (tool:rate_limit_exceeded)", 0.38, 1.23, 5.97, 5.64),
+    ("Metadata + range + JSON (duration>30s)", 0.47, 1.12, 6.12, 5.48),
+    ("NOT quoted phrase + agent + JSON tier", 0.52, 1.72, 5.03, 5.81),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 4.38, 1.95, 10.43, 6.36),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 5.07, 2.15, 10.82, 7.02),
+    ("Infix wildcard (*watchdog* across all fields)", 6.08, 19.37, 12.13, 23.62),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 6.28, 5.47, 11.95, 9.69),
 ]
 
 
@@ -358,7 +359,7 @@ def render_complex_search_svg() -> str:
     h = int(top_y + len(COMPLEX_SEARCH_MS) * group_h + 70)
 
     min_log = math.log10(0.2)
-    max_log = math.log10(500.0)
+    max_log = math.log10(40.0)
 
     def x_pos(val: float) -> float:
         t = (math.log10(max(val, 0.2)) - min_log) / (max_log - min_log)
@@ -396,7 +397,7 @@ def render_complex_search_svg() -> str:
 
     grid_top = top_y - 10
     grid_bottom = top_y + len(COMPLEX_SEARCH_MS) * group_h - 8
-    for t in [1.0, 10.0, 100.0]:
+    for t in [0.5, 1.0, 2.0, 5.0, 10.0, 20.0]:
         gx = x_pos(t)
         lines.append(
             f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
@@ -422,7 +423,7 @@ def render_complex_search_svg() -> str:
     py = h - 44
     lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Token/metadata counts: 5–16× faster · phrase counts: at par · count + newest 20 hits: 1.8–8× faster (page-skipping reads)</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Apple M5 Pro · Token/metadata counts: 0.34–0.52 ms (2.4–3.6× faster) · Count + newest 20 hits: 5.0–12.1 ms</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
