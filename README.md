@@ -56,10 +56,12 @@ At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search 
 
 ### 3. Complex text search & zero-ETL DuckDB (Bench v2)
 
-On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.62 MB total; measured on a 2-vCPU / 8 GB cloud container), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
+On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.79 MB total; measured on an 8-vCPU cloud container, mean of two 5-run medians), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
 
-- **Counts:** token and metadata queries answer in **0.44–1.07 ms** over local HTTP (5–13× faster than in-process DuckDB); phrase-verified queries take **10.5–11.7 ms** (at par with DuckDB); `*infix*` and `OR + NOT` take **12.6–12.9 ms** (5–16× faster).
-- **Count + newest 20 hits** (what a UI needs): **56–100 ms**, roughly at par with DuckDB (0.7–1.2×; 3.0× faster on `*infix*`). This path decodes the wide `prompt` column of every touched row group to build snippets, and is the main open optimization target. Runs keep 8 MiB data pages on purpose: smaller pages made these hits 3× faster on Bench v2 but grew Parquet 2.8× on the Phase 1 dataset, because Zstd only deduplicates the long shared context agent prompts repeat across spans within a single page.
+- **Counts:** token and metadata queries answer in **1.0–2.0 ms** over local HTTP (3–5× faster than in-process DuckDB). `*infix*` and `OR + NOT` take **18–19 ms** (1.5–3.5× faster). Phrase-verified queries take **12–14 ms** and are **slower than DuckDB** here (about 8 ms).
+- **Count + newest 20 hits** (what a UI needs): **5.6–6.1 ms** for token and metadata queries and **16–23 ms** for phrase and `*infix*` queries (where the count itself is most of the time) — 2–6× faster than DuckDB (34–89 ms). This path used to take 61–110 ms on the same machine because every hit decompressed whole 8 MiB column pages.
+
+**How hits got fast without hurting storage:** each compacted run now picks its own Parquet page size from a trial encode of its first row group. Small (256 KiB) pages are used only when they cost at most 4% more Parquet bytes (about 2% of the run); search hits then use the Parquet offset index to decompress only the pages that hold hit rows, and decode touched row groups in parallel. Bench v2's high-entropy text takes small pages (+1.1% storage). The Phase 1 dataset, whose prompts repeat long shared context that Zstd can only deduplicate inside one page, fails the trial and keeps 8 MiB pages: its storage is byte-for-byte unchanged (35.59 MB) and its hits still get 5–7× faster (118–152 ms → 17–31 ms) from parallel decoding alone.
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
@@ -69,16 +71,16 @@ On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Do
 
 | Query (5-run median, ms) | Kura count | ClickHouse count | Kura count + top 20 | ClickHouse count + top 20 |
 | :--- | ---: | ---: | ---: | ---: |
-| Exact identifier `rate_limit_exceeded` | **0.47** | 6.20 | 49.8 | **24.4** |
-| Prefix `rate_limit*` | **0.69** | 6.64 | 72.6 | **11.1** |
-| Metadata + range + JSON | **1.26** | 6.96 | 69.8 | **15.6** |
-| NOT phrase + agent + tier | **0.99** | 15.36 | 62.9 | **11.4** |
-| Scoped phrase | 13.47 | **8.10** | 106.6 | **24.6** |
-| `*infix*` (no index help for ClickHouse) | 12.30 | **7.22** | 85.8 | **22.6** |
-| Boolean OR + NOT | 12.95 | **11.32** | 86.5 | **20.3** |
-| Boolean combo (phrase + tier + >24h) | **8.53** | 11.87 | 80.8 | **34.0** |
+| Exact identifier `rate_limit_exceeded` | **0.99** | 7.84 | **5.1** | 28.0 |
+| Prefix `rate_limit*` | **0.98** | 8.44 | **4.6** | 13.7 |
+| Metadata + range + JSON | **1.53** | 9.26 | **4.8** | 19.8 |
+| NOT phrase + agent + tier | **1.42** | 18.18 | **5.8** | 16.8 |
+| Scoped phrase | 13.08 | **10.76** | **16.1** | 25.7 |
+| `*infix*` (no index help for ClickHouse) | 18.22 | **13.67** | **21.8** | 32.7 |
+| Boolean OR + NOT | **18.43** | 18.61 | **21.8** | 29.6 |
+| Boolean combo (phrase + tier + >24h) | **10.96** | 12.85 | **15.3** | 37.4 |
 
-Storage is similar (Kura 15.62 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 2-vCPU / 8 GB container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–16×, ClickHouse is mostly ahead on phrase-verified and `*infix*` counts (up to ~1.7×), and ClickHouse is **2–7× faster at returning the newest 20 rows with text** (11–34 ms vs Kura's 50–107 ms). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
+Storage is similar (Kura 15.79 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 8-vCPU container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–13×, ClickHouse is still ahead on phrase-verified and `*infix*` counts (up to ~1.3×), and with adaptive pages Kura now also returns the newest 20 rows with text **1.4–5.5× faster** than ClickHouse (it was 2–5× slower before: 63–103 ms vs 15–38 ms on this machine). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
 
 ### Scorecard
 

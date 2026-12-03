@@ -13,7 +13,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `auth`, `access_log`, `dst`, `fuzz_tests`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `hits`, `pagesize`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `auth`, `access_log`, `dst`, `fuzz_tests`).
   - Every HTTP route is registered through `auth::RouteTable` and needs a role in `auth::ROUTE_POLICY` (`public`, `ingest`, `read`, `admin`) plus a row in the `auth_tests` route-by-role `MATRIX`; `cargo test` fails otherwise and the middleware denies unclassified routes. Tokens come from `--ingest-token`, `--read-token`, `--admin-token`, and a reloadable `--tokens-file`; off loopback, trace routes fail closed without a token. Never log span payload text in `access_log.rs`.
   - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly via `GET /v1/duckdb/view.sql` (`kura_spans`, `kura_traces`, `kura_threads`, plus `kura_annotations` over cached `/v1/annotations.parquet`) with zero extra bytes.
   - Late evaluator scores/labels (targeting traces, spans, or whole `thread_id`s) live in immutable compacted `annotations/{ulid}.kannot` objects referenced in `CURRENT` (v2 manifest with persisted `retired_runs`, `recent_ops`, and `revoked_run_ids`).
@@ -23,6 +23,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `src/kura_bench/` — Frozen Phase 1 deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
 - `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
+- `scripts/bench_phase1_local.py` — Phase 1 dataset in local `--data-dir` mode: storage breakdown plus `POST /v1/search` count and count + newest-20-hits latency. Run it next to Bench v2 for every Parquet layout or read-path change (shared-context prompts make Phase 1 storage the sensitive one).
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
 - `scripts/check_file_length.py` — CI check that no non-ignored `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
@@ -48,6 +49,9 @@ uv run pytest tests/ -v
 
 # Bench v2: realistic-vocabulary complex search + DuckDB parity (local --data-dir, zero Docker)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Phase 1 storage + search-hit latency in local --data-dir mode (zero Docker; needs .data/medium)
+uv run scripts/bench_phase1_local.py --dataset-dir .data/medium
 
 # Bench v2 + ClickHouse text-index baseline (embedded chdb, zero Docker)
 uv run scripts/bench_clickhouse.py --spans 20000

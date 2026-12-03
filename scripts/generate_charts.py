@@ -332,20 +332,20 @@ def render_scale_1m_svg() -> str:
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode on a 2-vCPU / 8 GB cloud container, main binary with 8 MiB data pages
-# (column-window + offset-index phrase verification): 20,000 realistic 45k-vocab agent spans
-# (15.62 MB total) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts
+# Local --data-dir mode on an 8-vCPU cloud container (mean of two 5-run medians), adaptive page
+# layout + page-skipping parallel hit reads: 20,000 realistic 45k-vocab agent spans
+# (15.79 MB total) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts
 # AND newest-20 hit IDs/order.
 # Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Prefix wildcard (tool:rate_limit*)", 0.44, 5.75, 56.06, 49.52),
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.85, 8.06, 60.68, 67.40),
-    ("Metadata + range + JSON (duration>30s)", 0.92, 4.38, 58.39, 60.28),
-    ("NOT quoted phrase + agent + JSON tier", 1.07, 9.76, 66.98, 72.01),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 10.49, 11.16, 91.97, 60.37),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 11.71, 13.20, 93.34, 75.67),
-    ("Infix wildcard (*watchdog* across all fields)", 12.63, 207.51, 85.55, 258.59),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 12.91, 66.00, 99.98, 115.92),
+    ("Prefix wildcard (tool:rate_limit*)", 1.0, 5.3, 6.1, 37.1),
+    ("Exact error ID (tool:rate_limit_exceeded)", 1.5, 5.7, 5.8, 35.7),
+    ("Metadata + range + JSON (duration>30s)", 1.5, 4.9, 5.6, 34.5),
+    ("NOT quoted phrase + agent + JSON tier", 2.0, 8.0, 5.9, 37.3),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 14.0, 8.4, 18.9, 35.5),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 12.3, 7.6, 16.4, 35.5),
+    ("Infix wildcard (*watchdog* across all fields)", 18.1, 63.1, 22.6, 89.4),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 18.5, 26.9, 23.2, 64.2),
 ]
 
 
@@ -425,7 +425,7 @@ def render_complex_search_svg() -> str:
     py = h - 44
     lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">2-vCPU container · Token/metadata counts: 0.44–1.07 ms (4.8–13.1× faster) · Count + newest 20 hits: 56–100 ms</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">8-vCPU container · Token/metadata counts: 1.0–2.0 ms (3–5× faster) · Count + newest 20 hits: 5.6–23 ms</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

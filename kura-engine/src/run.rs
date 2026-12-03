@@ -35,19 +35,11 @@ use crate::model::{
     span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
     ThreadSummary, TraceId, TraceSpan,
 };
+use crate::pagesize::{choose_page_layout, PageLayout};
 use crate::store::RunIo;
 
-const MAX_ROW_GROUP_ROWS: usize = 2_048;
-const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
-/// Target uncompressed data-page size. Kept large on purpose: Zstd compresses each page
-/// independently, and agent prompts repeat long shared context (system prompts, conversation
-/// history) across spans, so big pages let it deduplicate across rows. On the Phase 1 50k dataset,
-/// 512 KiB pages made Parquet 2.8x larger (18.7 -> 52.4 MB) and 2 MiB pages ~1.5x larger.
-/// Multi-page column chunks still benefit from offset-index page skipping in `TextColumnReader`
-/// (`load_page_skip_metadata`).
-const DATA_PAGE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
-/// Rows per write mini-batch (the page-size limit is checked between mini-batches).
-const WRITE_BATCH_ROWS: usize = 1024;
+pub(crate) const MAX_ROW_GROUP_ROWS: usize = 2_048;
+pub(crate) const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
 /// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns).
@@ -752,15 +744,15 @@ fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
 }
 
 /// Encode canonical spans into a standard Parquet byte buffer (shared by `build_run` and `POST /v1/export`).
-pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32, layout: PageLayout) -> Result<Vec<u8>> {
     let schema = span_arrow_schema();
     let mut props_builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(
             ZstdLevel::try_new(zstd_level).unwrap_or_default(),
         ))
         .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
-        .set_data_page_size_limit(DATA_PAGE_SIZE_LIMIT)
-        .set_write_batch_size(WRITE_BATCH_ROWS);
+        .set_data_page_size_limit(layout.page_bytes)
+        .set_write_batch_size(layout.batch_rows);
     for wide_col in ["prompt", "completion", "tool_io_text", "attributes_json"] {
         let path = ColumnPath::new(vec![wide_col.to_string()]);
         props_builder = props_builder
@@ -832,7 +824,7 @@ pub(crate) fn build_run(
     let max_thread_id = spans.last().unwrap().thread_id.0.clone();
 
     // 1. Write Parquet with bounded row groups and tuned wide-column Zstd settings.
-    let parquet_buf = encode_spans_parquet(&spans, zstd_level)?;
+    let parquet_buf = encode_spans_parquet(&spans, zstd_level, choose_page_layout(&spans, kind, zstd_level))?;
 
     // 2. Extract exact Parquet footer + per-row-group contiguous byte ranges
     let parquet_bytes = Bytes::from(parquet_buf);
@@ -1053,12 +1045,12 @@ pub(crate) fn build_run(
 /// column chunks) + its cached footer bytes.
 /// Guarantees zero extra S3 GETs or HEADs during Parquet decoding.
 #[derive(Clone)]
-struct SingleRowGroupReader {
-    parquet_len: u64,
-    rg_offset: u64,
-    rg_bytes: Bytes,
-    footer_offset: u64,
-    footer_bytes: Bytes,
+pub(crate) struct SingleRowGroupReader {
+    pub(crate) parquet_len: u64,
+    pub(crate) rg_offset: u64,
+    pub(crate) rg_bytes: Bytes,
+    pub(crate) footer_offset: u64,
+    pub(crate) footer_bytes: Bytes,
 }
 
 impl Length for SingleRowGroupReader {
@@ -1155,7 +1147,7 @@ impl ChunkReader for PageIndexRegion {
 }
 
 /// Decode the Thrift `FileMetaData` from cached footer bytes (`metadata | len | PAR1`).
-fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaData> {
+pub(crate) fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaData> {
     if footer_bytes.len() < 8 {
         return Err(KuraError::CorruptData("parquet footer shorter than 8 bytes".into()));
     }
@@ -1343,12 +1335,12 @@ pub(crate) async fn load_cols(io: &RunIo, run: &RunRef) -> Result<Option<Arc<Col
 
 /// Column indices needed by Query (a) trace load and Query (d) thread reconstruct.
 /// Skips `model`, `provider`, `tool_name`, `arrival_time_ms`, tokens, cost, and `attributes_json`.
-const QUERY_COL_INDICES: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 18, 19, 20];
+pub(crate) const QUERY_COL_INDICES: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 18, 19, 20];
 
 /// Column indices needed by the exact FTS fallback scan (`agent`, `prompt`, `completion`, `tool_io_text`).
 const FTS_FALLBACK_COL_INDICES: [usize; 4] = [5, 18, 19, 20];
 
-fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
+pub(crate) fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
     let n = batch.num_rows();
     let col_str = |idx: usize| -> &StringArray {
         batch
@@ -1421,7 +1413,7 @@ fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
     Ok(spans)
 }
 
-fn build_row_selection(rg: &RowGroupRange, intervals: &[(u32, u32)]) -> Option<RowSelection> {
+pub(crate) fn build_row_selection(rg: &RowGroupRange, intervals: &[(u32, u32)]) -> Option<RowSelection> {
     let rg_len = rg.row_end.saturating_sub(rg.row_start) as usize;
     let mut local: Vec<(usize, usize)> = Vec::new();
     for &(lo, hi) in intervals {

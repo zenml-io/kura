@@ -12,7 +12,7 @@
 \*   - Safe non-recursive orphan GC over `runs/` AND `annotations/` with pre-delete fencing CAS
 \*
 \* Synced to commit: ac88cd2444b05b809b3c86b2d2b8d48cd6fba933
-\* Covered-files digest (SHA-256): 58d98dd2674b1969bcabc4a50af790234c84885cf0e14c8f4de5f395737dd3fe
+\* Covered-files digest (SHA-256): 2873fd3070ca1412d9ec0ccdb270a8769958cecb7eea0f3b893d04376a7c4822
 \*   (kura-engine/src/{catalog.rs, engine.rs, local_store.rs, store.rs}; machine-checked by
 \*   `uv run scripts/check_manifest_sync.py`, which recomputes the digest and must match SKILL.md)
 \* Model checker: everystate 0.4.2 (`everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla`)
