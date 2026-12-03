@@ -14,6 +14,7 @@ mod local_store;
 pub mod mcp;
 mod metrics;
 mod model;
+mod par_decode;
 mod query;
 mod run;
 mod search;
