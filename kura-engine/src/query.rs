@@ -1079,10 +1079,8 @@ pub(crate) async fn execute_complex_search_with_max_limit(
     for (run_idx, mut ords) in by_run {
         ords.sort_unstable();
         let run = runs_newest[run_idx];
-        let intervals = ordinals_to_intervals(&ords);
         let routes = load_routes(io, run).await?;
-        let rgs = select_overlapping_row_groups(&routes.row_groups, &intervals);
-        let spans = read_row_groups_trace_spans(io, run, &routes, &rgs, &intervals).await?;
+        let spans = crate::hits::read_hit_spans(io, run, &routes, &ords).await?;
         for s in &spans {
             hits.push(span_to_complex_hit(s, &snippet_needle));
         }

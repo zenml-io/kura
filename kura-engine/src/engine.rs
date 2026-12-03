@@ -27,6 +27,7 @@ use crate::model::{
     ThreadPatternResponse, ThreadSummary, TraceDiffRequest, TraceDiffResponse, TraceId,
     TracePatternQuery, TracePatternResponse, TraceSpan,
 };
+use crate::pagesize::PageLayout;
 use crate::query::{
     eval_tail_run, execute_complex_search, execute_complex_search_with_max_limit,
     execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
@@ -2019,7 +2020,7 @@ impl Kura {
             ExportFormat::Parquet => {
                 let zstd_level = self.cfg.compact_zstd_level;
                 let buf = tokio::task::spawn_blocking(move || {
-                    encode_spans_parquet(&spans, zstd_level)
+                    encode_spans_parquet(&spans, zstd_level, PageLayout::LARGE)
                 })
                 .await
                 .map_err(|e| KuraError::Internal(format!("export parquet join: {e}")))??;
