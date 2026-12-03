@@ -4,7 +4,9 @@
 //! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
 //! or manifest internals.
 
+mod access_log;
 mod aggregate;
+pub mod auth;
 mod bloom;
 mod catalog;
 mod disk_cache;
@@ -23,9 +25,21 @@ mod store;
 mod trajectory;
 mod wire;
 #[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
+mod auth_runtime_tests;
+#[cfg(test)]
 mod dst;
 #[cfg(test)]
+mod dst_conform;
+#[cfg(test)]
+mod dst_workloads;
+#[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gdpr_delete_tests;
+#[cfg(test)]
+mod grace_timer_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,

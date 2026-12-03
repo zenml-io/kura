@@ -30,6 +30,8 @@ export KURA_S3_PREFIX="kura-prod"
 export KURA_S3_ACCESS_KEY="..."
 export KURA_S3_SECRET_KEY="..."
 export KURA_ADMIN_TOKEN="change-me-to-a-long-random-secret"
+export KURA_READ_TOKEN="another-long-random-secret"
+export KURA_INGEST_TOKEN="a-third-long-random-secret"
 
 kura \
   --listen 0.0.0.0:18095 \
@@ -84,27 +86,84 @@ Kura uses a two-tier byte-range cache for immutable `.krun` objects:
 
 ## Lock down authentication
 
-Set `--admin-token` (or `KURA_ADMIN_TOKEN`) in every non-local deployment. Clients pass it as `Authorization: Bearer <token>`.
+Kura checks bearer tokens itself. Clients send `Authorization: Bearer <token>`. You do not need a reverse proxy for basic access control.
 
-Kura enforces admin auth in two cases:
+> **Breaking change:** Kura used to leave ingest and most read routes open on every listener. Now, when `--listen` is not a loopback address (for example `0.0.0.0:18095`), every route that returns or accepts trace content needs a valid token. If you bind off loopback and configure no tokens at all, those routes return `401 Unauthorized`. Configure tokens (below) before you upgrade a deployment that listens on `0.0.0.0`. Loopback listeners (`127.0.0.1`, `::1`) with no tokens configured stay open for local development.
 
-- Whenever `--admin-token` is configured (even on loopback).
-- Whenever `--listen` binds to a non-loopback address (for example `0.0.0.0:18095`). If you bind to a non-loopback address without setting `--admin-token`, every admin-guarded endpoint returns HTTP `401 Unauthorized`.
+### Roles
 
-Endpoints guarded by `--admin-token`:
+Each token has exactly one role:
 
-- `POST /v1/compact`
-- `POST /v1/admin/gc`
-- `POST /v1/admin/retention`
-- `POST /v1/admin/delete`
-- `GET /v1/annotations`, `POST /v1/annotations`
-- `GET /v1/annotations.parquet`, `HEAD /v1/annotations.parquet`
-- `POST /v1/aggregate`
-- `POST /v1/export`
-- `GET /v1/tail`
-- `POST /mcp` write tool (`kura_annotate`; read tools remain accessible)
+| Role | Can do | Typical holder |
+| :--- | :--- | :--- |
+| `ingest` | Write spans: `POST /v1/traces`, `POST /v1/ingest`. Cannot read anything back. | OpenTelemetry collectors and agent SDKs |
+| `read` | Every read route: search, trace and thread fetches, pattern queries, aggregate, export, `/v1/tail`, annotation reads, `/v1/runs`, DuckDB views, `/v1/stats`, `/metrics`, and MCP read tools. Cannot write. | Dashboards, DuckDB users, coding agents over MCP |
+| `admin` | Everything `ingest` and `read` can do, plus compaction, GC, retention, deletes, and annotation writes (`POST /v1/annotations`, MCP `kura_annotate`). | Operators, evaluation jobs that write scores |
 
-Note that `POST /v1/traces`, `POST /v1/ingest`, `POST /v1/search`, `GET /v1/traces/{id}`, `GET /v1/threads/{id}`, `GET /v1/runs/{id}.parquet`, `GET /metrics`, and `GET /` do not check `--admin-token`. Place Kura behind a reverse proxy, VPC, or private ingress if you need authentication on ingest and general reads.
+Only three routes never need a token, because none of them returns or accepts trace content: `GET /v1/healthz`, `GET /v1/readyz` (for load balancers), and `GET /` (the static UI page). The UI page's own API calls do need a token, and the built-in UI cannot send one. So whenever tokens are enforced (off loopback, or on loopback once any token is configured) the UI's data panels get `401` unless something in front of Kura, such as a reverse proxy, adds the header. See [`reference.md`](reference.md#http-endpoints) for the role each route needs.
+
+A token with the wrong role gets `403 Forbidden`. A missing or unknown token gets `401 Unauthorized`.
+
+### Single tokens from flags
+
+The simplest setup gives each role one token:
+
+```bash
+export KURA_INGEST_TOKEN="$(openssl rand -hex 32)"
+export KURA_READ_TOKEN="$(openssl rand -hex 32)"
+export KURA_ADMIN_TOKEN="$(openssl rand -hex 32)"
+kura --listen 0.0.0.0:18095 --data-dir /var/lib/kura
+```
+
+The flags are `--ingest-token`, `--read-token`, and `--admin-token` (environment variables `KURA_INGEST_TOKEN`, `KURA_READ_TOKEN`, `KURA_ADMIN_TOKEN`). The access log names these tokens `ingest`, `read`, and `admin`.
+
+Once you configure any token, Kura enforces tokens on loopback too.
+
+### Named tokens from a file (rotation without downtime)
+
+For more than one token per role, or to rotate tokens without a restart, point `--tokens-file` (`KURA_TOKENS_FILE`) at a JSON file:
+
+```json
+{
+  "tokens": [
+    { "name": "otel-collector", "role": "ingest", "token": "…long random secret…" },
+    { "name": "grafana", "role": "read", "token": "…long random secret…" },
+    { "name": "eval-swarm", "role": "admin", "token": "…long random secret…" }
+  ]
+}
+```
+
+Rules Kura checks when it loads the file:
+
+- `name` is 1–64 characters of `A-Z a-z 0-9 . _ -`, and is unique (also against the `admin` / `read` / `ingest` names of any flag tokens).
+- `role` is `ingest`, `read`, or `admin`.
+- `token` is printable ASCII with no spaces, and no two tokens share a secret.
+
+Kura refuses to start if the file is missing, invalid, or larger than 1 MiB, and it checks this before it opens storage, so a typo never fences out a running writer. While running, Kura re-reads the file at most once per second and reloads it when its contents change (it compares a hash of the bytes, not the modification time, so a same-length edit that keeps the old timestamp is still picked up). To rotate a token:
+
+1. Add the new token under a new name and save the file. Kura accepts both tokens within a second.
+2. Move your clients to the new token.
+3. Delete the old entry and save again. Kura rejects the old token within a second, and any open `/v1/tail` stream that the old token opened closes within a second too.
+
+If a reload fails (bad JSON, a duplicate name, a missing file), Kura logs an error once and keeps using the last valid token set, so a half-written file never locks every client out. It keeps checking every second, so fixing the file is enough to recover. Error messages give the line and column of a problem, never the values, so a secret pasted into the wrong field does not end up in the log. Write the file atomically (write a temporary file, then `mv` it into place) so Kura never reads a partial file. An empty `"tokens": []` list is valid and revokes every file token.
+
+You can use `--tokens-file` together with the flag tokens.
+
+Kura stores only a BLAKE3 hash of each token in memory and compares tokens in constant time.
+
+### Access log
+
+Kura writes one JSON line per request to a token-protected route on the `kura::access` log target, to `stderr`. The access log is on by default. Example:
+
+```json
+{"method":"POST","outcome":"allowed","query":"agent:checkout status:error","role":"read","route":"/v1/search","status":200,"token":"grafana","ts":"2026-12-03T10:15:02.118Z"}
+```
+
+Each line has `ts` (UTC), `token` (the token's name, never the secret; `loopback-unauthenticated` on an open loopback listener; `null` when no valid token was sent), `role`, `method`, `route` (the route template, such as `/v1/traces/{trace_id}`), `status`, and `outcome` (`allowed` or `denied`). Where the request carries them, the line also has `trace_ids`, `thread_id`, `run_id`, `query` (the search expression), `agent`, `annotation_key`, `mcp_method`, and `mcp_tool`.
+
+Kura copies only those named fields. It never logs prompts, completions, tool I/O, attributes, annotation comments, or any other span payload. Note that a search expression is logged as written, so a search for a quoted phrase records that phrase.
+
+DuckDB reads `/v1/runs/{id}.parquet` with many range requests, so one DuckDB query produces several access lines. To turn the access log off, set `RUST_LOG=warn,kura::access=off`. If you set `RUST_LOG` yourself, include `kura::access=info` to keep it.
 
 ## Protect latency with query guardrails
 
@@ -168,11 +227,11 @@ Every 10 minutes (or on `POST /v1/admin/gc`), the writer lists `runs/` and `anno
 
 - **Liveness:** `GET /v1/healthz` returns `200 OK` (`{"status":"ok"}`) while the HTTP server is up.
 - **Readiness:** `GET /v1/readyz` returns `200 OK` (`{"status":"ready","generation":...}`) when healthy, or `503 Service Unavailable` (`{"status":"fenced_out","generation":...}`) if another writer has fenced this process out.
-- **JSON stats:** `GET /v1/stats` returns generation, run counts, row counts, storage bytes, and cache weights.
+- **JSON stats:** `GET /v1/stats` returns generation, run counts, row counts, storage bytes, and cache weights. It needs a `read` token when tokens are enforced.
 
 ### Prometheus metrics (`GET /metrics`)
 
-Scrape `/metrics` for key operational signals:
+Scrape `/metrics` for key operational signals. When tokens are enforced, `/metrics` needs a `read` token: give Prometheus its own named token (`authorization: { credentials: <token> }` in the scrape config) so the access log shows its reads separately.
 
 | Metric | Type | What to alert on |
 | :--- | :--- | :--- |
@@ -187,5 +246,5 @@ Scrape `/metrics` for key operational signals:
 
 ### Logging and graceful shutdown
 
-- Control log verbosity with `RUST_LOG` (default `warn`), for example `RUST_LOG=info`. Logs always write to `stderr`.
+- Control log verbosity with `RUST_LOG` (default `warn,kura::access=info`, which keeps the [access log](#access-log) on), for example `RUST_LOG=info`. Logs always write to `stderr`.
 - Send `SIGTERM` (or `Ctrl-C`) for clean shutdown. Kura immediately closes `/v1/tail` SSE streams, stops accepting new connections, enforces a 10-second HTTP drain deadline, and drains background compaction and maintenance workers before exiting.

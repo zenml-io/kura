@@ -23,7 +23,10 @@ Run `kura --help` to inspect the installed binary's options.
 | `--read-only` | — | `false` | Open without fencing or locking; reject write APIs with `405`. |
 | `--replica-poll-ms <MS>` | — | `2000` | Interval for `--read-only` replicas to poll `CURRENT` ETag (minimum effective `100` ms). |
 | `--mcp-stdio` | — | `false` | Serve MCP JSON-RPC 2.0 on stdin/stdout instead of HTTP. |
-| `--admin-token <TOKEN>` | `KURA_ADMIN_TOKEN` | unset | Bearer token required on admin, aggregate, annotation, export, tail, and MCP write routes. |
+| `--admin-token <TOKEN>` | `KURA_ADMIN_TOKEN` | unset | Bearer token with the `admin` role (every route). Logged as `admin`. |
+| `--read-token <TOKEN>` | `KURA_READ_TOKEN` | unset | Bearer token with the `read` role (read, search, export, tail, MCP read tools). Logged as `read`. |
+| `--ingest-token <TOKEN>` | `KURA_INGEST_TOKEN` | unset | Bearer token with the `ingest` role (`POST /v1/traces`, `POST /v1/ingest` only). Logged as `ingest`. |
+| `--tokens-file <PATH>` | `KURA_TOKENS_FILE` | unset | JSON file of named tokens (`{"tokens": [{"name", "role", "token"}]}`), reloaded within a second of a change. See [operations.md](operations.md#named-tokens-from-a-file-rotation-without-downtime). |
 | `--wal-zstd-level <N>` | — | `3` | Zstd compression level for ingested WAL `.krun` files. |
 | `--compact-zstd-level <N>` | — | `6` | Zstd compression level for compacted `.krun` files. |
 | `--compact-batch-max-rows <N>` | — | `55000` | Maximum rows merged per background compaction step. |
@@ -40,66 +43,67 @@ Run `kura --help` to inspect the installed binary's options.
 
 ## HTTP endpoints
 
-"Admin auth" means `Authorization: Bearer <token>` is required whenever `--admin-token` is set or `--listen` is bound to a non-loopback address.
+The **Role** column is the token role a route needs (`admin` covers every role). Kura enforces roles whenever `--listen` is not a loopback address or any token is configured; clients send `Authorization: Bearer <token>`. A missing or unknown token gets `401`, a token with the wrong role gets `403`. On a loopback listener with no tokens configured, every route is open. `public` routes never need a token. See [Lock down authentication](operations.md#lock-down-authentication).
 
 ### Ingest
 
-| Method & Path | Admin auth | Description |
+| Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `POST /v1/traces` | No | Ingest OTLP/protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`). Supports `Content-Encoding: gzip` and `zstd`. Max 256 MiB decompressed. |
-| `POST /v1/ingest` | No | Ingest canonical JSON `{ "batch_id"?, "spans": [...] }`. Supports `gzip` and `zstd`. Max 256 MiB decompressed. |
+| `POST /v1/traces` | ingest | Ingest OTLP/protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`). Supports `Content-Encoding: gzip` and `zstd`. Max 256 MiB decompressed. |
+| `POST /v1/ingest` | ingest | Ingest canonical JSON `{ "batch_id"?, "spans": [...] }`. Supports `gzip` and `zstd`. Max 256 MiB decompressed. |
 
 ### Query, search, and analytics
 
-| Method & Path | Admin auth | Description |
+| Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `POST /v1/search` | No | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. |
-| `POST /v1/aggregate` | Yes | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
-| `POST /v1/traces/query` | No | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
-| `POST /v1/threads/query` | No | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
-| `POST /v1/traces/diff` | No | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "..." }`. |
-| `GET /v1/threads` | No | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
-| `GET /v1/traces/{trace_id}` | No | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
-| `GET /v1/threads/{thread_id}` | No | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
-| `POST /v1/spans/filter` | No | Top-K narrow metadata filter. Body: `{ agent, status, window_start_ms, window_end_ms, top_k }`. |
-| `GET /v1/search/count-by-agent` | No | Legacy substring count grouped by agent (`?q=...`). |
-| `GET /v1/search/spans` | No | Legacy substring search with snippets (`?q=...&limit=50`). |
-| `GET /v1/tail` | Yes | Live Server-Sent Events stream of newly committed spans matching `?q=...`. Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
+| `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. |
+| `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
+| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
+| `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
+| `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "..." }`. |
+| `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
+| `GET /v1/traces/{trace_id}` | read | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
+| `GET /v1/threads/{thread_id}` | read | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
+| `POST /v1/spans/filter` | read | Top-K narrow metadata filter. Body: `{ agent, status, window_start_ms, window_end_ms, top_k }`. |
+| `GET /v1/search/count-by-agent` | read | Legacy substring count grouped by agent (`?q=...`). |
+| `GET /v1/search/spans` | read | Legacy substring search with snippets (`?q=...&limit=50`). |
+| `GET /v1/tail` | read | Live Server-Sent Events stream of newly committed spans matching `?q=...`. Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
 
 ### Annotations, export, DuckDB, and MCP
 
-| Method & Path | Admin auth | Description |
+| Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `GET /v1/annotations` | Yes | List effective live annotations. Optional filters: `trace_id`, `thread_id`, `key`. |
-| `POST /v1/annotations` | Yes | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
-| `GET /v1/annotations.parquet` | Yes | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
-| `POST /v1/export` | Yes | Export matching traces (`{ q?, trace_ids?, format?, limit? }`) as `"jsonl"` (default) or `"parquet"`. Caps: 2,000 traces, 50,000 spans, 64 MiB. |
-| `GET /v1/duckdb/view.sql` | No | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. |
-| `GET /v1/runs` | No | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
-| `GET /v1/runs/{id}.parquet` | No | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
-| `POST /mcp` | Writes only | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Admin auth is required for `kura_annotate`. |
+| `GET /v1/annotations` | read | List effective live annotations. Optional filters: `trace_id`, `thread_id`, `key`. |
+| `POST /v1/annotations` | admin | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
+| `GET /v1/annotations.parquet` | read | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
+| `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit? }`) as `"jsonl"` (default) or `"parquet"`. Caps: 2,000 traces, 50,000 spans, 64 MiB. |
+| `GET /v1/duckdb/view.sql` | read | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. With `source=http` on a server that enforces tokens, the SQL starts with a DuckDB `CREATE OR REPLACE SECRET` that sends `Authorization: Bearer <KURA_READ_TOKEN>`; replace the placeholder with a real token. |
+| `GET /v1/runs` | read | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
+| `GET /v1/runs/{id}.parquet` | read | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
+| `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read`; the `kura_annotate` tool also needs `admin` (otherwise it returns an MCP tool error). |
 
 ### Admin, UI, and observability
 
-| Method & Path | Admin auth | Description |
+| Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `POST /v1/compact` | Yes | Compact all live WAL runs and annotation batches. |
-| `POST /v1/admin/gc` | Yes | Run configured retention expiry and fenced orphan GC. |
-| `POST /v1/admin/retention` | Yes | Run content-aware retention (`{ retention_days, keep_errors?, keep_annotated? }`). |
-| `POST /v1/admin/delete` | Yes | Targeted GDPR/PII erasure (`{ thread_id?, trace_id?, attr_path?, attr_value? }` with `AND` semantics). |
-| `GET /` | No | Built-in zero-dependency trace explorer web UI. |
-| `GET /v1/healthz` | No | Liveness check (`200 OK`). |
-| `GET /v1/readyz` | No | Readiness check (`200 OK` if active, `503` if fenced out). |
-| `GET /v1/stats` | No | Live engine generation, run counts, storage bytes, and cache metrics. |
-| `GET /metrics` | No | Prometheus text exposition metrics (`0.0.4`). |
+| `POST /v1/compact` | admin | Compact all live WAL runs and annotation batches. |
+| `POST /v1/admin/gc` | admin | Run configured retention expiry and fenced orphan GC. |
+| `POST /v1/admin/retention` | admin | Run content-aware retention (`{ retention_days, keep_errors?, keep_annotated? }`). |
+| `POST /v1/admin/delete` | admin | Targeted GDPR/PII erasure (`{ thread_id?, trace_id?, attr_path?, attr_value? }` with `AND` semantics). |
+| `GET /` | public | Built-in zero-dependency trace explorer web UI. |
+| `GET /v1/healthz` | public | Liveness check (`200 OK`). |
+| `GET /v1/readyz` | public | Readiness check (`200 OK` if active, `503` if fenced out). |
+| `GET /v1/stats` | read | Live engine generation, run counts, storage bytes, and cache metrics. |
+| `GET /metrics` | read | Prometheus text exposition metrics (`0.0.4`). |
 
 ### Common HTTP error codes
 
 | Status | Meaning |
 | :--- | :--- |
 | `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, or field length violation. |
-| `401 Unauthorized` | Missing or invalid `--admin-token` bearer token. |
-| `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica. |
+| `401 Unauthorized` | Missing or unknown bearer token, more than one `Authorization` header, or off loopback with no tokens configured. |
+| `403 Forbidden` | Valid token whose role does not cover the route (for example an `ingest` token on `POST /v1/search`). |
+| `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica, or a method the route does not support (for example `GET /v1/search`). |
 | `409 Conflict` | Manifest CAS conflict on a non-ingest operation. |
 | `412 Precondition Failed` | `If-Match` ETag mismatch on `/v1/annotations.parquet` (retry read). |
 | `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |
@@ -177,7 +181,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
 
 - `kura_stats` (`{}`)
 - `kura_search` (`{ q, limit?, count?, group_by?, return? }`)
