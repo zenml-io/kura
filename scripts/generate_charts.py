@@ -35,15 +35,17 @@ WARM_MS = [
     ("Thread Reconstruct (135)", {"kura": 11.37, "parquet": 54.15, "vortex": 148.08, "zenith": 10.13}),
 ]
 
+# Storage and cold trace-load bytes/GETs re-measured on current main (Phase 1 50k dataset; storage and
+# bytes/GETs are deterministic and identical to the pre-page-skipping binary).
 STORAGE_MB = [
-    ("kura", "Kura (Parquet+idx)", 22.4, "22.4 MB"),
+    ("kura", "Kura (Parquet+idx)", 35.6, "35.6 MB (18.7 Parquet + idx)"),
     ("parquet", "DuckDB Parquet", 20.8, "20.8 MB (no FTS)"),
     ("vortex", "DuckDB Vortex", 173.8, "173.8 MB"),
     ("zenith", "Zenith (PAX)", 633.7, "633.7 MB (28×)"),
 ]
 
 COLD_READ_MB = [
-    ("kura", "Kura", 0.47, "0.47 MB · 2 GETs"),
+    ("kura", "Kura", 0.51, "0.51 MB · 2 GETs"),
     ("parquet", "DuckDB Parquet", 1.01, "1.01 MB · 13 GETs"),
     ("vortex", "DuckDB Vortex", 26.20, "26.2 MB · 5 GETs"),
     ("zenith", "Zenith", 633.70, "633.7 MB · full seg"),
@@ -245,7 +247,7 @@ def render_storage_svg() -> str:
 
     lines.append('  <rect x="26" y="250" width="728" height="36" rx="8" class="pill-bg"/>')
     lines.append(
-        '  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.34 MB stored · 1.29 MB read (2 GETs) · 402 MB RSS (vs. DuckDB 695 MB, Zenith 821 MB)</text>'
+        '  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.61 MB stored · 1.29 MB read (2 GETs) · 402 MB RSS (vs. DuckDB 695 MB, Zenith 821 MB)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -330,20 +332,20 @@ def render_scale_1m_svg() -> str:
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode on Apple M5 Pro (18 cores, 24 GB RAM), combined main binary (column-window reads +
-# 512 KiB page-skipping + HashMap postings): 20,000 realistic 45k-vocab agent spans (15.78 MB total,
-# ingest 2.55s, compact 1.70s) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity
-# on counts AND newest-20 hit IDs/order.
+# Local --data-dir mode on a 2-vCPU / 8 GB cloud container, main binary with 8 MiB data pages
+# (page-skipping reads + column-window phrase verification): 20,000 realistic 45k-vocab agent spans
+# (15.62 MB total) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts
+# AND newest-20 hit IDs/order.
 # Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Prefix wildcard (tool:rate_limit*)", 0.34, 1.22, 5.38, 5.47),
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.38, 1.23, 5.97, 5.64),
-    ("Metadata + range + JSON (duration>30s)", 0.47, 1.12, 6.12, 5.48),
-    ("NOT quoted phrase + agent + JSON tier", 0.52, 1.72, 5.03, 5.81),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 4.38, 1.95, 10.43, 6.36),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 5.07, 2.15, 10.82, 7.02),
-    ("Infix wildcard (*watchdog* across all fields)", 6.08, 19.37, 12.13, 23.62),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 6.28, 5.47, 11.95, 9.69),
+    ("Prefix wildcard (tool:rate_limit*)", 0.44, 5.75, 56.06, 49.52),
+    ("Exact error ID (tool:rate_limit_exceeded)", 0.85, 8.06, 60.68, 67.40),
+    ("Metadata + range + JSON (duration>30s)", 0.92, 4.38, 58.39, 60.28),
+    ("NOT quoted phrase + agent + JSON tier", 1.07, 9.76, 66.98, 72.01),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 10.49, 11.16, 91.97, 60.37),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 11.71, 13.20, 93.34, 75.67),
+    ("Infix wildcard (*watchdog* across all fields)", 12.63, 207.51, 85.55, 258.59),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 12.91, 66.00, 99.98, 115.92),
 ]
 
 
@@ -423,7 +425,7 @@ def render_complex_search_svg() -> str:
     py = h - 44
     lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">Apple M5 Pro · Token/metadata counts: 0.34–0.52 ms (2.4–3.6× faster) · Count + newest 20 hits: 5.0–12.1 ms</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">2-vCPU container · Token/metadata counts: 0.44–1.07 ms (4.8–13.1× faster) · Count + newest 20 hits: 56–100 ms</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

@@ -11,7 +11,7 @@ Before writing engine code, we built a realistic agent-trace benchmark and teste
 - **[Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store): fast once data is in RAM, *but* it inflated 1.27 GB of traces into **634 MB** (30× bigger than Parquet), downloaded the entire 634 MB file just to show 9 spans (**2.2 s** cold), required Postgres, rejected binary OTLP (`HTTP 415`), and returned empty reads for ~1 s right after compaction.
 - **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**5.3–6.3 s** at 1M spans), warm queries still hit S3 to check headers (~50–80 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
 
-**What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**22 MB** at 50k spans, **462 MB** for 1M spans / 26.7 GB raw), packs 4 tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
+**What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**36 MB** at 50k spans and **746 MB** for 1M spans / 26.7 GB raw, of which Parquet is 19 MB / 386 MB and the rest is the search sidecars), packs 4 tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
 - **28× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
 - **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
@@ -47,16 +47,16 @@ The S3 benchmarks use a frozen synthetic AI agent workload (multi-turn threads, 
 
 ### 2. Scaling to 1,000,000 spans (26.7 GB raw)
 
-At 20× the data (1,000,008 spans, 462 MB on S3), DuckDB's linear prompt search slows to **5.3–6.3 seconds** and needs **1.5–1.7 GB RAM** per query. Kura lazily decodes matching FTS postings in parallel (**1.94 ms** warm RAM, **48 ms** NVMe restart, **278 ms** cold S3), prunes runs with per-run Bloom filters (**71–76 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
+At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search slows to **5.3–6.3 seconds** and needs **1.5–1.7 GB RAM** per query. Kura lazily decodes matching FTS postings in parallel (**1.94 ms** warm RAM, **48 ms** NVMe restart, **278 ms** cold S3), prunes runs with per-run Bloom filters (**71–76 ms** cold trace/thread loads), and serves warm NVMe restarts with **0 S3 requests**.
 
 ![1 Million Spans Scale Benchmark: Kura vs DuckDB Parquet](docs/assets/scale_1m.svg)
 
 ### 3. Complex text search & zero-ETL DuckDB (Bench v2)
 
-On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; ingest 2.55 s, compact 1.70 s, 15.78 MB total on Apple M5 Pro, 18 cores / 24 GB RAM), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
+On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.62 MB total; measured on a 2-vCPU / 8 GB cloud container), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
 
-- **Counts:** token and metadata queries answer in **0.34–0.52 ms** over local HTTP (2.4–3.6× faster than 18-thread in-process DuckDB; 5–16× faster on a 2-vCPU box); phrase-verified queries take **4.4–5.1 ms**; `*infix*` takes **6.1 ms** (3.2× faster than DuckDB).
-- **Count + newest 20 hits** (what a UI needs): **5.0–12.1 ms** across all 8 queries. Runs are written with 512 KiB data pages, each run's Parquet offset index skips untouched pages without decompressing them, and phrase verification fetches only the contiguous byte window covering the needed text column(s).
+- **Counts:** token and metadata queries answer in **0.44–1.07 ms** over local HTTP (5–13× faster than in-process DuckDB); phrase-verified queries take **10.5–12.9 ms** (at par with DuckDB); `*infix*` takes **12.6 ms** (16× faster).
+- **Count + newest 20 hits** (what a UI needs): **56–100 ms**, roughly at par with DuckDB (0.7–1.2×; 3.0× faster on `*infix*`). This path decodes the wide `prompt` column of every touched row group to build snippets, and is the main open optimization target. Runs keep 8 MiB data pages on purpose: smaller pages made these hits 3× faster but grew Parquet 2.9× on the Phase 1 dataset, because Zstd only deduplicates the long shared context agent prompts repeat across spans within a single page.
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
@@ -66,22 +66,22 @@ On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Do
 
 | Query (5-run median, ms) | Kura count | ClickHouse count | Kura count + top 20 | ClickHouse count + top 20 |
 | :--- | ---: | ---: | ---: | ---: |
-| Exact identifier `rate_limit_exceeded` | **0.46** | 1.70 | **6.17** | 7.72 |
-| Prefix `rate_limit*` | **0.40** | 1.60 | 5.47 | **3.09** |
-| Metadata + range + JSON | **0.69** | 1.76 | 7.95 | **4.11** |
-| NOT phrase + agent + tier | **0.54** | 4.32 | **5.17** | 7.37 |
-| Scoped phrase | **4.73** | 6.66 | 11.02 | **7.11** |
-| `*infix*` (no index help for ClickHouse) | 6.23 | **2.60** | 12.62 | **8.33** |
-| Boolean OR + NOT | 6.34 | **3.72** | 11.87 | **6.07** |
-| Boolean combo (phrase + tier + >24h) | 4.57 | **4.24** | 10.28 | **10.09** |
+| Exact identifier `rate_limit_exceeded` | **0.47** | 6.20 | 49.8 | **24.4** |
+| Prefix `rate_limit*` | **0.69** | 6.64 | 72.6 | **11.1** |
+| Metadata + range + JSON | **1.26** | 6.96 | 69.8 | **15.6** |
+| NOT phrase + agent + tier | **0.99** | 15.36 | 62.9 | **11.4** |
+| Scoped phrase | 13.47 | **8.10** | 106.6 | **24.6** |
+| `*infix*` (no index help for ClickHouse) | 12.30 | **7.22** | 85.8 | **22.6** |
+| Boolean OR + NOT | 12.95 | **11.32** | 86.5 | **20.3** |
+| Boolean combo (phrase + tier + >24h) | **8.53** | 11.87 | 80.8 | **34.0** |
 
-Storage is similar (Kura 15.78 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; load+index 0.7 s on Apple M5 Pro). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token, metadata, and scoped-phrase **counts** (up to 8× faster), and with page-skipping + column-window reads Kura is now competitive on **count + newest 20 hits** (5.2–12.6 ms over local HTTP vs ClickHouse's 3.1–10.1 ms in-process — ahead on exact ID and NOT-phrase, tied on boolean combo, ~1.5–1.9× behind on prefix/metadata/infix/OR). ClickHouse's SIMD scan still wins `*infix*` counts by ~2.4×. This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
+Storage is similar (Kura 15.62 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 2-vCPU / 8 GB container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–16×, ClickHouse is mostly ahead on phrase-verified and `*infix*` counts (up to ~1.7×), and ClickHouse is **2–7× faster at returning the newest 20 rows with text** (11–34 ms vs Kura's 50–107 ms). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
 
 ### Scorecard
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
 | :--- | :---: | :---: | :---: | :---: |
-| **Storage on S3** (50k / 1M spans) | **22.4 MB / 462 MB** | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
+| **Storage on S3** (50k / 1M spans) | 35.6 MB / 746 MB | 20.8 MB / 434 MB | 173.8 MB / — | 633.7 MB / — |
 | **Cold trace load** (50k / 1M) | **61 ms / 71 ms** | 166 ms / 288 ms | 159 ms / — | 2,199 ms / — |
 | **Warm keyword search** (50k / 1M) | **0.9 ms / 1.94 ms** | 222 ms / 5,339 ms | 868 ms / — | 4.2 ms / — |
 | **Post-restart NVMe (1M, 0 S3 calls)** | **6–48 ms** | 65–5,339 ms (27 HEADs) | — | — |

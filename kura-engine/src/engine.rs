@@ -3044,11 +3044,12 @@ mod tests {
         };
 
         let engine = Kura::open_in_memory(Config::default()).await.unwrap();
-        // ~16 KB distinct prompts => the `prompt` column spans many 512 KiB data pages.
-        let n: u128 = 600;
+        // 1,500 rows x ~8.5 KB prompts in one row group (~12.7 MB raw): the writer checks the
+        // 8 MiB page limit after each 1,024-row mini-batch, so `prompt` spans two data pages.
+        let n: u128 = 1_500;
         let mut spans = Vec::new();
         for i in 0..n {
-            let prompt = format!("row-{i} marker{} ", i % 7).repeat(1_200);
+            let prompt = format!("row-{i} marker{} ", i % 7).repeat(600);
             let status = if i % 13 == 0 { "error" } else { "ok" };
             let thread = format!("thread-{:03}", i / 18);
             spans.push(make_span(
@@ -3082,7 +3083,7 @@ mod tests {
             .expect("new runs must carry Parquet offset indexes");
         let offsets = meta.metadata().offset_index().expect("offset index loaded");
         let prompt_pages = offsets[0][18].page_locations.len();
-        assert!(prompt_pages > 4, "prompt column should be paged finely, got {prompt_pages} pages");
+        assert!(prompt_pages >= 2, "prompt column should span several pages, got {prompt_pages}");
 
         // Reference: full uncached decode of every row, in row order.
         let all = read_all_run_spans_uncached(&engine.io, &run).await.unwrap();
@@ -3090,11 +3091,11 @@ mod tests {
 
         let selections: Vec<Vec<u32>> = vec![
             vec![0],
-            vec![599],
-            vec![5, 300, 599],
-            (100..140).collect(),
-            (0..600).step_by(37).collect(),
-            (0..600).filter(|o| o % 13 == 0 || o % 50 == 49).collect(),
+            vec![1_499],
+            vec![5, 1_023, 1_024, 1_499],
+            (1_000..1_060).collect(),
+            (0..1_500).step_by(37).collect(),
+            (0..1_500).filter(|o| o % 13 == 0 || o % 50 == 49).collect(),
         ];
         for ords in selections {
             let mut intervals: Vec<(u32, u32)> = Vec::new();
@@ -3474,10 +3475,8 @@ mod tests {
         let rows = engine.query_thread(&ThreadId("thread-000051".into())).await.unwrap();
         assert_eq!(rows.len(), 1);
         let gets_used = engine.io.s3_range_gets() - before_gets;
-        // In the 1 matching run: 1 GET for routes + 1 GET for its Parquet offset index (fetched
-        // concurrently with the row group and cached per run) + 1 GET for the row group = 3 GETs.
-        // Without Bloom pruning the 2 non-matching runs would add at least 2 more.
-        assert_eq!(gets_used, 3, "bloom filter should prune overlapping non-matching runs");
+        // 1 GET for routes + 1 GET for row group in the 1 matching run = 2 GETs (not 4+!)
+        assert_eq!(gets_used, 2, "bloom filter should prune overlapping non-matching runs");
     }
 
     #[tokio::test]
