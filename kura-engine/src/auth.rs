@@ -500,11 +500,16 @@ impl Authenticator {
         !self.is_loopback || !self.cli.is_empty() || self.file.is_some()
     }
 
+    /// Names and roles of the tokens currently loaded in memory without touching disk.
+    fn cached_token_names(&self) -> Vec<(String, Role)> {
+        let file = self.file.as_ref().map(|f| f.current.load_full()).unwrap_or_default();
+        self.cli.iter().chain(file.iter()).map(|e| (e.name.to_string(), e.role)).collect()
+    }
+
     /// Names and roles of the tokens currently accepted (never the secrets).
     pub fn token_names(&self) -> Vec<(String, Role)> {
         self.maybe_reload();
-        let file = self.file.as_ref().map(|f| f.current.load_full()).unwrap_or_default();
-        self.cli.iter().chain(file.iter()).map(|e| (e.name.to_string(), e.role)).collect()
+        self.cached_token_names()
     }
 
     /// Re-read the tokens file (at most once per `check_interval`) and swap in the new token
@@ -764,7 +769,7 @@ pub fn with_duckdb_auth(sql: String, source: &str, base_url: &str, auth_enforced
 /// Log the listener and auth mode at startup (token names only, never secrets).
 pub fn log_startup(auth: &Authenticator, listen_addr: &str, read_only: bool, is_loopback: bool) {
     let names: Vec<String> =
-        auth.token_names().into_iter().map(|(n, r)| format!("{n}:{}", r.as_str())).collect();
+        auth.cached_token_names().into_iter().map(|(n, r)| format!("{n}:{}", r.as_str())).collect();
     tracing::info!(
         addr = %listen_addr,
         read_only,
