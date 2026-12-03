@@ -65,6 +65,7 @@ uv run scripts/bench_phase1_local.py --dataset-dir .data/medium
 
 # Realistic agent traces (shared-context prompts, tool output, blobs): storage breakdown + DuckDB parity
 uv run scripts/bench_realistic.py --spans 20000 --profile mixed   # also: --profile chat | tools
+
 # Bench v2 + ClickHouse text-index baseline (embedded chdb, zero Docker)
 uv run scripts/bench_clickhouse.py --spans 20000
 
