@@ -4,25 +4,27 @@
 # ///
 """Fail if a hand-written source file is longer than MAX_LINES lines.
 
-Only git-tracked `.rs` and `.py` files are checked, so lockfiles, JSON, SVG charts and
-anything gitignored are never counted. Lines are physical lines, the same number
-`wc -l` prints.
+Checks every non-ignored `.rs` and `.py` regular file in the repo (both tracked and
+untracked, skipping gitignored paths and symlinks), so lockfiles, JSON, SVG charts and
+generated/ignored outputs are never counted. Lines are physical lines (LF, CRLF, or CR),
+including a final line that has no trailing newline.
 
 Files that were already too long when the rule was introduced are listed in BASELINE
 with the line count they had at that point. Those files may shrink but not grow. When
-one drops to MAX_LINES or below (or is deleted), its BASELINE entry must be removed,
-so the list only ever gets shorter.
+one drops to MAX_LINES or below (or is deleted/renamed), its BASELINE entry must be
+removed, so the list only ever gets shorter.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_LINES = 1000
-CHECKED_SUFFIXES = (".rs", ".py")
+CHECKED_SUFFIXES = (b".rs", b".py")
 
 # path -> line count when the rule was introduced. Never add entries or raise numbers:
 # split the file instead. Delete an entry once its file is at or under MAX_LINES.
@@ -44,14 +46,19 @@ BASELINE: dict[str, int] = {
 
 
 def count_lines(data: bytes) -> int:
-    """Physical lines, counting a final line that has no trailing newline."""
-    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    """Physical lines (LF, CRLF, or CR), counting a final line without a trailing newline."""
+    return len(data.splitlines())
 
 
-def tracked_source_files(root: Path) -> list[str]:
-    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True).stdout
-    paths = (p for p in out.decode().split("\0") if p.endswith(CHECKED_SUFFIXES))
-    return sorted(p for p in paths if (root / p).is_file())
+def source_files(root: Path) -> list[str]:
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    paths = {os.fsdecode(p) for p in out.split(b"\0") if p.endswith(CHECKED_SUFFIXES)}
+    return sorted(p for p in paths if not (root / p).is_symlink() and (root / p).is_file())
 
 
 def find_problems(counts: dict[str, int], baseline: dict[str, int], max_lines: int = MAX_LINES) -> list[str]:
@@ -68,20 +75,31 @@ def find_problems(counts: dict[str, int], baseline: dict[str, int], max_lines: i
         if path in baseline and n > baseline[path]
     ]
     stale = [
-        f"{path}: listed in BASELINE but is now {counts.get(path, 0)} lines (limit {max_lines}). "
-        "Delete its BASELINE entry in scripts/check_file_length.py."
+        (
+            f"{path}: listed in BASELINE but no longer exists (deleted or renamed). "
+            "Delete its BASELINE entry in scripts/check_file_length.py."
+            if path not in counts
+            else f"{path}: listed in BASELINE but is now {counts[path]} lines (limit {max_lines}). "
+            "Delete its BASELINE entry in scripts/check_file_length.py."
+        )
         for path in baseline
         if counts.get(path, 0) <= max_lines
     ]
     return too_long + grew + stale
 
 
-def main() -> int:
-    counts = {p: count_lines((REPO_ROOT / p).read_bytes()) for p in tracked_source_files(REPO_ROOT)}
-    problems = find_problems(counts, BASELINE)
+def main(root: Path = REPO_ROOT, baseline: dict[str, int] = BASELINE) -> int:
+    try:
+        files = source_files(root)
+    except (subprocess.CalledProcessError, FileNotFoundError) as err:
+        detail = err.stderr.decode(errors="replace").strip() if isinstance(err, subprocess.CalledProcessError) else str(err)
+        print(f"ERROR failed to list git files in {root}: {detail}", file=sys.stderr)
+        return 2
+    counts = {p: count_lines((root / p).read_bytes()) for p in files}
+    problems = find_problems(counts, baseline)
     for msg in problems:
         print(f"ERROR {msg}")
-    remaining = sorted(((counts[p], p) for p in BASELINE if counts.get(p, 0) > MAX_LINES), reverse=True)
+    remaining = sorted(((counts[p], p) for p in baseline if counts.get(p, 0) > MAX_LINES), reverse=True)
     if remaining:
         print(f"{len(remaining)} file(s) still over {MAX_LINES} lines and waiting to be split:")
         for n, path in remaining:
