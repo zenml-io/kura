@@ -19,7 +19,7 @@
 
 ## HTTP equivalents (when MCP is not connected)
 
-Set `KURA_URL="${KURA_URL:-http://127.0.0.1:18095}"`. Add `-H "Authorization: Bearer $KURA_ADMIN_TOKEN"` on `/v1/aggregate`, `/v1/annotations`, `/v1/export`, and `/v1/tail` when auth is enabled.
+Set `KURA_URL="${KURA_URL:-http://127.0.0.1:18095}"`. When auth is enabled, add `-H "Authorization: Bearer $KURA_READ_TOKEN"` on read routes (`/v1/aggregate`, `/v1/export`, `/v1/tail`, `GET /v1/annotations`). Writing annotations (`POST /v1/annotations`) needs `$KURA_ADMIN_TOKEN`.
 
 ### Sidecar rollup (`POST /v1/aggregate`)
 

@@ -72,14 +72,13 @@ Confirm:
 Read [`references/otlp-mapping.md`](references/otlp-mapping.md) for Claude Code, Cursor, and Codex config blocks.
 
 - **Local `--data-dir` with a running HTTP writer:** always pass `--mcp-stdio --read-only --data-dir <abs-path>`. Omitting `--read-only` fails immediately on `.kura.lock`.
-- **Writable MCP (for `kura_annotate`):** point the client at HTTP `POST /mcp` on the running writer (with `Authorization: Bearer <token>` if `--admin-token` is set or listening off loopback) instead of spawning a second writer process.
+- **Writable MCP (for `kura_annotate`):** point the client at HTTP `POST /mcp` on the running writer (with `Authorization: Bearer <admin token>` whenever Kura listens off loopback or has tokens configured) instead of spawning a second writer process. Read-only HTTP MCP needs a `read` token.
 - Verify stdio MCP replies cleanly with `initialize` and `kura_stats` before finishing.
 
 ## 5. Production checklist (only when deploying beyond localhost)
 
 Apply these settings before binding `--listen` off loopback (e.g. `0.0.0.0:18095`):
 
-- Set `--admin-token` (`KURA_ADMIN_TOKEN`); binding off loopback without it causes `/v1/aggregate`, `/v1/tail`, `/v1/annotations`, `/v1/annotations.parquet`, `/v1/export`, `/v1/compact`, and `/v1/admin/*` to return `401 Unauthorized`.
-- Put Kura behind private ingress/auth if you also want auth on ingest (`/v1/traces`, `/v1/ingest`) and general read routes (`/v1/search`, `/v1/traces/{id}`).
+- Configure tokens: `--ingest-token` for OTel exporters (`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`), `--read-token` for dashboards, DuckDB, and MCP, `--admin-token` for operators (or named tokens in `--tokens-file`). Off loopback with no tokens configured, every route except `/`, `/v1/healthz`, and `/v1/readyz` returns `401 Unauthorized`.
 - Keep **one writer** per `--s3-prefix` and scale read concurrency with stateless `--read-only` replicas (`--replica-poll-ms 2000`, keeping `--retired-deletion-grace-secs` well above poll interval).
 - Enable `--disk-cache-dir` for zero-S3-call warm restarts, `--retention-days` (+ `--retention-keep-errors` / `--retention-keep-annotated`) for lifecycle hygiene, and monitor `/v1/readyz` (`503` if fenced out) plus `/metrics`.
