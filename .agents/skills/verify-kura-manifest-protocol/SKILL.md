@@ -48,8 +48,8 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `9f314ff7c40068bf2e4022d43a93a46eeca43b5fab7912b6f2b16562c13e61eb`
-- **Last confirmed sync commit:** `ac88cd2444b05b809b3c86b2d2b8d48cd6fba933` (`ac88cd2`, human provenance only)
+- **Covered-files digest (SHA-256):** `8741fe500c60ab838912c6d6109adfc6c8e0974ce651a3c05ba1689e107553a8`
+- **Last confirmed sync commit:** `fff8e4e0d89accbef299a8085d960b9f9aab88ab` (`fff8e4e`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**
   - `formal/KuraManifestProtocol.tla`
@@ -61,12 +61,13 @@ everystate -workers 2 -deadlock \
   - `kura-engine/src/engine.rs`: `Kura::ingest_with_permit`, `Kura::read_run_range`, `Kura::add_annotations`, `Kura::delete_data`, `compact_one_batch`, `compact_annotations`, `run_content_retention`, `run_gc_and_retention`
   - `kura-engine/src/store.rs`: `RunIo::put_if_absent`, `RunIo::put_if_match`, `RunIo::get_with_etag`, `RunIo::head_etag`, `RunIo::list_direct_keys`, `RunIo::delete_object`, `RunIo::invalidate_key`
   - `kura-engine/src/local_store.rs`: `LocalCasStore::open` (`.kura.lock`), `put_opts`, `get_opts`, `delete`
+  - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batch`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order).
 
 Check whether a branch touched any covered file since the model was last verified:
 
 ```bash
 uv run scripts/check_manifest_sync.py            # fails and prints the new digest if so
-git diff ac88cd2444b05b809b3c86b2d2b8d48cd6fba933 -- kura-engine/src/{catalog,engine,store,local_store}.rs
+git diff fff8e4e0d89accbef299a8085d960b9f9aab88ab -- kura-engine/src/{catalog,engine,store,local_store}.rs
 ```
 
 ## Properties Verified (Plain English)
