@@ -112,6 +112,7 @@ Three multi-model candidates were produced independently in `.data/arena-phase2/
 1. **Arrow-rs Parquet Zstd compression vs PyArrow/DuckDB:** verify on `.data/medium` that `arrow-rs` Parquet Zstd level 3/6 achieves <= 25 MB and total live S3 size (Parquet + routes + filter + FTS) stays <= 40–50 MB.
 2. **200 MB single-trace RSS under JSON HTTP serialization:** streaming/chunked JSON encoding in `server.rs` must avoid holding multiple uncompressed copies of the 209.7 MB trace in memory simultaneously.
 3. **Non-ASCII `lower()` parity with DuckDB:** verify Rust `str::to_lowercase()` matches DuckDB `lower()` on our corpus and add a parity test before relying on the FST fast path for non-ASCII needles.
+4. **`CURRENT` size grows linearly with live runs:** each `RunRef` carries base64 Bloom filters and every commit rewrites the whole manifest, so commit cost and replica polling bandwidth grow with retained data (~10 KB/run measured, ~66 ms local commit at 1.2k runs / 12.6 MB). Comfortable to tens of millions of retained spans per prefix; see [MANIFEST_SCALING.md](MANIFEST_SCALING.md) for measurements and mitigation options.
 
 ## Next implementation step
 
