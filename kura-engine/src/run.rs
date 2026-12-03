@@ -47,9 +47,11 @@ pub(crate) const MAX_ROW_GROUP_ROWS: usize = 2_048;
 pub(crate) const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
-/// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns).
+/// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns,
+/// v3 appends the change-feed stamp column after the v2 body, see `feed.rs`).
 const COLS_V1_MAGIC: &[u8; 8] = b"KRCL\x00\x01\x00\x00";
 const COLS_V2_MAGIC: &[u8; 8] = b"KRCL\x00\x02\x00\x00";
+const COLS_V3_MAGIC: &[u8; 8] = b"KRCL\x00\x03\x00\x00";
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Extent {
@@ -103,6 +105,9 @@ pub(crate) struct RunRef {
     /// since span dedup). Legacy runs default to `false`, so their in-run repeats are masked too.
     #[serde(default)]
     pub deduped: bool,
+    /// Newest change-feed stamp in this run (`feed.rs`); `0` for runs without a stamp column.
+    #[serde(default)]
+    pub max_feed_ms: i64,
 }
 
 impl RunRef {
@@ -390,6 +395,9 @@ pub(crate) struct ColsSidecar {
     pub turn_index: Vec<i32>,
     #[serde(skip)]
     pub has_tree_cols: bool,
+    /// Change-feed stamp per row (`cols` v3 only; empty for v1/v2).
+    #[serde(skip)]
+    pub feed_ms: Vec<i64>,
 }
 
 pub(crate) fn hash_span_id64(id: SpanId) -> u64 {
@@ -527,22 +535,32 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
         parent_hash,
         turn_index,
         has_tree_cols: true,
+        feed_ms: Vec::new(),
     };
     let payload = bincode::serialize(&cols)
         .map_err(|e| KuraError::Internal(format!("cols bincode: {e}")))?;
+    let feed = crate::feed::encode_feed_column(spans);
     let mut framed = Vec::with_capacity(COLS_V2_MAGIC.len() + payload.len());
-    framed.extend_from_slice(COLS_V2_MAGIC);
+    framed.extend_from_slice(if feed.is_some() { COLS_V3_MAGIC } else { COLS_V2_MAGIC });
     framed.extend_from_slice(&payload);
+    framed.extend_from_slice(feed.as_deref().unwrap_or_default());
     zstd::bulk::compress(&framed, zstd_level)
         .map_err(|e| KuraError::Internal(format!("cols zstd: {e}")))
 }
 
 pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
     let dec = decode_sidecar_zstd(raw_zstd, "cols")?;
-    let cols = if let Some(body) = dec.strip_prefix(COLS_V2_MAGIC) {
+    let v3 = dec.strip_prefix(COLS_V3_MAGIC);
+    let cols = if let Some(body) = v3.or_else(|| dec.strip_prefix(COLS_V2_MAGIC)) {
         let mut c: ColsSidecar = bincode::deserialize(body)
             .map_err(|e| KuraError::CorruptData(format!("cols v2 bincode decode: {e}")))?;
         c.has_tree_cols = true;
+        if v3.is_some() {
+            // The stamp column starts right after the v2 body, whose size re-encoding gives exactly.
+            let used = bincode::serialized_size(&c).map_err(|e| KuraError::CorruptData(format!("cols v3 size: {e}")))?;
+            let tail = usize::try_from(used).ok().and_then(|u| body.get(u..)).ok_or_else(|| KuraError::CorruptData("cols v3 body overrun".into()))?;
+            c.feed_ms = crate::feed::decode_feed_column(tail, c.start_time_ms.len())?;
+        }
         c
     } else if let Some(body) = dec.strip_prefix(COLS_V1_MAGIC) {
         let v1: LegacyColsSidecarV1 = bincode::deserialize(body)
@@ -574,6 +592,7 @@ pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize
             parent_hash: vec![0; n],
             turn_index: vec![0; n],
             has_tree_cols: false,
+            feed_ms: Vec::new(),
         }
     } else {
         return Err(KuraError::CorruptData("cols sidecar missing KRCL magic".into()));
@@ -756,6 +775,7 @@ fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
             completion: (!c_comp.is_null(i)).then(|| c_comp.value(i).to_string()),
             tool_io_text: (!c_tio.is_null(i)).then(|| c_tio.value(i).to_string()),
             attributes_json: c_attrs.value(i).to_string(),
+            feed_ms: None,
         });
     }
     Ok(spans)
@@ -1056,6 +1076,7 @@ pub(crate) fn build_run(
         object_bytes: object_bytes.len() as u64,
         commit_gen: 0,
         deduped: true,
+        max_feed_ms: spans.iter().filter_map(|s| s.feed_ms).max().unwrap_or(0),
     };
     Ok(BuiltRun {
         run_ref,
@@ -1845,6 +1866,7 @@ pub(crate) async fn read_all_run_spans_uncached(io: &RunIo, run: &RunRef) -> Res
         all.extend(decoded);
     }
     check_count(&format!("run {} spans", run.id), all.len(), u64::from(run.row_count))?;
+    crate::feed::attach_feed(io, run, &mut all).await?;
     Ok(all)
 }
 
@@ -2217,6 +2239,7 @@ mod tests {
             completion: (i % 3 != 0).then(|| format!("completion {i}")),
             tool_io_text: (i % 2 != 0).then(|| format!("tool {i}")),
             attributes_json: "{}".into(),
+            feed_ms: None,
         }
     }
 

@@ -323,7 +323,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_changes",
-            "description": "Resumable change feed: committed spans after a position, oldest first, with full span content. Pass next_position back as `after` to continue without missing or repeating a span, across compaction and writer failover. settled_for_ms returns only traces with no new spans for that long (whole traces for importers).",
+            "description": "Resumable change feed: committed spans after a position, oldest first, with full span content. Pass next_position back as `after` to continue without missing or repeating a span, across compaction and writer failover. settled_for_ms returns only traces whose newest span was ingested at least that long ago (whole traces for importers).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

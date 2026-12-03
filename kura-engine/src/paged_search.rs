@@ -5,17 +5,21 @@
 //! exactly over all live runs (`ExactQuery`), orders the matches by
 //! `(start_time_ms DESC, span_id ASC, trace_id ASC)` (spans) or `(newest match DESC, trace_id ASC)`
 //! (traces), and resumes strictly after the cursor's position. Positions are sort keys, so a
-//! compaction between two pages changes nothing.
+//! compaction between two pages changes nothing. Superseded copies of repeated spans
+//! (`dedup.rs`) never match. A trace hit is the trace's newest matching span; among matching
+//! spans with the same `start_time_ms` the smallest `span_id` wins, so compaction cannot change it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
 use crate::cursor::{self, Boundary, CursorKind, CursorPos, SampleSpec, TieKey};
+use crate::dedup::{superseded, Superseded};
 use crate::engine::Kura;
 use crate::hits::read_hit_spans;
 use crate::index::FtsIndex;
@@ -92,6 +96,8 @@ pub(crate) struct ExactQuery {
     need_v3: bool,
     need_annotations: bool,
     verify: (bool, bool, bool),
+    /// Losing copies of repeated spans; never reported as matches.
+    dd: Arc<Superseded>,
 }
 
 /// Exact matches of one run plus the sidecars loaded on the way.
@@ -117,6 +123,7 @@ impl ExactQuery {
             need_annotations,
             annotations,
             expr,
+            dd: superseded(io, manifest).await?,
         })
     }
 
@@ -139,8 +146,11 @@ impl ExactQuery {
             Some(b) => ranked(&fts, &bm).into_iter().filter(|&(ts, _)| ts <= b).map(|(_, o)| o).collect(),
             None => bm,
         };
-        let mut matched = keep(eval.surely);
-        let maybe = keep(eval.maybe);
+        let (mut surely, mut maybe) = (eval.surely, eval.maybe);
+        self.dd.strip(run, &mut surely);
+        self.dd.strip(run, &mut maybe);
+        let mut matched = keep(surely);
+        let maybe = keep(maybe);
         if !maybe.is_empty() {
             let r = match routes.take() {
                 Some(r) => r,
@@ -222,7 +232,8 @@ async fn read_rows(io: &RunIo, runs: &mut [LoadedRun<'_>], rows: &[(usize, u32)]
     Ok(out)
 }
 
-/// Exact page of `q` after `pos`. `pos` must be a `Boundary` (spans/traces) or `Sample` cursor.
+/// Exact page of `q` after `pos`, with relative times evaluated against `now_ms`. `pos` must be
+/// a `Boundary` cursor for spans/traces and a `Sample` cursor for samples (`400` otherwise).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_core(
     io: &RunIo,
@@ -233,18 +244,17 @@ pub(crate) async fn search_core(
     limit: usize,
     count: SearchCountMode,
     group_by: &str,
+    now_ms: i64,
 ) -> Result<CorePage> {
-    let expr = parse_query(q, wall_now_ms())?;
+    let (prev, after_sample) = match (mode, pos) {
+        (_, None) => (None, None),
+        (PageMode::Spans | PageMode::Traces, Some(CursorPos::Boundary(b))) => (Some(b), None),
+        (PageMode::Sample(_), Some(&CursorPos::Sample { hash, trace })) => (None, Some((hash, trace))),
+        _ => return Err(cursor::wrong_position()),
+    };
+    let expr = parse_query(q, now_ms)?;
     let needle = primary_snippet_needle(&expr);
     let eq = ExactQuery::new(io, manifest, expr, count != SearchCountMode::None && group_by != "agent").await?;
-    let prev = match pos {
-        Some(CursorPos::Boundary(b)) => Some(b),
-        _ => None,
-    };
-    let after_sample = match pos {
-        Some(&CursorPos::Sample { hash, trace }) => Some((hash, trace)),
-        _ => None,
-    };
     // Only a spans page that does not count can skip runs newer than the cursor.
     let bound = match mode {
         PageMode::Spans if count == SearchCountMode::None => prev.map(|b| b.start_ms),
@@ -268,7 +278,8 @@ pub(crate) async fn search_core(
     };
     let mut loaded: Vec<LoadedRun> = Vec::with_capacity(runs_newest.len());
     let mut cands: Vec<(i64, usize, u32)> = Vec::new();
-    let mut reps: HashMap<TraceId, (i64, usize, u32)> = HashMap::new();
+    // Trace -> newest matching start time and every matching row at that time.
+    let mut reps: HashMap<TraceId, (i64, Vec<(usize, u32)>)> = HashMap::new();
     for (ri, run) in runs_newest.iter().enumerate() {
         let mut rm = eq.eval_run(io, run, bound, &mut page.verified_rows).await?;
         page.total_matches += rm.matched.len();
@@ -299,9 +310,11 @@ pub(crate) async fn search_core(
                     let map = trace_map(&routes);
                     for (ts, ord) in ranked(&rm.fts, &rm.matched) {
                         let Some(t) = trace_at(&map, ord) else { continue };
-                        let e = reps.entry(t).or_insert((ts, ri, ord));
+                        let e = reps.entry(t).or_insert((ts, Vec::new()));
                         if ts > e.0 {
-                            *e = (ts, ri, ord);
+                            *e = (ts, vec![(ri, ord)]);
+                        } else if ts == e.0 {
+                            e.1.push((ri, ord));
                         }
                     }
                     rm.routes = Some(routes);
@@ -348,17 +361,17 @@ pub(crate) async fn search_core(
             }
         }
         PageMode::Traces => {
-            let mut list: Vec<(i64, u128, usize, u32)> = reps
-                .into_iter()
-                .map(|(t, (ts, ri, o))| (ts, t.0, ri, o))
-                .filter(|&(ts, t, _, _)| prev.is_none_or(|b| b.is_pending(ts, (0, t))))
+            let mut list: Vec<(i64, u128)> = reps
+                .iter()
+                .map(|(t, (ts, _))| (*ts, t.0))
+                .filter(|&(ts, t)| prev.is_none_or(|b| b.is_pending(ts, (0, t))))
                 .collect();
             list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             page.more = list.len() > limit;
             list.truncate(limit);
-            let rows: Vec<(usize, u32)> = list.iter().map(|&(_, _, ri, o)| (ri, o)).collect();
+            let rows: Vec<(usize, u32)> = list.iter().flat_map(|(_, t)| reps[&TraceId(*t)].1.iter().copied()).collect();
             let by_trace = index_by_trace(read_rows(io, &mut loaded, &rows, &needle).await?);
-            for (ts, t, _, _) in list {
+            for (ts, t) in list {
                 let h = by_trace.get(&t).cloned().ok_or_else(|| KuraError::Internal("search page lost a hit".into()))?;
                 page.positions.push(CursorPos::Boundary(Boundary::strict_next(prev, ts, (0, t))));
                 page.hits.push(h);
@@ -372,7 +385,7 @@ pub(crate) async fn search_core(
             page.more = sample.len() > limit;
             sample.truncate(limit);
             let rows: Vec<(usize, u32)> =
-                sample.iter().filter_map(|&(_, t)| reps.get(&TraceId(t)).map(|&(_, ri, o)| (ri, o))).collect();
+                sample.iter().filter_map(|&(_, t)| reps.get(&TraceId(t))).flat_map(|(_, rows)| rows.iter().copied()).collect();
             let by_trace = index_by_trace(read_rows(io, &mut loaded, &rows, &needle).await?);
             for (hash, trace) in sample {
                 let h = by_trace.get(&trace).cloned().ok_or_else(|| KuraError::Internal("sample lost a hit".into()))?;
@@ -384,8 +397,19 @@ pub(crate) async fn search_core(
     Ok(page)
 }
 
+/// One hit per trace: the smallest `span_id` among the trace's rows in `hits`.
 fn index_by_trace(hits: Vec<SearchSpanHit>) -> HashMap<u128, SearchSpanHit> {
-    hits.into_iter().map(|h| (ulid_u128(&h.trace_id, false), h)).collect()
+    let mut out: HashMap<u128, (u128, SearchSpanHit)> = HashMap::new();
+    for h in hits {
+        let (t, s) = (ulid_u128(&h.trace_id, false), ulid_u128(&h.span_id, true));
+        match out.get(&t) {
+            Some((best, _)) if *best <= s => {}
+            _ => {
+                out.insert(t, (s, h));
+            }
+        }
+    }
+    out.into_iter().map(|(t, (_, h))| (t, h)).collect()
 }
 
 fn normalized_group_by(req: &SearchRequest) -> Result<String> {
@@ -403,26 +427,35 @@ fn search_kind(req: &PagedSearchRequest) -> CursorKind {
     }
 }
 
-/// `next_cursor` for a page-1 response from the unchanged executor.
-pub(crate) fn first_page_cursor(req: &PagedSearchRequest, resp: &SearchResponse) -> Result<Option<String>> {
+/// `next_cursor` for a page-1 response from the unchanged executor, which evaluated relative
+/// times against `now_ms`.
+pub(crate) fn first_page_cursor(req: &PagedSearchRequest, resp: &SearchResponse, now_ms: i64) -> Result<Option<String>> {
     let limit = req.search.limit.min(MAX_SEARCH_PAGE);
     if limit == 0 || resp.hits.len() < limit {
         return Ok(None);
     }
     let kind = search_kind(req);
     let traces = kind == CursorKind::SearchTraces;
+    // An exact span count no larger than this page means this page already holds every match.
+    if !traces && resp.count_is_exact && resp.total_matches <= resp.hits.len() as u64 {
+        return Ok(None);
+    }
     let rows: Vec<(i64, TieKey)> = resp.hits.iter().map(|h| hit_key(h, traces)).collect();
     let Some(b) = Boundary::subset_next(&rows) else { return Ok(None) };
-    Ok(Some(cursor::encode(kind, cursor::query_hash(kind, req)?, CursorPos::Boundary(b))))
+    cursor::encode(kind, cursor::query_hash(kind, req)?, now_ms, CursorPos::Boundary(b)).map(Some)
 }
 
-/// A cursor page or a sampled request (never page 1 of a plain search).
-pub(crate) async fn execute_search_page(io: &RunIo, manifest: &Manifest, req: &PagedSearchRequest) -> Result<PagedSearchResponse> {
+/// A cursor page or a sampled request (never page 1 of a plain search). `now_ms` is used for
+/// relative times unless the cursor carries page 1's clock.
+pub(crate) async fn execute_search_page(io: &RunIo, manifest: &Manifest, req: &PagedSearchRequest, now_ms: i64) -> Result<PagedSearchResponse> {
     let kind = search_kind(req);
     let query = cursor::query_hash(kind, req)?;
-    let pos = match req.cursor.as_deref() {
-        Some(c) if !c.is_empty() => Some(cursor::decode(kind, query, c)?),
-        _ => None,
+    let (pos, now_ms) = match req.cursor.as_deref() {
+        Some(c) if !c.is_empty() => {
+            let (p, now) = cursor::decode(kind, query, c)?;
+            (Some(p), now)
+        }
+        _ => (None, now_ms),
     };
     let mode = match (req.sample, req.search.return_mode) {
         (Some(s), _) => PageMode::Sample(s),
@@ -431,9 +464,9 @@ pub(crate) async fn execute_search_page(io: &RunIo, manifest: &Manifest, req: &P
     };
     let group_by = normalized_group_by(&req.search)?;
     let limit = req.search.limit.min(MAX_SEARCH_PAGE);
-    let core = search_core(io, manifest, &req.search.q, mode, pos.as_ref(), limit, req.search.count, &group_by).await?;
+    let core = search_core(io, manifest, &req.search.q, mode, pos.as_ref(), limit, req.search.count, &group_by, now_ms).await?;
     let next_cursor = match (core.more, core.positions.last()) {
-        (true, Some(p)) => Some(cursor::encode(kind, query, p.clone())),
+        (true, Some(p)) => Some(cursor::encode(kind, query, now_ms, p.clone())?),
         _ => None,
     };
     let mut groups: Vec<GroupCount> =
@@ -461,15 +494,23 @@ impl Kura {
         if let Some(s) = req.sample {
             s.validate()?;
         }
+        let now_ms = self.catalog.now_ms();
         if !has_cursor(&req.cursor) && req.sample.is_none() {
-            let page = self.search(&req.search).await?;
-            let next_cursor = first_page_cursor(req, &page)?;
+            let page = self.search_at(&req.search, now_ms).await?;
+            let next_cursor = first_page_cursor(req, &page, now_ms)?;
             return Ok(PagedSearchResponse { page, next_cursor });
         }
-        self.run_guarded_query(async {
-            let snap = self.catalog.pin();
-            execute_search_page(&self.io, &snap, req).await
-        })
-        .await
+        // Same counters as `Kura::search`, so later pages and samples show up in `/metrics`.
+        let t0 = Instant::now();
+        self.metrics.q_search_spans_count.fetch_add(1, Ordering::Relaxed);
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_search_page(&self.io, &snap, req, now_ms).await
+            })
+            .await;
+        self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics.q_fts_us_sum.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
     }
 }

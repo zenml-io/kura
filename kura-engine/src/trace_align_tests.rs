@@ -302,6 +302,7 @@ fn span(tid: u128, sid: u128, parent: Option<u128>, start_ms: i64, tool: Option<
         completion: None,
         tool_io_text: (!io.is_empty()).then(|| io.to_string()),
         attributes_json: "{}".into(),
+        feed_ms: None,
     }
 }
 

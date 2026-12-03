@@ -248,6 +248,7 @@ mod tests {
                 completion: (i != 3).then(|| format!("completion payload {i}")),
                 tool_io_text: (i % 2 == 0).then(|| format!("tool io {i}")),
                 attributes_json: "{}".to_string(),
+                feed_ms: None,
             })
             .collect();
 

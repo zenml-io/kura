@@ -104,6 +104,7 @@ mod tests {
             completion: None,
             tool_io_text: None,
             attributes_json: "{}".into(),
+            feed_ms: None,
         }
     }
 

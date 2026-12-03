@@ -490,6 +490,7 @@ pub(crate) fn make_dst_span(trace_num: u128, span_num: u128, now_ms: i64, tag: &
         completion: Some(format!("dst reply {tag}")),
         tool_io_text: None,
         attributes_json: r#"{"dst":true}"#.into(),
+        feed_ms: None,
     }
 }
 

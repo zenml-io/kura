@@ -77,6 +77,7 @@ fn span(trace: u128, span: u128, start_ms: i64, rng: &mut Rng) -> Span {
         completion: None,
         tool_io_text: None,
         attributes_json: "{}".into(),
+        feed_ms: None,
     }
 }
 
@@ -396,7 +397,7 @@ async fn change_feed_is_complete_and_never_repeats_across_compaction_and_failove
             }
             if round == 4 {
                 // Failover: writer B's clock is 10 s behind writer A's.
-                max_stamp_a = writer.pin_manifest().live_runs.iter().map(|r| r.max_arrival_ms).max().unwrap();
+                max_stamp_a = writer.pin_manifest().live_runs.iter().map(|r| r.max_feed_ms).max().unwrap();
                 let clock_b = Arc::new(FakeClock::new(clock_a.now_ms() - 10_000));
                 writer = Kura::open_with_store_and_clock(writer_config(), store.clone(), clock_b).await.unwrap();
             }
@@ -409,7 +410,7 @@ async fn change_feed_is_complete_and_never_repeats_across_compaction_and_failove
         assert_eq!(got_set, committed, "seed={seed}: the feed missed committed spans");
         let decoded: Vec<_> = positions.iter().map(|p| crate::changes::decode_position(Some(p)).unwrap()).collect();
         assert!(decoded.windows(2).all(|w| w[0] < w[1]), "seed={seed}: positions must strictly increase");
-        let b_min = writer.pin_manifest().live_runs.iter().map(|r| r.max_arrival_ms).max().unwrap();
+        let b_min = writer.pin_manifest().live_runs.iter().map(|r| r.max_feed_ms).max().unwrap();
         assert!(b_min > max_stamp_a, "seed={seed}: writer B stamps must stay above writer A's");
     }
 }

@@ -1,32 +1,18 @@
 //! Resumable change feed (`GET /v1/changes`, MCP `kura_changes`).
 //!
-//! # Position
+//! A position is `(feed_ms, trace_id, span_id)`, where `feed_ms` is the server-assigned stamp
+//! described in `feed.rs` (never the client-supplied `arrival_time_ms`). Rows are returned in
+//! position order up to the feed horizon (`CURRENT.feed_safe_ms`), below which nothing can still
+//! commit, so a reader that resumes from `next_position` never skips a row that commits later.
 //!
-//! A feed position is `(arrival_time_ms, trace_id, span_id)`. `arrival_time_ms` is Parquet
-//! column 15 and is copied unchanged by compaction, GDPR rewrites and content retention, so a
-//! position never depends on which file a row lives in.
-//!
-//! Arrival times only work as positions if they never go backwards, so the writer stamps them
-//! at ingest ([`FeedStamper::stamp`]): every row of a batch gets
-//! `max(min(client_arrival, now), floor + 1)`, where `floor` is the largest stamp issued so far,
-//! also read back from `CURRENT` (`feed_safe_ms` and every live run's `max_arrival_ms`). After a
-//! failover to a writer whose clock is 10 s behind, the new writer starts above the old
-//! writer's stamps instead of 10 s below them. Capping at `now` stops a client clock in the
-//! future from dragging every later stamp (and retention) forward.
-//!
-//! # Horizon
-//!
-//! Concurrent batches can commit in a different order than they were stamped: batch A gets
-//! stamp 100, batch B gets 101, B commits first. A reader that had already moved past 101
-//! would miss A. So each WAL publish also records `CURRENT.feed_safe_ms`: one less than the
-//! smallest stamp still in flight on this writer (or the newest stamp when nothing is in
-//! flight). Every row with a stamp at or below it that will ever commit has committed. The feed
-//! returns rows up to that horizon only; later rows wait for the next publish. A batch whose
-//! publish outcome is uncertain (lost response) keeps holding the horizon down until a later
-//! publish on this writer succeeds, because only then can its delayed PUT no longer land.
+//! Every row a query sees is visible here too and nothing else: superseded copies of repeated
+//! spans (`dedup.rs`) are skipped, and so are rows of runs a GDPR delete has revoked. A repeated
+//! span whose newer copy wins appears again at the newer copy's position, so a consumer sees the
+//! update. `settled_for_ms` holds back traces whose newest live row was stamped less than that
+//! long ago; the stamp is the server's ingest time, so a backfill of old spans waits too.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray};
 use bytes::Bytes;
@@ -35,23 +21,26 @@ use parquet::arrow::ProjectionMask;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Catalog, Manifest, WalPublishError, WalPublishResult};
+use crate::catalog::Manifest;
+use crate::dedup::superseded;
 use crate::engine::Kura;
+use crate::feed::{feed_horizon, legacy_feed_ms, run_feed_max};
 use crate::model::{KuraError, Result, Span, SpanDetailWireOut, SpanId, TraceId};
-use crate::paged_search::{wall_now_ms, ExactQuery};
-use crate::run::{load_routes, read_row_groups_full_spans, RoutesSidecar, RowGroupRange, RunRef, SingleRowGroupReader};
+use crate::paged_search::ExactQuery;
+use crate::run::{load_cols, load_routes, read_row_groups_full_spans, RoutesSidecar, RowGroupRange, RunRef, SingleRowGroupReader};
 use crate::search::parse_query;
 use crate::store::RunIo;
 
-/// Parquet columns read to find feed rows: `trace_id`, `span_id`, `arrival_time_ms`.
+/// Parquet columns read to find feed rows: `trace_id`, `span_id`, `arrival_time_ms` (the last
+/// only matters for runs written before stamps existed).
 const FEED_COLS: [usize; 3] = [0, 1, 14];
 const DEFAULT_FEED_LIMIT: usize = 100;
 const MAX_FEED_LIMIT: usize = 1_000;
 const POSITION_PREFIX: &str = "p1";
-/// Client arrivals beyond this are treated as `now` (keeps `floor + 1` far from overflow).
-const MAX_ARRIVAL_MS: i64 = 253_402_300_799_999;
+/// Attempts before a page that keeps racing GDPR deletes gives up.
+const REVOKE_RETRIES: usize = 3;
 
-/// `(arrival_time_ms, trace_id, span_id)`: strictly ordered position of one committed row.
+/// `(feed_ms, trace_id, span_id)`: strictly ordered position of one committed row.
 pub(crate) type FeedPos = (i64, u128, u128);
 const START: FeedPos = (i64::MIN, 0, 0);
 
@@ -70,117 +59,6 @@ pub(crate) fn decode_position(s: Option<&str>) -> Result<FeedPos> {
     Ok((ms, t, sp))
 }
 
-/// Feed horizon of a snapshot: rows with stamps above it may still be joined by older stamps.
-pub(crate) fn feed_horizon(m: &Manifest) -> i64 {
-    m.feed_safe_ms.unwrap_or_else(|| m.live_runs.iter().map(|r| r.max_arrival_ms).max().unwrap_or(i64::MIN))
-}
-
-/// Lowest value the next stamp must exceed, from what `CURRENT` already holds.
-fn stamp_floor(m: &Manifest) -> i64 {
-    let runs = m.live_runs.iter().map(|r| r.max_arrival_ms).max().unwrap_or(i64::MIN);
-    runs.max(m.feed_safe_ms.unwrap_or(i64::MIN))
-}
-
-struct InFlight {
-    min_stamp: i64,
-    /// `Some(epoch)` once its publish outcome turned out uncertain.
-    uncertain_at: Option<u64>,
-}
-
-#[derive(Default)]
-struct StampState {
-    last: Option<i64>,
-    next_id: u64,
-    epoch: u64,
-    in_flight: BTreeMap<u64, InFlight>,
-}
-
-/// Writer-local arrival stamping and in-flight tracking (see module docs).
-#[derive(Default)]
-pub(crate) struct FeedStamper {
-    state: Mutex<StampState>,
-}
-
-/// One stamped batch on its way to `CURRENT`. Dropping it without [`FeedTicket::settle`]
-/// counts as "never published".
-pub(crate) struct FeedTicket {
-    stamper: Arc<FeedStamper>,
-    id: u64,
-    call_epoch: u64,
-    finished: bool,
-}
-
-impl FeedStamper {
-    /// Stamp every span's `arrival_time_ms` strictly above all earlier stamps.
-    pub(crate) fn stamp(self: &Arc<Self>, catalog: &Catalog, spans: &mut [Span]) -> FeedTicket {
-        let floor = stamp_floor(&catalog.pin());
-        let now = catalog.now_ms().min(MAX_ARRIVAL_MS);
-        let mut st = self.state.lock().unwrap();
-        let batch_floor = st.last.unwrap_or(i64::MIN).max(floor).saturating_add(1);
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for s in spans.iter_mut() {
-            s.arrival_time_ms = s.arrival_time_ms.min(now).max(batch_floor);
-            lo = lo.min(s.arrival_time_ms);
-            hi = hi.max(s.arrival_time_ms);
-        }
-        st.last = Some(st.last.unwrap_or(i64::MIN).max(hi));
-        let id = st.next_id;
-        st.next_id += 1;
-        st.in_flight.insert(id, InFlight { min_stamp: lo, uncertain_at: None });
-        FeedTicket { stamper: self.clone(), id, call_epoch: st.epoch, finished: false }
-    }
-}
-
-impl FeedTicket {
-    /// Horizon this batch may publish: below every other batch still in flight. Called by
-    /// `Catalog::publish_wal` while it holds its gate, right before each CAS attempt.
-    pub(crate) fn safe_point(&mut self) -> i64 {
-        let st = self.stamper.state.lock().unwrap();
-        self.call_epoch = st.epoch;
-        let others = st.in_flight.iter().filter(|(id, _)| **id != self.id).map(|(_, f)| f.min_stamp).min();
-        match others {
-            Some(m) => m.saturating_sub(1),
-            None => st.last.unwrap_or(i64::MIN),
-        }
-    }
-
-    /// Record the publish outcome. Called by `Catalog::publish_wal` before it releases its gate.
-    pub(crate) fn settle(&mut self, res: &std::result::Result<WalPublishResult, WalPublishError>) {
-        self.finished = true;
-        let mut st = self.stamper.state.lock().unwrap();
-        match res {
-            Err(WalPublishError::Uncertain(_)) => {
-                let epoch = st.epoch;
-                st.epoch += 1;
-                if let Some(f) = st.in_flight.get_mut(&self.id) {
-                    f.uncertain_at = Some(epoch);
-                }
-            }
-            Ok(r) => {
-                st.in_flight.remove(&self.id);
-                if r.used_uploaded_run {
-                    // This CAS ran after every uncertain publish that ended before `safe_point`.
-                    let call = self.call_epoch;
-                    st.in_flight.retain(|_, f| f.uncertain_at.is_none_or(|e| e >= call));
-                }
-            }
-            Err(WalPublishError::ConfirmedNotPublished(_)) => {
-                st.in_flight.remove(&self.id);
-            }
-        }
-    }
-}
-
-impl Drop for FeedTicket {
-    fn drop(&mut self) {
-        if !self.finished {
-            if let Ok(mut st) = self.stamper.state.lock() {
-                st.in_flight.remove(&self.id);
-            }
-        }
-    }
-}
-
 /// `GET /v1/changes` query parameters.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,7 +71,7 @@ pub struct ChangesRequest {
     pub q: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Only return spans of traces whose newest span arrived at least this long ago.
+    /// Only return spans of traces whose newest span was ingested at least this long ago.
     #[serde(default)]
     pub settled_for_ms: Option<i64>,
 }
@@ -212,14 +90,18 @@ pub struct ChangesResponse {
     pub next_position: String,
     /// More committed rows are already available after `next_position`.
     pub has_more: bool,
-    /// Rows up to this `arrival_time_ms` are complete; newer rows are returned once it moves.
+    /// Rows stamped up to this `feed_ms` are complete; newer rows are returned once it moves.
     pub horizon_ms: i64,
     /// Traces still receiving spans (`settled_for_ms`) that stopped this page early.
     pub held_back_traces: usize,
 }
 
-/// `(position, ordinal)` for every row of `run`, in ordinal order.
+/// Feed position of every row of `run`, in ordinal order.
 async fn read_feed_keys(io: &RunIo, run: &RunRef, routes: &RoutesSidecar) -> Result<Vec<FeedPos>> {
+    let stamps = match load_cols(io, run).await? {
+        Some(c) => c.feed_ms.clone(),
+        None => Vec::new(),
+    };
     let mut out = Vec::with_capacity(run.row_count as usize);
     let footer = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
     for rg in &routes.row_groups {
@@ -238,12 +120,16 @@ async fn read_feed_keys(io: &RunIo, run: &RunRef, routes: &RoutesSidecar) -> Res
             .map_err(|e| KuraError::Internal(format!("feed decode join: {e}")))??;
         out.extend(rows);
     }
-    if out.len() != run.row_count as usize {
+    if out.len() != run.row_count as usize || (!stamps.is_empty() && stamps.len() != out.len()) {
         return Err(KuraError::CorruptData(format!("feed read {} rows from run {} with {}", out.len(), run.id, run.row_count)));
+    }
+    for (i, p) in out.iter_mut().enumerate() {
+        p.0 = stamps.get(i).copied().unwrap_or_else(|| legacy_feed_ms(p.0, run));
     }
     Ok(out)
 }
 
+/// `(arrival_time_ms, trace_id, span_id)` per row; the caller replaces arrival with the stamp.
 fn decode_feed_rows(reader: SingleRowGroupReader, rg_index: usize) -> Result<Vec<FeedPos>> {
     let corrupt = |e: &dyn std::fmt::Display| KuraError::CorruptData(format!("feed parquet rg {rg_index}: {e}"));
     let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| corrupt(&e))?;
@@ -294,8 +180,14 @@ async fn read_rows_full(io: &RunIo, run: &RunRef, routes: &RoutesSidecar, ords: 
     Ok(spans)
 }
 
-/// Evaluate one feed page against a pinned snapshot.
-pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &ChangesRequest, now_ms: i64) -> Result<ChangesResponse> {
+/// One evaluated feed page plus the runs it read rows from.
+pub(crate) struct FeedPage {
+    pub resp: ChangesResponse,
+    pub runs_read: Vec<String>,
+}
+
+/// Evaluate one feed page against a pinned snapshot; relative times in `q` use `now_ms`.
+pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &ChangesRequest, now_ms: i64) -> Result<FeedPage> {
     let after = decode_position(req.after.as_deref())?;
     let limit = req.limit.unwrap_or(DEFAULT_FEED_LIMIT).clamp(1, MAX_FEED_LIMIT);
     if req.settled_for_ms.is_some_and(|d| d < 0) {
@@ -304,17 +196,13 @@ pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &Chang
     let horizon = feed_horizon(manifest);
     let q = req.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let exact = match q {
-        Some(q) => Some(ExactQuery::new(io, manifest, parse_query(q, wall_now_ms())?, false).await?),
+        Some(q) => Some(ExactQuery::new(io, manifest, parse_query(q, now_ms)?, false).await?),
         None => None,
     };
+    let dd = superseded(io, manifest).await?;
 
-    // A run can hold rows after `after` only if its newest arrival is not older than `after`.
-    // `max_arrival_ms == 0` marks runs written before the field existed.
-    let runs: Vec<&RunRef> = manifest
-        .live_runs
-        .iter()
-        .filter(|r| r.max_arrival_ms == 0 || r.max_arrival_ms >= after.0)
-        .collect();
+    // A run can hold rows after `after` only if its newest stamp is not older than `after`.
+    let runs: Vec<&RunRef> = manifest.live_runs.iter().filter(|r| run_feed_max(r).is_none_or(|m| m >= after.0)).collect();
     let mut newest: HashMap<u128, i64> = HashMap::new();
     let mut cands: Vec<(FeedPos, usize, u32)> = Vec::new();
     let mut routes_by_run: Vec<Arc<RoutesSidecar>> = Vec::with_capacity(runs.len());
@@ -326,10 +214,14 @@ pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &Chang
             Some(ref eq) => Some(eq.eval_run(io, run, None, &mut verified).await?.matched),
             None => None,
         };
+        let mask = dd.mask(run);
         for (ord, &p) in keys.iter().enumerate() {
+            let ord = ord as u32;
+            if mask.is_some_and(|m| m.contains(ord)) {
+                continue;
+            }
             let e = newest.entry(p.1).or_insert(p.0);
             *e = (*e).max(p.0);
-            let ord = ord as u32;
             if p > after && p.0 <= horizon && matched.as_ref().is_none_or(|m| m.contains(ord)) {
                 cands.push((p, ri, ord));
             }
@@ -346,9 +238,7 @@ pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &Chang
         let cutoff = now_ms.saturating_sub(d).min(horizon);
         if let Some(i) = cands.iter().position(|(p, _, _)| newest.get(&p.1).is_some_and(|&n| n > cutoff)) {
             end = i;
-            let mut blocked: Vec<u128> = cands[i..].iter().map(|(p, _, _)| p.1).filter(|t| newest[t] > cutoff).collect();
-            blocked.sort_unstable();
-            blocked.dedup();
+            let blocked: HashSet<u128> = cands[i..].iter().map(|(p, _, _)| p.1).filter(|t| newest[t] > cutoff).collect();
             held_back = blocked.len();
         }
     }
@@ -363,6 +253,7 @@ pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &Chang
     for &(_, ri, ord) in page {
         by_run.entry(ri).or_default().push(ord);
     }
+    let runs_read = by_run.keys().map(|&ri| runs[ri].id.clone()).collect();
     let mut spans: HashMap<(usize, u32), Span> = HashMap::with_capacity(page.len());
     for (ri, mut ords) in by_run {
         ords.sort_unstable();
@@ -375,21 +266,29 @@ pub(crate) async fn execute_changes(io: &RunIo, manifest: &Manifest, req: &Chang
         changes.push(ChangeRow { position: encode_position(p), span: SpanDetailWireOut::from(span) });
     }
     let next = page.last().map_or(after, |c| c.0);
-    Ok(ChangesResponse {
-        changes,
-        next_position: encode_position(next),
-        has_more,
-        horizon_ms: horizon,
-        held_back_traces: held_back,
-    })
+    let resp = ChangesResponse { changes, next_position: encode_position(next), has_more, horizon_ms: horizon, held_back_traces: held_back };
+    Ok(FeedPage { resp, runs_read })
 }
 
 impl Kura {
     /// Resumable change feed: committed spans after `after`, in position order.
+    ///
+    /// Like `GET /v1/tail`, a page that read rows from a run a GDPR delete revoked meanwhile is
+    /// thrown away and evaluated again on the newer snapshot, so deleted rows never escape.
     pub async fn changes(&self, req: &ChangesRequest) -> Result<ChangesResponse> {
         self.run_guarded_query(async {
-            let snap = self.catalog.pin();
-            execute_changes(&self.io, &snap, req, self.catalog.now_ms()).await
+            for _ in 0..REVOKE_RETRIES {
+                let snap = self.catalog.pin();
+                let res = execute_changes(&self.io, &snap, req, self.catalog.now_ms()).await;
+                let latest = self.catalog.pin();
+                let revoked = |id: &str| latest.revoked_run_ids.iter().any(|r| r == id);
+                match res {
+                    Ok(p) if !p.runs_read.iter().any(|id| revoked(id)) => return Ok(p.resp),
+                    Err(e) if !snap.live_runs.iter().any(|r| revoked(&r.id)) => return Err(e),
+                    _ => continue,
+                }
+            }
+            Err(KuraError::StorageUnavailable("change feed page raced repeated GDPR deletes; retry".into()))
         })
         .await
     }
@@ -398,43 +297,6 @@ impl Kura {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::WalPublishResult;
-    use crate::model::CommitReceipt;
-
-    fn committed() -> std::result::Result<WalPublishResult, WalPublishError> {
-        let receipt = CommitReceipt { run_id: String::new(), generation: 1, spans_accepted: 1, object_bytes: 0 };
-        Ok(WalPublishResult { receipt, used_uploaded_run: true })
-    }
-
-    fn ticket(st: &Arc<FeedStamper>, stamp: i64) -> FeedTicket {
-        let mut s = st.state.lock().unwrap();
-        s.last = Some(s.last.unwrap_or(i64::MIN).max(stamp));
-        let id = s.next_id;
-        s.next_id += 1;
-        s.in_flight.insert(id, InFlight { min_stamp: stamp, uncertain_at: None });
-        FeedTicket { stamper: st.clone(), id, call_epoch: s.epoch, finished: false }
-    }
-
-    #[test]
-    fn horizon_stays_below_batches_still_in_flight() {
-        let st = Arc::new(FeedStamper::default());
-        let a = ticket(&st, 100);
-        let mut b = ticket(&st, 101);
-        // B commits first: rows at 100 (A) may still land, so B may only publish 99.
-        assert_eq!(b.safe_point(), 99);
-        b.settle(&committed());
-        let mut a = a;
-        assert_eq!(a.safe_point(), 101);
-        // An uncertain publish holds the horizon until a later publish on this writer succeeds.
-        a.settle(&Err(WalPublishError::Uncertain(KuraError::Internal("lost".into()))));
-        let mut c = ticket(&st, 102);
-        assert_eq!(c.safe_point(), 99);
-        c.settle(&committed());
-        let mut d = ticket(&st, 103);
-        assert_eq!(d.safe_point(), 103);
-        drop(d);
-        assert!(st.state.lock().unwrap().in_flight.is_empty());
-    }
 
     #[test]
     fn positions_round_trip_and_reject_garbage() {

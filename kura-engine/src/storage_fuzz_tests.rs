@@ -186,6 +186,7 @@ pub(crate) fn random_spans(rng: &mut Rng, n: usize) -> Vec<Span> {
                 completion: rng.chance(70).then(|| text(rng)),
                 tool_io_text: tool.then(|| text(rng)),
                 attributes_json: format!(r#"{{"tier":"{}"}}"#, rng.pick(&["pro", "free"])),
+                feed_ms: None,
             }
         })
         .collect()

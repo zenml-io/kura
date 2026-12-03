@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
@@ -641,25 +640,15 @@ pub(crate) fn phrase_candidate_matcher(
     }
 }
 
-/// Complex boolean + phrase + wildcard + field-scoped + metadata + JSON-attribute search (`POST /v1/search`).
-pub(crate) async fn execute_complex_search(
-    io: &RunIo,
-    manifest: &Manifest,
-    req: &SearchRequest,
-) -> Result<SearchResponse> {
-    execute_complex_search_with_max_limit(io, manifest, req, 500).await
-}
-
+/// Complex boolean + phrase + wildcard + field-scoped + metadata + JSON-attribute search
+/// (`POST /v1/search`). `now_ms` is the clock relative times (`start:>now-1h`) are evaluated against.
 pub(crate) async fn execute_complex_search_with_max_limit(
     io: &RunIo,
     manifest: &Manifest,
     req: &SearchRequest,
     max_limit: usize,
+    now_ms: i64,
 ) -> Result<SearchResponse> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
     let expr = parse_query(&req.q, now_ms)?;
     let limit = req.limit.min(max_limit);
     let group_by = req

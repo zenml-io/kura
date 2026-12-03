@@ -30,7 +30,7 @@ use crate::model::{
     TracePatternQuery, TracePatternResponse, TraceSpan,
 };
 use crate::query::{
-    eval_tail_run, execute_complex_search,
+    eval_tail_run, execute_complex_search_with_max_limit,
     execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
     execute_list_threads, execute_thread_detail_query, execute_thread_query,
     execute_trace_detail_query, execute_trace_query,
@@ -462,7 +462,7 @@ async fn refresh_replica_and_notify(
 pub struct Kura {
     pub(crate) io: Arc<RunIo>,
     pub(crate) catalog: Arc<Catalog>,
-    metrics: Arc<Metrics>,
+    pub(crate) metrics: Arc<Metrics>,
     in_flight_uploads: Arc<std::sync::Mutex<HashSet<String>>>,
     active_writes: Arc<AtomicUsize>,
     writes_drained: Arc<Notify>,
@@ -476,7 +476,7 @@ pub struct Kura {
     tail_shutdown_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
-    feed: Arc<crate::changes::FeedStamper>,
+    pub(crate) feed: Arc<crate::feed::FeedStamper>,
     pub(crate) cfg: Config,
 }
 
@@ -578,7 +578,7 @@ impl Kura {
     #[cfg(test)]
     pub(crate) async fn publish_built_run_for_test(&self, built: crate::run::BuiltRun) {
         self.io.put_if_absent(&built.run_ref.object_key, built.object_bytes).await.unwrap();
-        let res = self.catalog.publish_wal(built.run_ref, None, "test".into()).await;
+        let res = self.catalog.publish_wal(built.run_ref, None, "test".into(), None).await;
         assert!(res.is_ok(), "test run publish failed");
     }
 
@@ -961,84 +961,93 @@ impl Kura {
                 return Ok(existing);
             }
             let mut feed_ticket = feed.stamp(&catalog, &mut spans);
-            let io_for_key = io.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                build_run(
-                    dedup_batch(spans),
-                    RunKind::Wal,
-                    |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
-                    wal_level,
-                )
-            })
-            .await
-            .map_err(|e| KuraError::Internal(format!("wal build join: {e}")))??;
-
-            // Register key before S3 upload so concurrent orphan GC cannot sweep an in-flight run.
-            let _upload_guard =
-                InFlightUploadGuard::register(in_flight_uploads, built.run_ref.object_key.clone());
-
-            // 1. Upload immutable WAL object via conditional create (`If-None-Match: *`).
-            match io
-                .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
+            // Orphan-GC protection for the WAL object lasts until this task ends.
+            let mut upload_guard = None;
+            let outcome = async {
+                let io_for_key = io.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    build_run(
+                        dedup_batch(spans),
+                        RunKind::Wal,
+                        |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
+                        wal_level,
+                    )
+                })
                 .await
-            {
-                Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {}
-                Err(e) => {
-                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
-            }
+                .map_err(|e| KuraError::Internal(format!("wal build join: {e}")))??;
 
-            // 2. Atomically publish into CURRENT via If-Match CAS & install new ArcSwap view.
-            let res = catalog
-                .publish_wal(built.run_ref.clone(), Some(effective_batch_id), digest_hex, Some(&mut feed_ticket))
-                .await;
-            let outcome = match res {
-                Ok(WalPublishResult {
-                    receipt,
-                    used_uploaded_run,
-                }) => {
-                    if used_uploaded_run {
-                        metrics.ingest_batches.fetch_add(1, Ordering::Relaxed);
-                        metrics
-                            .ingest_spans
-                            .fetch_add(receipt.spans_accepted as u64, Ordering::Relaxed);
-                        admit_built_run_to_cache(&io, &built);
-                        if tail_tx.receiver_count() > 0 {
-                            let _ = tail_tx.send(TailNotification::NewRun {
-                                run: built.run_ref.clone(),
-                                generation: receipt.generation,
-                            });
-                        }
-                        if auto_wal_runs > 0 {
-                            let snap = catalog.pin();
-                            let (mut w_cnt, mut w_rows) = (0usize, 0usize);
-                            for r in &snap.live_runs {
-                                if r.kind == RunKind::Wal {
-                                    w_cnt += 1;
-                                    w_rows += r.row_count as usize;
+                // Register key before S3 upload so concurrent orphan GC cannot sweep an in-flight run.
+                upload_guard =
+                    Some(InFlightUploadGuard::register(in_flight_uploads, built.run_ref.object_key.clone()));
+
+                // 1. Upload immutable WAL object via conditional create (`If-None-Match: *`).
+                match io
+                    .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
+                    .await
+                {
+                    Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {}
+                    Err(e) => {
+                        metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+
+                // 2. Atomically publish into CURRENT via If-Match CAS & install new ArcSwap view.
+                let res = catalog
+                    .publish_wal(built.run_ref.clone(), Some(effective_batch_id), digest_hex, Some(&mut feed_ticket))
+                    .await;
+                let outcome = match res {
+                    Ok(WalPublishResult {
+                        receipt,
+                        used_uploaded_run,
+                    }) => {
+                        if used_uploaded_run {
+                            metrics.ingest_batches.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .ingest_spans
+                                .fetch_add(receipt.spans_accepted as u64, Ordering::Relaxed);
+                            admit_built_run_to_cache(&io, &built);
+                            if tail_tx.receiver_count() > 0 {
+                                let _ = tail_tx.send(TailNotification::NewRun {
+                                    run: built.run_ref.clone(),
+                                    generation: receipt.generation,
+                                });
+                            }
+                            if auto_wal_runs > 0 {
+                                let snap = catalog.pin();
+                                let (mut w_cnt, mut w_rows) = (0usize, 0usize);
+                                for r in &snap.live_runs {
+                                    if r.kind == RunKind::Wal {
+                                        w_cnt += 1;
+                                        w_rows += r.row_count as usize;
+                                    }
+                                }
+                                if w_cnt >= auto_wal_runs || w_rows >= auto_wal_rows {
+                                    compact_notify.notify_one();
                                 }
                             }
-                            if w_cnt >= auto_wal_runs || w_rows >= auto_wal_rows {
-                                compact_notify.notify_one();
-                            }
+                        } else {
+                            io.delete_best_effort(&built.run_ref.object_key).await;
                         }
-                    } else {
-                        io.delete_best_effort(&built.run_ref.object_key).await;
+                        Ok(receipt)
                     }
-                    Ok(receipt)
-                }
-                Err(WalPublishError::ConfirmedNotPublished(e)) => {
-                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
-                    io.delete_best_effort(&built.run_ref.object_key).await;
-                    Err(e)
-                }
-                Err(WalPublishError::Uncertain(e)) => {
-                    metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
-                    Err(e)
-                }
-            };
+                    Err(WalPublishError::ConfirmedNotPublished(e)) => {
+                        metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
+                        io.delete_best_effort(&built.run_ref.object_key).await;
+                        Err(e)
+                    }
+                    Err(WalPublishError::Uncertain(e)) => {
+                        metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
+                        Err(e)
+                    }
+                };
+                outcome
+            }
+            .await;
+            // Releases the stamp and raises the feed horizon if this batch did not publish.
+            catalog.finish_feed(feed_ticket).await;
             catalog.reclaim_drained_retired().await;
+            drop(upload_guard);
             outcome
         })
         .await
@@ -1238,6 +1247,11 @@ impl Kura {
     }
 
     pub async fn search(&self, req: &SearchRequest) -> Result<SearchResponse> {
+        self.search_at(req, crate::paged_search::wall_now_ms()).await
+    }
+
+    /// `search` with relative times (`start:>now-1h`) evaluated against `now_ms`.
+    pub(crate) async fn search_at(&self, req: &SearchRequest, now_ms: i64) -> Result<SearchResponse> {
         let t0 = Instant::now();
         self.metrics
             .q_search_spans_count
@@ -1245,7 +1259,7 @@ impl Kura {
         let res = self
             .run_guarded_query(async {
                 let snap = self.catalog.pin();
-                execute_complex_search(&self.io, &snap, req).await
+                execute_complex_search_with_max_limit(&self.io, &snap, req, 500, now_ms).await
             })
             .await;
         self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
@@ -2908,6 +2922,7 @@ mod tests {
             completion: Some("done".into()),
             tool_io_text: None,
             attributes_json: r#"{"env":"prod"}"#.into(),
+            feed_ms: None,
         }
     }
 

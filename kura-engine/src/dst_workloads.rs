@@ -137,7 +137,7 @@ async fn check_replica_revocation(
             assert!(matches!(got, Ok(Some(_))), "{ctx} lagging replica lost readable run {}: {got:?}", r.id);
         } else {
             // The GDPR exception covers every object reclaim_revoked_immediately deleted, revoked
-            // or not: it deletes all locally retired keys (catalog.rs:1666-1675), so seed 3 sees a
+            // or not: it deletes all locally retired keys (catalog.rs:1736-1745), so seed 3 sees a
             // never-revoked run vanish from under a lagging replica here.
             assert!(
                 oracle.gdpr_licensed.contains(&r.object_key),

@@ -205,6 +205,7 @@ pub(crate) fn span(trace: u128, span_num: u128) -> Span {
         completion: None,
         tool_io_text: None,
         attributes_json: "{}".into(),
+        feed_ms: None,
     }
 }
 

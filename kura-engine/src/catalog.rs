@@ -22,7 +22,7 @@ pub(crate) use crate::annotation_order::{
     effective_annotations, encode_annotations_zstd, load_all_annotations,
     stamped_annotation_batches,
 };
-use crate::changes::FeedTicket;
+use crate::feed::{stamp_floor, FeedTicket};
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
@@ -112,7 +112,7 @@ pub(crate) struct Manifest {
     /// even before physical object deletion completes.
     #[serde(default)]
     pub revoked_run_ids: Vec<String>,
-    /// Change-feed horizon (`changes.rs`): rows with arrival <= this have all committed. Only rises.
+    /// Change-feed horizon (`feed.rs`): every row with a stamp <= this has committed. Only rises.
     #[serde(default)]
     pub feed_safe_ms: Option<i64>,
 }
@@ -303,6 +303,10 @@ impl Catalog {
                     let new_nonce = Ulid::new().to_string();
                     manifest.version = MANIFEST_FORMAT_VERSION;
                     manifest.fence_nonce = new_nonce.clone();
+                    // The fenced writer can commit nothing more, so every stamp it issued is settled.
+                    if !manifest.live_runs.is_empty() || manifest.feed_safe_ms.is_some() {
+                        manifest.feed_safe_ms = Some(stamp_floor(&manifest));
+                    }
                     let body = encode_manifest(&manifest)?;
                     match io.put_if_match(&current_key, &etag, body).await {
                         Ok(PutOutcome::Stored { etag: new_etag }) => {
@@ -1026,9 +1030,9 @@ impl Catalog {
     /// never un-fences a fenced writer, and never signals safe WAL deletion while `expected_etag`
     /// remains eligible for a delayed conditional PUT.
     /// `feed` is settled while `publish_gate` is still held, so the next publish sees it done.
-    pub(crate) async fn publish_wal(&self, run_ref: RunRef, batch_id: Option<String>, digest_hex: String, mut feed: Option<&mut FeedTicket>) -> std::result::Result<WalPublishResult, WalPublishError> {
+    pub(crate) async fn publish_wal(&self, run_ref: RunRef, batch_id: Option<String>, digest_hex: String, feed: Option<&mut FeedTicket>) -> std::result::Result<WalPublishResult, WalPublishError> {
         let mut gate = self.publish_gate.lock().await;
-        let res = self.publish_wal_locked(&mut gate, run_ref, batch_id, digest_hex, feed.as_deref_mut()).await;
+        let res = self.publish_wal_locked(&mut gate, run_ref, batch_id, digest_hex, feed.as_deref()).await;
         if let Some(f) = feed { f.settle(&res); }
         res
     }
@@ -1039,7 +1043,7 @@ impl Catalog {
         run_ref: RunRef,
         batch_id: Option<String>,
         digest_hex: String,
-        mut feed: Option<&mut FeedTicket>,
+        feed: Option<&FeedTicket>,
     ) -> std::result::Result<WalPublishResult, WalPublishError> {
         for _attempt in 0..2 {
             if self.is_fenced_out() {
@@ -1072,8 +1076,9 @@ impl Catalog {
             let our_nonce = gate.manifest.fence_nonce.clone();
             let mut next = gate.manifest.clone();
             next.generation += 1;
-            let safe = feed.as_deref_mut().map_or(i64::MIN, FeedTicket::safe_point);
-            next.feed_safe_ms = Some(next.feed_safe_ms.map_or(safe, |p| p.max(safe)));
+            if let Some(safe) = feed.map(FeedTicket::safe_point) {
+                next.feed_safe_ms = Some(next.feed_safe_ms.map_or(safe, |p| p.max(safe)));
+            }
             let run_id = run_ref.id.clone();
             let receipt = CommitReceipt {
                 run_id: run_id.clone(),
@@ -1214,6 +1219,46 @@ impl Catalog {
         Err(WalPublishError::Uncertain(KuraError::ManifestConflict(
             "failed to publish WAL into CURRENT after retry".into(),
         )))
+    }
+
+    /// Release a stamped batch (`feed.rs`). When it did not publish and was the last batch in
+    /// flight, raise `CURRENT.feed_safe_ms` to the newest stamp with one data-only CAS (no run,
+    /// receipt or retirement changes), so rows a concurrent batch committed above the old horizon
+    /// do not wait for the next ingest. Best effort: a lost response, a fence or a 412 from
+    /// another owner leaves the horizon to the next WAL publish.
+    pub(crate) async fn finish_feed(&self, mut ticket: FeedTicket) {
+        let mut gate = self.publish_gate.lock().await;
+        let Some(target) = ticket.release() else { return };
+        for _attempt in 0..2 {
+            if self.is_fenced_out() || gate.manifest.feed_safe_ms.is_some_and(|p| p >= target) {
+                return;
+            }
+            let (expected_etag, our_nonce) = (gate.etag.clone(), gate.manifest.fence_nonce.clone());
+            let mut next = gate.manifest.clone();
+            next.generation += 1;
+            next.feed_safe_ms = Some(target);
+            let Ok(body) = encode_manifest(&next) else { return };
+            match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
+                Ok(PutOutcome::Stored { etag }) => {
+                    gate.etag = etag;
+                    gate.manifest = next.clone();
+                    self.install_view(next, Vec::new());
+                    return;
+                }
+                Ok(PutOutcome::PreconditionFailed) => {
+                    let raised = |m: &Manifest| m.feed_safe_ms.is_some_and(|p| p >= target);
+                    match self.reconcile_current(&our_nonce, &expected_etag, raised).await {
+                        Ok(ReconcileState::Committed { etag, manifest } | ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                        }
+                        _ => return,
+                    }
+                }
+                Err(_) => return,
+            }
+        }
     }
 
     /// Atomically replace exactly `replaced_ids` with `new_runs` while carrying forward any
@@ -1947,6 +1992,7 @@ mod tests {
             cols: None,
             commit_gen: 0,
             deduped: true,
+            max_feed_ms: 0,
         }
     }
 

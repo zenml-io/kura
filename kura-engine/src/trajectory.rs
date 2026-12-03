@@ -261,7 +261,8 @@ pub(crate) async fn execute_trace_pattern_query(
         }
     }
     let limit = req.limit.clamp(1, 500);
-    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::TraceQuery, req, req.cursor.as_deref())?;
+    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::TraceQuery, req, req.cursor.as_deref(), now_ms)?;
+    let now_ms = pager.now_ms; // later pages judge `open` traces against page 1's clock
     let need_tree = req.root.is_some()
         || req.any_child.is_some()
         || req.min_depth.is_some()
@@ -728,7 +729,7 @@ pub(crate) async fn execute_trace_pattern_query(
             .then_with(|| a.trace_id.cmp(&b.trace_id))
     });
     let total_matched_traces = hits.len();
-    let next_cursor = pager.page(&mut hits, limit, |h| (h.start_time_ms, h.trace_id.as_str()));
+    let next_cursor = pager.page(&mut hits, limit, |h| (h.start_time_ms, h.trace_id.as_str()))?;
 
     Ok(TracePatternResponse {
         total_matched_traces,
@@ -757,7 +758,7 @@ pub(crate) async fn execute_thread_pattern_query(
         validate_score_filter(sf)?;
     }
     let limit = req.limit.clamp(1, 500);
-    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::ThreadQuery, req, req.cursor.as_deref())?;
+    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::ThreadQuery, req, req.cursor.as_deref(), 0)?;
     let eff_anns = effective_annotations(annotations);
     let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
     let mut ann_by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
@@ -1007,7 +1008,7 @@ pub(crate) async fn execute_thread_pattern_query(
             .then_with(|| a.thread_id.cmp(&b.thread_id))
     });
     let total_matched_threads = hits.len();
-    let next_cursor = pager.page(&mut hits, limit, |h| (h.last_start_ms, h.thread_id.as_str()));
+    let next_cursor = pager.page(&mut hits, limit, |h| (h.last_start_ms, h.thread_id.as_str()))?;
 
     Ok(ThreadPatternResponse {
         total_matched_threads,

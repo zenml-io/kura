@@ -465,6 +465,7 @@ impl MappedAttrs {
             completion: self.completion,
             tool_io_text: self.tool_io_text,
             attributes_json,
+            feed_ms: None,
         })
     }
 }
@@ -917,6 +918,7 @@ pub fn decode_json_batch(body: &[u8]) -> Result<SpanBatch> {
             completion: s.completion,
             tool_io_text: s.tool_io_text,
             attributes_json,
+            feed_ms: None,
         });
     }
     Ok(SpanBatch {

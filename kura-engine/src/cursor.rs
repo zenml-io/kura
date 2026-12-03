@@ -4,7 +4,9 @@
 //! A cursor records a position in the response's sort order (never a run, file or row offset),
 //! so it keeps working when compaction rewrites files between two pages. It also carries a
 //! BLAKE3 hash of the canonical request minus `cursor` and `limit`: a cursor sent with a
-//! different query is rejected with `400`.
+//! different query is rejected with `400`, and so is a cursor whose position does not belong to
+//! the endpoint's ordering. It records the `now` the first page evaluated relative times against
+//! (`start:>now-1h`), so every later page sees the same window.
 //!
 //! Wire format: `kc1` + lowercase hex of a size-limited bincode body.
 
@@ -108,6 +110,8 @@ struct CursorWire {
     v: u8,
     kind: CursorKind,
     query: [u8; 16],
+    /// Clock reading page 1 used for relative times; every later page reuses it.
+    now_ms: i64,
     pos: CursorPos,
 }
 
@@ -117,6 +121,11 @@ fn wire_opts() -> impl Options {
 
 fn malformed() -> KuraError {
     KuraError::InvalidInput("malformed cursor".into())
+}
+
+/// A well-formed cursor for this query whose position belongs to another ordering.
+pub(crate) fn wrong_position() -> KuraError {
+    KuraError::InvalidInput("cursor position does not belong to this endpoint's ordering".into())
 }
 
 /// BLAKE3 hash of `req` as canonical JSON (sorted keys) without `cursor` and `limit`.
@@ -136,19 +145,20 @@ pub(crate) fn query_hash(kind: CursorKind, req: &impl Serialize) -> Result<[u8; 
     Ok(out)
 }
 
-pub(crate) fn encode(kind: CursorKind, query: [u8; 16], pos: CursorPos) -> String {
-    let wire = CursorWire { v: CURSOR_VERSION, kind, query, pos };
-    let bytes = wire_opts().serialize(&wire).unwrap_or_default();
+pub(crate) fn encode(kind: CursorKind, query: [u8; 16], now_ms: i64, pos: CursorPos) -> Result<String> {
+    let wire = CursorWire { v: CURSOR_VERSION, kind, query, now_ms, pos };
+    let bytes = wire_opts().serialize(&wire).map_err(|e| KuraError::Internal(format!("cursor encode: {e}")))?;
     let mut s = String::with_capacity(CURSOR_PREFIX.len() + bytes.len() * 2);
     s.push_str(CURSOR_PREFIX);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));
     }
-    s
+    Ok(s)
 }
 
 /// Decode `cursor` and check it was issued for this endpoint ordering and this exact query.
-pub(crate) fn decode(kind: CursorKind, query: [u8; 16], cursor: &str) -> Result<CursorPos> {
+/// Returns the position and page 1's `now_ms`.
+pub(crate) fn decode(kind: CursorKind, query: [u8; 16], cursor: &str) -> Result<(CursorPos, i64)> {
     let hex = cursor.strip_prefix(CURSOR_PREFIX).ok_or_else(malformed)?;
     if hex.len() % 2 != 0 || hex.len() as u64 > MAX_CURSOR_BYTES * 2 {
         return Err(malformed());
@@ -166,7 +176,7 @@ pub(crate) fn decode(kind: CursorKind, query: [u8; 16], cursor: &str) -> Result<
             "cursor was issued for a different query; resend the original request body with this cursor".into(),
         ));
     }
-    Ok(wire.pos)
+    Ok((wire.pos, wire.now_ms))
 }
 
 /// Cursor state for responses sorted by `(key_ms DESC, id ASC)` with unique ids
@@ -176,24 +186,26 @@ pub(crate) struct SortedPager {
     kind: CursorKind,
     query: [u8; 16],
     after: Option<(i64, String)>,
+    /// `now` for relative rules on this page: `now_ms` on page 1, the cursor's value after.
+    pub now_ms: i64,
 }
 
 impl SortedPager {
-    pub(crate) fn new(kind: CursorKind, req: &impl Serialize, cursor: Option<&str>) -> Result<Self> {
+    pub(crate) fn new(kind: CursorKind, req: &impl Serialize, cursor: Option<&str>, now_ms: i64) -> Result<Self> {
         let query = query_hash(kind, req)?;
-        let after = match cursor {
-            None | Some("") => None,
+        let (after, now_ms) = match cursor {
+            None | Some("") => (None, now_ms),
             Some(c) => match decode(kind, query, c)? {
-                CursorPos::Sorted { key_ms, id } => Some((key_ms, id)),
-                _ => return Err(malformed()),
+                (CursorPos::Sorted { key_ms, id }, now) => (Some((key_ms, id)), now),
+                _ => return Err(wrong_position()),
             },
         };
-        Ok(Self { kind, query, after })
+        Ok(Self { kind, query, after, now_ms })
     }
 
     /// `hits` must already be sorted by `(key_ms DESC, id ASC)`. Keeps the first `limit` hits
     /// after the cursor and returns the next cursor when more remain.
-    pub(crate) fn page<T>(&self, hits: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> (i64, &str)) -> Option<String> {
+    pub(crate) fn page<T>(&self, hits: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> (i64, &str)) -> Result<Option<String>> {
         if let Some((ms, ref id)) = self.after {
             hits.retain(|h| {
                 let (k, i) = key(h);
@@ -201,11 +213,12 @@ impl SortedPager {
             });
         }
         if hits.len() <= limit {
-            return None;
+            return Ok(None);
         }
         hits.truncate(limit);
-        let (key_ms, id) = key(hits.last()?);
-        Some(encode(self.kind, self.query, CursorPos::Sorted { key_ms, id: id.to_owned() }))
+        let Some(last) = hits.last() else { return Ok(None) };
+        let (key_ms, id) = key(last);
+        encode(self.kind, self.query, self.now_ms, CursorPos::Sorted { key_ms, id: id.to_owned() }).map(Some)
     }
 }
 
@@ -258,8 +271,8 @@ mod tests {
         let q2 = query_hash(CursorKind::SearchSpans, &serde_json::json!({"q": "b"})).unwrap();
         assert_eq!(q1, q1b, "cursor and limit are not part of the query hash");
         let pos = CursorPos::Boundary(Boundary { start_ms: -5, after: Some((7, 9)), seen: vec![(1, 2)] });
-        let c = encode(CursorKind::SearchSpans, q1, pos.clone());
-        assert_eq!(decode(CursorKind::SearchSpans, q1, &c).unwrap(), pos);
+        let c = encode(CursorKind::SearchSpans, q1, 1234, pos.clone()).unwrap();
+        assert_eq!(decode(CursorKind::SearchSpans, q1, &c).unwrap(), (pos, 1234));
         assert!(decode(CursorKind::SearchSpans, q2, &c).is_err());
         assert!(decode(CursorKind::SearchTraces, q1, &c).is_err());
         for bad in ["", "kc1", "kc1zz", "kc10", "abc", &c[..c.len() - 2], &format!("{c}00")] {

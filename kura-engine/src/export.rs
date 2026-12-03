@@ -5,16 +5,21 @@
 //! the newest `q` matches, at most `limit` traces, and an error when a safety ceiling is hit.
 //! With `cursor` (send `""` for the first page) a page instead ends cleanly before the trace
 //! that would cross a ceiling, and the response carries `X-Kura-Next-Cursor` until the last page.
+//! The ceilings are checked against the bytes actually sent: each trace's JSONL lines are encoded
+//! before the trace joins the page, and a Parquet page that encodes too large drops whole traces
+//! from its end. Only a single trace that alone crosses a ceiling is an error. Every page,
+//! including the first, resumes from a strict sort key, so the cursor stays about 120 bytes even
+//! when thousands of traces share one millisecond.
 
 use std::collections::HashSet;
 
-use crate::cursor::{self, Boundary, CursorKind, CursorPos};
+use crate::cursor::{self, CursorKind, CursorPos};
 use crate::engine::Kura;
 use crate::model::{
     ExportFormat, ExportRequest, KuraError, Result, SearchCountMode, SearchRequest,
-    SearchReturnMode, Span, SpanDetailWireOut, TraceId,
+    SearchReturnMode, Span, SpanDetailWireOut, SpanId, ThreadId, TraceId,
 };
-use crate::paged_search::{has_cursor, hit_key, search_core, ExactQuery, PageMode};
+use crate::paged_search::{search_core, wall_now_ms, ExactQuery, PageMode};
 use crate::pagesize::PageLayout;
 use crate::query::{execute_complex_search_with_max_limit, execute_trace_detail_query};
 use crate::run::{encode_spans_parquet, load_routes};
@@ -91,30 +96,61 @@ impl Kura {
                     "cursor and sample need either q or trace_ids, not both".into(),
                 ));
             }
-            let sel = if paged { self.select_paged(req, q, limit).await? } else { self.select_unpaged(req, q, limit).await? };
             let kind = export_kind(req);
             let query = cursor::query_hash(kind, req)?;
+            let (pos, now_ms) = match req.cursor.as_deref().filter(|c| !c.is_empty()) {
+                Some(c) => {
+                    let (p, now) = cursor::decode(kind, query, c)?;
+                    (Some(p), now)
+                }
+                None => (None, self.catalog.now_ms()),
+            };
+            let sel = if paged { self.select_paged(req, q, limit, pos, now_ms).await? } else { self.select_unpaged(req, q, limit).await? };
+            let may_cut = req.cursor.is_some();
             let snap = self.catalog.pin();
-            let mut spans: Vec<Span> = Vec::new();
-            let mut approx_bytes = 0usize;
-            let mut included = 0usize;
+            // Parquet keeps each included trace's spans; JSONL keeps only their encoded lines.
+            let (mut traces, mut taken): (Vec<Vec<Span>>, usize) = (Vec::new(), 0);
+            let mut lines: Vec<(ExportKey, Vec<u8>)> = Vec::new();
+            let (mut n_spans, mut n_bytes) = (0usize, 0usize);
             for (tid, _) in &sel.traces {
                 let tr_spans = execute_trace_detail_query(&self.io, &snap, *tid).await?;
-                let tr_bytes: usize = tr_spans.iter().map(approx_span_bytes).sum();
-                if spans.len() + tr_spans.len() > MAX_EXPORT_SPANS || approx_bytes + tr_bytes > MAX_EXPORT_BYTES {
-                    if req.cursor.is_some() && included > 0 {
+                let (tr_lines, tr_bytes) = match req.format {
+                    ExportFormat::Jsonl => jsonl_lines(&tr_spans)?,
+                    ExportFormat::Parquet => (Vec::new(), tr_spans.iter().map(approx_span_bytes).sum()),
+                };
+                if n_spans + tr_spans.len() > MAX_EXPORT_SPANS || n_bytes + tr_bytes > MAX_EXPORT_BYTES {
+                    if may_cut && taken > 0 {
                         break;
                     }
                     return Err(ceiling_error());
                 }
-                approx_bytes += tr_bytes;
-                spans.extend(tr_spans);
-                included += 1;
+                n_spans += tr_spans.len();
+                n_bytes += tr_bytes;
+                lines.extend(tr_lines);
+                taken += 1;
+                if req.format == ExportFormat::Parquet {
+                    traces.push(tr_spans);
+                }
             }
-            let next_cursor = (included > 0 && (included < sel.traces.len() || sel.more))
-                .then(|| cursor::encode(kind, query, sel.traces[included - 1].1.clone()));
-            spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
-            let (bytes, content_type) = self.encode_export(req.format, spans).await?;
+            let (bytes, content_type, included) = match req.format {
+                ExportFormat::Jsonl => {
+                    lines.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut buf = Vec::with_capacity(n_bytes);
+                    for (_, line) in lines {
+                        buf.extend_from_slice(&line);
+                    }
+                    (buf, "application/x-ndjson", taken)
+                }
+                ExportFormat::Parquet => {
+                    let (buf, included) = self.encode_parquet_page(traces, may_cut).await?;
+                    (buf, "application/vnd.apache.parquet", included)
+                }
+            };
+            let more = included < sel.traces.len() || sel.more;
+            let next_cursor = match (paged && more, included.checked_sub(1)) {
+                (true, Some(last)) => Some(cursor::encode(kind, query, now_ms, sel.traces[last].1.clone())?),
+                _ => None,
+            };
             Ok(ExportPage { bytes, content_type, next_cursor })
         })
         .await
@@ -122,30 +158,20 @@ impl Kura {
 
     /// The original selection: `trace_ids`, then the newest `q` matches, truncated to `limit`.
     async fn select_unpaged(&self, req: &ExportRequest, q: Option<&str>, limit: usize) -> Result<Selection> {
-        let mut traces: Vec<(TraceId, CursorPos)> = dedup_ids(&req.trace_ids)?
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (t, CursorPos::Offset(i as u64 + 1)))
-            .collect();
-        let mut more = false;
+        let mut ids = dedup_ids(&req.trace_ids)?;
         if let Some(q) = q {
-            let hits = self.newest_trace_hits(q, limit).await?;
-            more = req.trace_ids.is_empty() && hits.len() >= limit;
-            let keys: Vec<(i64, (u128, u128))> = hits.iter().map(|h| hit_key(h, true)).collect();
-            let mut seen: HashSet<TraceId> = traces.iter().map(|(t, _)| *t).collect();
-            for (i, h) in hits.iter().enumerate() {
+            let mut seen: HashSet<TraceId> = ids.iter().copied().collect();
+            for h in self.newest_trace_hits(q, limit).await? {
                 if let Ok(t) = TraceId::parse(&h.trace_id) {
                     if seen.insert(t) {
-                        let pos = Boundary::subset_next(&keys[..=i]).unwrap_or_default();
-                        traces.push((t, CursorPos::Boundary(pos)));
+                        ids.push(t);
                     }
                 }
             }
         }
-        // A cursor only continues a pure `q` or a pure `trace_ids` export.
-        let more = if q.is_none() { traces.len() > limit } else { more };
-        traces.truncate(limit);
-        Ok(Selection { more, traces })
+        ids.truncate(limit);
+        // Never encoded: an unpaged export returns no cursor.
+        Ok(Selection { traces: ids.into_iter().map(|t| (t, CursorPos::Offset(0))).collect(), more: false })
     }
 
     async fn newest_trace_hits(&self, q: &str, limit: usize) -> Result<Vec<crate::model::SearchSpanHit>> {
@@ -157,25 +183,19 @@ impl Kura {
             return_mode: SearchReturnMode::Traces,
         };
         let snap = self.catalog.pin();
-        Ok(execute_complex_search_with_max_limit(&self.io, &snap, &sreq, MAX_EXPORT_TRACES).await?.hits)
+        Ok(execute_complex_search_with_max_limit(&self.io, &snap, &sreq, MAX_EXPORT_TRACES, wall_now_ms()).await?.hits)
     }
 
-    async fn select_paged(&self, req: &ExportRequest, q: Option<&str>, limit: usize) -> Result<Selection> {
-        let kind = export_kind(req);
-        let pos = if has_cursor(&req.cursor) {
-            Some(cursor::decode(kind, cursor::query_hash(kind, req)?, req.cursor.as_deref().unwrap_or(""))?)
-        } else {
-            None
-        };
+    async fn select_paged(&self, req: &ExportRequest, q: Option<&str>, limit: usize, pos: Option<CursorPos>, now_ms: i64) -> Result<Selection> {
         if let Some(spec) = req.sample {
             spec.validate()?;
             let after = match pos {
                 Some(CursorPos::Sample { hash, trace }) => Some((hash, trace)),
                 None => None,
-                Some(_) => return Err(KuraError::InvalidInput("malformed cursor".into())),
+                Some(_) => return Err(cursor::wrong_position()),
             };
             let pool: Vec<u128> = match q {
-                Some(q) => self.matching_traces(q).await?,
+                Some(q) => self.matching_traces(q, now_ms).await?,
                 None => dedup_ids(&req.trace_ids)?.into_iter().map(|t| t.0).collect(),
             };
             let mut sample = spec.select(pool);
@@ -187,39 +207,33 @@ impl Kura {
             let traces = sample.into_iter().map(|(hash, t)| (TraceId(t), CursorPos::Sample { hash, trace: t })).collect();
             return Ok(Selection { traces, more });
         }
-        if q.is_none() {
+        let Some(q) = q else {
             let ids = dedup_ids(&req.trace_ids)?;
             let start = match pos {
                 None => 0,
-                Some(CursorPos::Offset(o)) => o as usize,
-                Some(_) => return Err(KuraError::InvalidInput("malformed cursor".into())),
+                Some(CursorPos::Offset(o)) => usize::try_from(o).unwrap_or(usize::MAX),
+                Some(_) => return Err(cursor::wrong_position()),
             };
             let end = start.saturating_add(limit).min(ids.len());
             let traces = (start.min(end)..end).map(|i| (ids[i], CursorPos::Offset(i as u64 + 1))).collect();
             return Ok(Selection { traces, more: end < ids.len() });
-        }
-        let q = q.unwrap_or_default();
-        match pos {
-            None => self.select_unpaged(req, Some(q), limit).await,
-            Some(p @ CursorPos::Boundary(_)) => {
-                let snap = self.catalog.pin();
-                let core = search_core(&self.io, &snap, q, PageMode::Traces, Some(&p), limit, SearchCountMode::None, "agent").await?;
-                let traces = core
-                    .hits
-                    .iter()
-                    .zip(core.positions)
-                    .filter_map(|(h, pos)| TraceId::parse(&h.trace_id).ok().map(|t| (t, pos)))
-                    .collect();
-                Ok(Selection { traces, more: core.more })
-            }
-            Some(_) => Err(KuraError::InvalidInput("malformed cursor".into())),
-        }
+        };
+        // Page 1 too goes through the strict-key search, so its cursor never lists tied traces.
+        let snap = self.catalog.pin();
+        let core = search_core(&self.io, &snap, q, PageMode::Traces, pos.as_ref(), limit, SearchCountMode::None, "agent", now_ms).await?;
+        let traces = core
+            .hits
+            .iter()
+            .zip(core.positions)
+            .filter_map(|(h, pos)| TraceId::parse(&h.trace_id).ok().map(|t| (t, pos)))
+            .collect();
+        Ok(Selection { traces, more: core.more })
     }
 
-    /// Every trace with at least one span matching `q` (exact).
-    async fn matching_traces(&self, q: &str) -> Result<Vec<u128>> {
+    /// Every trace with at least one live span matching `q` (exact).
+    async fn matching_traces(&self, q: &str, now_ms: i64) -> Result<Vec<u128>> {
         let snap = self.catalog.pin();
-        let eq = ExactQuery::new(&self.io, &snap, parse_query(q, crate::paged_search::wall_now_ms())?, false).await?;
+        let eq = ExactQuery::new(&self.io, &snap, parse_query(q, now_ms)?, false).await?;
         let mut out: HashSet<u128> = HashSet::new();
         let mut verified = 0u64;
         for run in snap.live_runs.iter().filter(|r| eq.may_match_run(r)) {
@@ -240,31 +254,43 @@ impl Kura {
         Ok(out.into_iter().collect())
     }
 
-    async fn encode_export(&self, format: ExportFormat, spans: Vec<Span>) -> Result<(Vec<u8>, &'static str)> {
-        match format {
-            ExportFormat::Jsonl => {
-                let mut buf = Vec::new();
-                for s in spans {
-                    let line = serde_json::to_vec(&SpanDetailWireOut::from(s))
-                        .map_err(|e| KuraError::Internal(format!("export jsonl encode: {e}")))?;
-                    if buf.len() + line.len() + 1 > MAX_EXPORT_BYTES {
-                        return Err(KuraError::InvalidInput(format!(
-                            "JSONL export exceeded {} MiB ceiling; lower limit or narrow query",
-                            MAX_EXPORT_BYTES / (1024 * 1024)
-                        )));
-                    }
-                    buf.extend_from_slice(&line);
-                    buf.push(b'\n');
-                }
-                Ok((buf, "application/x-ndjson"))
+    /// Encode `traces` as one Parquet file of at most `MAX_EXPORT_BYTES`. When `may_cut`, drop
+    /// whole traces from the end until it fits; returns the bytes and how many traces they hold.
+    async fn encode_parquet_page(&self, traces: Vec<Vec<Span>>, may_cut: bool) -> Result<(Vec<u8>, usize)> {
+        let zstd_level = self.cfg.compact_zstd_level;
+        let mut included = traces.len();
+        loop {
+            let mut spans: Vec<Span> = traces[..included].iter().flatten().cloned().collect();
+            spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
+            let buf = tokio::task::spawn_blocking(move || encode_spans_parquet(&spans, zstd_level, PageLayout::LARGE))
+                .await
+                .map_err(|e| KuraError::Internal(format!("export parquet join: {e}")))??;
+            if buf.len() <= MAX_EXPORT_BYTES {
+                return Ok((buf, included));
             }
-            ExportFormat::Parquet => {
-                let zstd_level = self.cfg.compact_zstd_level;
-                let buf = tokio::task::spawn_blocking(move || encode_spans_parquet(&spans, zstd_level, PageLayout::LARGE))
-                    .await
-                    .map_err(|e| KuraError::Internal(format!("export parquet join: {e}")))??;
-                Ok((buf, "application/vnd.apache.parquet"))
+            if !may_cut || included <= 1 {
+                return Err(ceiling_error());
             }
+            let scaled = (included as u128 * MAX_EXPORT_BYTES as u128 / buf.len() as u128) as usize;
+            included = scaled.clamp(1, included - 1);
         }
     }
+}
+
+/// Physical row order of one exported span (`Span::physical_sort_key`, owned).
+type ExportKey = (ThreadId, i32, TraceId, i64, SpanId);
+
+/// One JSONL line (with its newline) per span, keyed for the final sort, plus their total size.
+fn jsonl_lines(spans: &[Span]) -> Result<(Vec<(ExportKey, Vec<u8>)>, usize)> {
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(spans.len());
+    for s in spans {
+        let key = (s.thread_id.clone(), s.turn_index, s.trace_id, s.start_time_ms, s.span_id);
+        let mut line = serde_json::to_vec(&SpanDetailWireOut::from(s.clone()))
+            .map_err(|e| KuraError::Internal(format!("export jsonl encode: {e}")))?;
+        line.push(b'\n');
+        total += line.len();
+        out.push((key, line));
+    }
+    Ok((out, total))
 }

@@ -11,12 +11,13 @@ mod annotation_order;
 pub mod auth;
 mod bloom;
 mod catalog;
-mod dedup;
 mod changes;
 mod cursor;
+mod dedup;
 mod disk_cache;
 mod engine;
 mod export;
+mod feed;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzz_api;
@@ -73,8 +74,11 @@ mod gdpr_delete_tests;
 #[cfg(test)]
 mod grace_timer_tests;
 #[cfg(test)]
-mod ref_model;
+mod paging_feed_tests;
+#[cfg(test)]
 mod paging_tests;
+#[cfg(test)]
+mod ref_model;
 #[cfg(test)]
 mod step_pattern_engine_tests;
 #[cfg(test)]

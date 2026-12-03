@@ -1,7 +1,6 @@
 //! Domain types, canonical ordering, Arrow schema, and error taxonomy.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema};
 use serde::{Deserialize, Serialize};
@@ -142,6 +141,8 @@ pub struct Span {
     pub completion: Option<String>,
     pub tool_io_text: Option<String>,
     pub attributes_json: String,
+    /// Server-assigned change-feed stamp (`feed.rs`): never on the wire or in Parquet; kept in `cols`.
+    #[serde(skip)] pub feed_ms: Option<i64>,
 }
 
 impl Span {

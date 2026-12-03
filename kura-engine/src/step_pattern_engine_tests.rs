@@ -32,6 +32,7 @@ fn span(tid: u128, sid: u128, parent: Option<u128>, start_ms: i64) -> Span {
         completion: Some("done".into()),
         tool_io_text: None,
         attributes_json: "{}".into(),
+        feed_ms: None,
     }
 }
 
