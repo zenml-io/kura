@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use kura_engine::auth::AuthConfig;
 use kura_engine::{Config, Kura, PromotedAttrs, RuleWatcher, RuleWatcherConfig, S3Config};
 use tracing_subscriber::EnvFilter;
@@ -9,6 +9,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser, Debug)]
 #[command(name = "kura", about = "Kura S3-backed AI agent trace storage engine")]
 struct Cli {
+    /// Optional subcommand. Without one, `kura` runs the server with the flags below.
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, default_value = "127.0.0.1:18095")]
     listen: String,
     #[arg(long, env = "KURA_S3_ENDPOINT", default_value = "http://127.0.0.1:19000")]
@@ -101,6 +104,32 @@ struct Cli {
     sql_memory_limit_mb: u64,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Check that an object store (or a --data-dir) supports what Kura needs: create-only PUTs,
+    /// one winner per conditional-write race, read-after-write and list-after-write. Exits 0 only
+    /// if every check passes.
+    CheckStore(kura_engine::check_store::CheckStoreArgs),
+}
+
+/// `kura check-store`: print the report and exit 0 (all pass), 1 (a check failed) or 2 (could not run).
+async fn check_store(args: kura_engine::check_store::CheckStoreArgs) -> ! {
+    match kura_engine::check_store::run(&args).await {
+        Ok(report) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            } else {
+                print!("{}", report.render_table());
+            }
+            std::process::exit(if report.passed() { 0 } else { 1 });
+        }
+        Err(e) => {
+            eprintln!("kura check-store could not run: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always write logs to stderr so `--mcp-stdio` JSON-RPC output on stdout is never corrupted.
@@ -114,6 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(Command::CheckStore(args)) = cli.command {
+        check_store(args).await;
+    }
     let auth_cfg = AuthConfig {
         admin_token: cli.admin_token.clone(),
         read_token: cli.read_token,
@@ -194,6 +226,18 @@ mod tests {
     use clap::CommandFactory;
 
     use super::Cli;
+
+    /// Server flags keep working without a subcommand; `check-store` takes its own flags.
+    #[test]
+    fn server_flags_and_check_store_subcommand_both_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["kura", "--listen", "0.0.0.0:1", "--data-dir", "/tmp/x"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.listen, "0.0.0.0:1");
+        let cli = Cli::try_parse_from(["kura", "check-store", "--s3-bucket", "b", "--rounds", "2"]).unwrap();
+        let Some(super::Command::CheckStore(args)) = cli.command else { panic!("subcommand") };
+        assert_eq!((args.s3_bucket.as_str(), args.rounds, args.concurrency), ("b", 2, 16));
+    }
 
     /// `kura --help` prints `[env: NAME=value]` for env-backed flags unless the value is hidden;
     /// a token set in the environment must never show up there.

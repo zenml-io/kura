@@ -68,6 +68,26 @@ pub(crate) enum FaultAction {
     DelayPutAndTimeout,
     /// Reject the request with transient 503 without mutating the backing store.
     Transient503,
+    /// Refuse a conditional PUT with `409 Conflict` without mutating the backing store, shaped
+    /// exactly like object_store 0.12.5's S3 client error (`AlreadyExists` wrapping the HTTP
+    /// status text; `cas_conflict_tests` pin that shape against a real HTTP server).
+    Conflict409,
+}
+
+/// The source error object_store's S3 client wraps in `AlreadyExists` for an HTTP 409.
+#[derive(Debug)]
+struct Http409;
+
+impl fmt::Display for Http409 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Server returned non-2xx status code: 409 Conflict: <Error><Code>ConditionalRequestConflict</Code></Error>")
+    }
+}
+
+impl std::error::Error for Http409 {}
+
+fn conflict_409(location: &ObjPath) -> OsError {
+    OsError::AlreadyExists { path: location.to_string(), source: Box::new(Http409) }
 }
 
 #[derive(Clone)]
@@ -120,6 +140,13 @@ struct FaultState {
     current_delay_permille: u16,
     current_503_permille: u16,
     run_503_permille: u16,
+    /// Per-mille chance that any conditional PUT (CURRENT, runs, annotations, rules) gets 409.
+    /// Rolled only while `conflicts_active` and above 0, so seeds without 409s keep their RNG stream.
+    conflict_permille: u16,
+    conflicts_active: bool,
+    /// Key prefix -> how many of the next conditional PUTs to keys under it get 409.
+    forced_conflicts: BTreeMap<String, u32>,
+    conflicts_injected: u32,
     delayed_puts: Vec<DelayedPut>,
     /// Audit counters / logs for invariant assertions.
     fenced_current_mutations: Vec<String>,
@@ -146,6 +173,10 @@ impl FaultyCasStore {
                 current_delay_permille: 0,
                 current_503_permille: 0,
                 run_503_permille: 0,
+                conflict_permille: 0,
+                conflicts_active: false,
+                forced_conflicts: BTreeMap::new(),
+                conflicts_injected: 0,
                 delayed_puts: Vec::new(),
                 fenced_current_mutations: Vec::new(),
                 fenced_or_ro_deletes: Vec::new(),
@@ -167,6 +198,43 @@ impl FaultyCasStore {
         st.current_delay_permille = current_delay_permille;
         st.current_503_permille = current_503_permille;
         st.run_503_permille = run_503_permille;
+        st.conflicts_active = true;
+    }
+
+    /// Random 409s on every conditional PUT, active until `clear_faults` (and again after the
+    /// next `set_fault_rates`).
+    pub(crate) fn set_conflict_permille(&self, permille: u16) {
+        let mut st = self.state.lock().unwrap();
+        st.conflict_permille = permille;
+        st.conflicts_active = true;
+    }
+
+    /// The next `n` conditional PUTs to keys starting with `prefix` get 409 (`u32::MAX`: a
+    /// locked bucket; 0 lifts it).
+    pub(crate) fn force_conflicts(&self, prefix: &str, n: u32) {
+        self.state.lock().unwrap().forced_conflicts.insert(prefix.to_string(), n);
+    }
+
+    pub(crate) fn conflicts_injected(&self) -> u32 {
+        self.state.lock().unwrap().conflicts_injected
+    }
+
+    /// Decide whether this conditional PUT gets 409 (forced count first, then the random rate).
+    fn take_conflict(&self, location: &ObjPath, opts: &PutOptions) -> bool {
+        if matches!(opts.mode, object_store::PutMode::Overwrite) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let forced = match st.forced_conflicts.iter_mut().find(|(p, n)| **n > 0 && location.as_ref().starts_with(p.as_str())) {
+            Some((_, n)) => {
+                *n -= 1;
+                true
+            }
+            None => false,
+        };
+        let hit = forced || (st.conflicts_active && st.conflict_permille > 0 && st.rng.u16_below(1000) < st.conflict_permille);
+        st.conflicts_injected += u32::from(hit);
+        hit
     }
 
     pub(crate) fn force_next_current_fault(&self, fault: FaultAction) {
@@ -180,6 +248,7 @@ impl FaultyCasStore {
         st.current_delay_permille = 0;
         st.current_503_permille = 0;
         st.run_503_permille = 0;
+        st.conflicts_active = false;
     }
 
     pub(crate) fn mark_actor_fenced(&self, actor: &str) {
@@ -311,6 +380,9 @@ impl ObjectStore for TaggedStore {
     ) -> OsResult<PutResult> {
         let is_current = location.as_ref() == CURRENT_KEY;
         let bytes = Bytes::from(payload);
+        if self.inner.take_conflict(location, &opts) {
+            return Err(conflict_409(location));
+        }
 
         // Select deterministic fault if configured.
         let chosen_fault = {
@@ -344,6 +416,10 @@ impl ObjectStore for TaggedStore {
         };
 
         match chosen_fault {
+            Some(FaultAction::Conflict409) => {
+                self.inner.state.lock().unwrap().conflicts_injected += 1;
+                return Err(conflict_409(location));
+            }
             Some(FaultAction::Transient503) => {
                 return Err(OsError::Generic {
                     store: "FaultyCasStore",
@@ -609,6 +685,12 @@ async fn assert_all_invariants(
 }
 
 async fn run_seeded_simulation(seed: u64) {
+    run_seeded_simulation_with(seed, 0).await;
+}
+
+/// The seeded simulation; `conflict_permille > 0` also answers that share of conditional PUTs
+/// with 409 Conflict (`cas_conflict_tests`).
+pub(crate) async fn run_seeded_simulation_with(seed: u64, conflict_permille: u16) {
     let mut rng = DetRng::new(seed);
     let store = FaultyCasStore::new(seed ^ 0x9e37_79b9_7f4a_7c15);
     let base_now_ms = SystemTime::now()
@@ -645,6 +727,7 @@ async fn run_seeded_simulation(seed: u64) {
 
     // Enable hostile faults on CURRENT (drop-after-commit, delayed-PUT, 503) and run uploads.
     store.set_fault_rates(180, 120, 100, 80);
+    store.set_conflict_permille(conflict_permille);
 
     for step in 0..40usize {
         let op = rng.u8_below(100);

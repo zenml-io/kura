@@ -1,4 +1,4 @@
-//! S3 object-storage wrapper with explicit conditional PUTs, PutOutcome classification,
+//! S3 object-storage wrapper with explicit conditional PUTs (PutOutcome per request, bounded 409 retries to CasOutcome),
 //! and a byte-weighted immutable range cache (zero warm S3 GETs or HEADs).
 
 use std::any::Any;
@@ -47,11 +47,30 @@ impl Default for S3Config {
     }
 }
 
-#[derive(Debug, Clone)]
+/// The store's answer to ONE conditional PUT request (`If-None-Match: *` or `If-Match`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutOutcome {
+    Stored { etag: String },
+    /// `412 Precondition Failed` (or `304`): the condition was false, nothing was written.
+    PreconditionFailed,
+    /// `409 Conflict`: the store refused the request without writing it and asks the caller to
+    /// retry (S3 `ConditionalRequestConflict` while another conditional write on the key is in
+    /// flight; R2 answers a write to a locked bucket the same way).
+    ConflictRetry,
+}
+
+/// Answer to a conditional write after `RunIo`'s bounded 409 retries. A `409 Conflict` cannot
+/// reach callers here: it is retried in place and, if every attempt gets 409, becomes an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasOutcome {
     Stored { etag: String },
     PreconditionFailed,
 }
+
+/// Requests per conditional write before a persistent `409 Conflict` becomes an error.
+pub(crate) const CONFLICT_ATTEMPTS: u32 = 4;
+/// First backoff after a 409; doubles per attempt, plus up to the same again as random jitter.
+const CONFLICT_BACKOFF_MS: u64 = 20;
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 struct RangeKey {
@@ -303,30 +322,62 @@ impl RunIo {
         }
     }
 
-    /// Conditional create (`If-None-Match: *`). Fails loudly on storage errors.
-    pub(crate) async fn put_if_absent(&self, key: &str, bytes: Bytes) -> Result<PutOutcome> {
-        let path = ObjPath::from(key);
-        let res = self
-            .store
-            .put_opts(
-                &path,
-                PutPayload::from(bytes),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await;
-        match res {
-            Ok(put_res) => {
-                let etag = put_res.e_tag.unwrap_or_default();
-                if etag.is_empty() {
-                    return Err(KuraError::StorageUnavailable(format!(
-                        "put_if_absent {key}: backend omitted required ETag"
-                    )));
-                }
-                Ok(PutOutcome::Stored { etag })
+    /// Conditional create (`If-None-Match: *`) with bounded in-place retries on `409 Conflict`.
+    /// Fails loudly on storage errors, and on a 409 that outlasts `CONFLICT_ATTEMPTS` requests.
+    pub(crate) async fn put_if_absent(&self, key: &str, bytes: Bytes) -> Result<CasOutcome> {
+        let (outcome, _) = self.retry_conflicts(|| self.try_put_if_absent(key, bytes.clone())).await?;
+        settle(key, outcome)
+    }
+
+    /// Conditional replace (`If-Match: etag`) with bounded in-place retries on `409 Conflict`.
+    /// Re-sending the same body under the same `If-Match` is safe: at most one request can match
+    /// an ETag, so if `CURRENT` moved on (another writer, or our own earlier request) the retry
+    /// gets `412` and the caller reconciles as usual.
+    pub(crate) async fn put_if_match(&self, key: &str, expected_etag: &str, bytes: Bytes) -> Result<CasOutcome> {
+        let (outcome, _) = self
+            .retry_conflicts(|| self.try_put_if_match(key, expected_etag, bytes.clone()))
+            .await?;
+        settle(key, outcome)
+    }
+
+    /// `put_if_match` that also reports how many `409` answers it retried past (`kura check-store`).
+    /// Returns `PutOutcome::ConflictRetry` instead of an error when every attempt got 409.
+    pub(crate) async fn put_if_match_counting(&self, key: &str, expected_etag: &str, bytes: Bytes) -> Result<(PutOutcome, u32)> {
+        self.retry_conflicts(|| self.try_put_if_match(key, expected_etag, bytes.clone())).await
+    }
+
+    /// Send `attempt` up to `CONFLICT_ATTEMPTS` times while it answers `ConflictRetry`, sleeping a
+    /// jittered, doubling backoff in between. Returns the last answer and the number of 409s.
+    async fn retry_conflicts<F, Fut>(&self, attempt: F) -> Result<(PutOutcome, u32)>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<PutOutcome>>,
+    {
+        let mut conflicts = 0;
+        loop {
+            let outcome = attempt().await?;
+            if outcome != PutOutcome::ConflictRetry {
+                return Ok((outcome, conflicts));
             }
+            conflicts += 1;
+            self.metrics.inc_put_conflict();
+            if conflicts >= CONFLICT_ATTEMPTS {
+                return Ok((PutOutcome::ConflictRetry, conflicts));
+            }
+            let base = CONFLICT_BACKOFF_MS << (conflicts - 1);
+            let jitter = (ulid::Ulid::new().random() as u64) % base.max(1);
+            tokio::time::sleep(Duration::from_millis(base + jitter)).await;
+        }
+    }
+
+    /// ONE conditional create request (`If-None-Match: *`), no retries.
+    pub(crate) async fn try_put_if_absent(&self, key: &str, bytes: Bytes) -> Result<PutOutcome> {
+        let res = self.store.put_opts(&ObjPath::from(key), PutPayload::from(bytes), PutOptions { mode: PutMode::Create, ..Default::default() }).await;
+        match res {
+            Ok(put_res) => stored_with_etag("put_if_absent", key, put_res.e_tag),
+            // object_store 0.12.5's S3 client maps BOTH 409 and 412/304 on `If-None-Match` to
+            // `AlreadyExists`; only the error text tells them apart (store.rs `is_http_conflict`).
+            Err(e @ object_store::Error::AlreadyExists { .. }) if is_http_conflict(&e) => Ok(PutOutcome::ConflictRetry),
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
             Err(e) => Err(KuraError::StorageUnavailable(format!(
@@ -335,39 +386,17 @@ impl RunIo {
         }
     }
 
-    /// Conditional replace (`If-Match: etag`). Used exclusively by `Catalog` on `CURRENT`.
-    pub(crate) async fn put_if_match(
-        &self,
-        key: &str,
-        expected_etag: &str,
-        bytes: Bytes,
-    ) -> Result<PutOutcome> {
-        let path = ObjPath::from(key);
-        let res = self
-            .store
-            .put_opts(
-                &path,
-                PutPayload::from(bytes),
-                PutOptions {
-                    mode: PutMode::Update(UpdateVersion {
-                        e_tag: Some(expected_etag.to_string()),
-                        version: None,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await;
+    /// ONE conditional replace request (`If-Match: etag`), no retries of our own. object_store's
+    /// S3 client already retries a 409 on `If-Match` up to `S3Config::max_retries` times and then
+    /// reports it as `AlreadyExists`, which no store returns for `PutMode::Update` otherwise
+    /// (`InMemory` and `LocalCasStore` answer a stale ETag with `Precondition`).
+    pub(crate) async fn try_put_if_match(&self, key: &str, expected_etag: &str, bytes: Bytes) -> Result<PutOutcome> {
+        let mode = PutMode::Update(UpdateVersion { e_tag: Some(expected_etag.to_string()), version: None });
+        let res = self.store.put_opts(&ObjPath::from(key), PutPayload::from(bytes), PutOptions { mode, ..Default::default() }).await;
         match res {
-            Ok(put_res) => {
-                let etag = put_res.e_tag.unwrap_or_default();
-                if etag.is_empty() {
-                    return Err(KuraError::StorageUnavailable(format!(
-                        "put_if_match {key}: backend omitted required ETag"
-                    )));
-                }
-                Ok(PutOutcome::Stored { etag })
-            }
+            Ok(put_res) => stored_with_etag("put_if_match", key, put_res.e_tag),
             Err(object_store::Error::Precondition { .. }) => Ok(PutOutcome::PreconditionFailed),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(PutOutcome::ConflictRetry),
             Err(e) => Err(KuraError::StorageUnavailable(format!(
                 "put_if_match {key}: {e}"
             ))),
@@ -559,4 +588,37 @@ impl RunIo {
             tracing::warn!(key = %key, error = %e, "best-effort object delete failed");
         }
     }
+}
+
+fn stored_with_etag(op: &str, key: &str, etag: Option<String>) -> Result<PutOutcome> {
+    match etag.filter(|e| !e.is_empty()) {
+        Some(etag) => Ok(PutOutcome::Stored { etag }),
+        None => Err(KuraError::StorageUnavailable(format!("{op} {key}: backend omitted required ETag"))),
+    }
+}
+
+/// A 409 that outlasted every retry is an error: the write did not happen and the caller must not
+/// assume it did (an immutable run upload must never be treated as stored).
+fn settle(key: &str, outcome: PutOutcome) -> Result<CasOutcome> {
+    match outcome {
+        PutOutcome::Stored { etag } => Ok(CasOutcome::Stored { etag }),
+        PutOutcome::PreconditionFailed => Ok(CasOutcome::PreconditionFailed),
+        PutOutcome::ConflictRetry => Err(KuraError::StorageUnavailable(format!(
+            "conditional PUT {key}: store answered 409 Conflict to all {CONFLICT_ATTEMPTS} attempts"
+        ))),
+    }
+}
+
+/// True when `err` (or an error it wraps) is an HTTP `409 Conflict` answer. object_store 0.12.5
+/// formats that status as `... status code: 409 Conflict: <body>` (`client::retry::RequestError`,
+/// whose type is not public); `cas_conflict_tests` pin this against a real HTTP server.
+pub(crate) fn is_http_conflict(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if e.to_string().contains("status code: 409 Conflict") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }

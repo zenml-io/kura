@@ -31,6 +31,8 @@ pub(crate) struct Metrics {
     pub cache_nvme_hits: AtomicU64,
     pub s3_range_gets: AtomicU64,
     pub s3_range_bytes: AtomicU64,
+    /// `409 Conflict` answers to conditional PUTs that `RunIo` retried (store.rs `retry_conflicts`).
+    pub s3_put_conflicts: AtomicU64,
 }
 
 impl Metrics {
@@ -44,6 +46,10 @@ impl Metrics {
 
     pub(crate) fn inc_nvme_hit(&self) {
         self.cache_nvme_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn inc_put_conflict(&self) {
+        self.s3_put_conflicts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_s3_range(&self, bytes: u64) {
@@ -106,6 +112,9 @@ impl Metrics {
         s.push_str("# HELP kura_s3_range_bytes_total Total S3 bytes fetched on cache misses.\n");
         s.push_str("# TYPE kura_s3_range_bytes_total counter\n");
         s.push_str(&format!("kura_s3_range_bytes_total {}\n", g(&self.s3_range_bytes)));
+        s.push_str("# HELP kura_s3_put_conflicts_total 409 Conflict answers to conditional PUTs (retried in place).\n");
+        s.push_str("# TYPE kura_s3_put_conflicts_total counter\n");
+        s.push_str(&format!("kura_s3_put_conflicts_total {}\n", g(&self.s3_put_conflicts)));
 
         s.push_str("# HELP kura_live_runs Current live runs in CURRENT manifest.\n");
         s.push_str("# TYPE kura_live_runs gauge\n");

@@ -43,7 +43,7 @@ use crate::run::{
     read_all_run_spans_uncached, RunKind, RunRef,
 };
 use crate::search::parse_query;
-use crate::store::{PutOutcome, RunIo, S3Config};
+use crate::store::{CasOutcome, RunIo, S3Config};
 use crate::trajectory::{
     execute_thread_pattern_query, execute_trace_diff, execute_trace_pattern_query,
 };
@@ -1004,7 +1004,7 @@ impl Kura {
                     .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
                     .await
                 {
-                    Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {}
+                    Ok(CasOutcome::Stored { .. } | CasOutcome::PreconditionFailed) => {}
                     Err(e) => {
                         metrics.ingest_errors.fetch_add(1, Ordering::Relaxed);
                         return Err(e);
@@ -2437,7 +2437,7 @@ async fn compact_one_batch(
             .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
             .await
         {
-            Ok(PutOutcome::Stored { .. } | PutOutcome::PreconditionFailed) => {
+            Ok(CasOutcome::Stored { .. } | CasOutcome::PreconditionFailed) => {
                 uploaded_refs.push(built.run_ref.clone());
             }
             Err(e) => {

@@ -72,7 +72,7 @@ let report = kura.compact_all().await?;                         // atomic CURREN
 
 1. **One authoritative S3 manifest (`CURRENT`) with `If-Match` CAS (zero Postgres, zero visibility gap):**
    - `CURRENT` holds the generation counter, a random fencing nonce, the complete list of live immutable runs (`RunRef`), and a bounded ring of recent idempotency receipts (capped at 1,000).
-   - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (verified on VersityGW + `S3Proxy`), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
+   - Every WAL commit and every compaction updates `CURRENT` atomically via S3 `If-Match: <etag>` (tested on VersityGW, `S3Proxy` and `LocalCasStore`; see the [compatibility table](operations.md#object-store-compatibility) and [storage answers](#decision-storage-answers-and-409-conflict-issue-22)), then installs the new `Arc<Manifest>` via `ArcSwap` before returning HTTP 200.
    - Queries clone one `Arc<Manifest>` at entry and read only the immutable runs in that snapshot. Compaction atomically swaps out exactly the compacted input run IDs while carrying forward any WAL runs appended concurrently. There is no second catalog store and no TTL cache that can hide committed rows.
 2. **Unified packed immutable Parquet-polyglot run format (same reader for WAL and compacted runs):**
    - Each run is a single immutable object (`runs/{run_id}.krun`) laid out **footer-last**: `[parquet_row_groups | routes | filter | fts_v3 | cols | parquet_footer]`. Placing the Parquet footer at the very end makes every `.krun` a 100% valid standard Parquet file readable directly by DuckDB, PyArrow, Polars, and Athena with zero extra bytes, while every row group stays at its exact original byte offset from byte 0:
@@ -139,6 +139,41 @@ Three options were measured in the spike (100,000 spans, macOS arm64; full numbe
 **Dialect.** DataFusion parses with its DuckDB dialect, so `count(*) FILTER (WHERE ...)`, `ILIKE`, `NULLS FIRST` and most common SQL run unchanged. Not available: `arg_min` / `any_value` (use `first_value(x ORDER BY y)`; Kura's own DuckDB views use `arg_min(x, (start_time_ms, span_id))` so both engines pick the same row on ties), `QUALIFY` (filter a window function in a subquery), `epoch_ms`, `regexp_matches`, DuckDB's JSON functions (Kura adds `kura_attr_f64 / _i64 / _bool / _str(attributes_json, 'path')`), and file or URL table functions.
 
 **What we accept.** A SQL dialect close to DuckDB's, not identical. Staying on DataFusion 49.x until Kura moves arrow and parquet past 55 (49.x is the last line on arrow 55). A bigger, slower build for the people who opt in. Cold SQL queries send more storage requests than the typed endpoints (DataFusion reads each footer itself; it has no metadata cache in 49), which is one more reason the typed endpoints stay the fast path. Possible follow-ups: a `RunIo`-backed `ParquetFileReaderFactory` that serves footers from the `routes` sidecar, and the `datafusion-functions-json` crate.
+
+## Decision: storage answers and `409 Conflict` (issue #22)
+
+**Problem.** Kura's safety rests on conditional writes to `CURRENT`. The code and the TLA+ model assumed a conditional PUT gets one of two answers: stored, or `412 Precondition Failed`. Real stores have a third: `409 Conflict`, meaning "I refused this request without writing it, retry". AWS S3 is reported to send it when two conditional writes on one key race; Cloudflare R2 is reported to send it for a locked bucket. object_store 0.12.5 (the S3 client Kura uses) makes this worse in two ways, both pinned by tests against a real HTTP server in `cas_conflict_tests.rs`:
+
+- On `If-Match`, it retries a `409` itself (`S3Config::max_retries` times) and then reports it as `Error::AlreadyExists`. Before #22 Kura turned that into a generic storage error, so a single racing write could fail an ingest with `503`.
+- On `If-None-Match: *` it reports **both** `409` and `412` as `Error::AlreadyExists`. Before #22 Kura read every `AlreadyExists` as "the object is already there", so an immutable run upload that a locked bucket refused counted as uploaded, and the next `CURRENT` commit could publish a run that does not exist.
+
+**Decision.** `store.rs` splits the answer into two types. `PutOutcome` is the answer to ONE request: `Stored`, `PreconditionFailed` or `ConflictRetry` (`try_put_if_match` maps `AlreadyExists` to `ConflictRetry`; `try_put_if_absent` does so only when the error text carries `status code: 409 Conflict`). `RunIo::put_if_match` and `put_if_absent`, which every caller uses, re-send the same request while it answers `409`: up to `CONFLICT_ATTEMPTS` = 4 requests, sleeping 20, 40 and 80 ms plus up to the same again of random jitter. They return `CasOutcome` (`Stored` or `PreconditionFailed` only), so no caller can forget the third answer; a `409` on every attempt becomes `KuraError::StorageUnavailable`. Re-sending is safe because the request is identical: at most one request can match an ETag, so if `CURRENT` moved in the meantime (another writer, or our own earlier request) the re-sent one gets `412` and the caller reconciles as before. `kura_s3_put_conflicts_total` counts every `409`.
+
+**Every answer, every caller.** "Reconcile" means `Catalog::reconcile_current`: GET `CURRENT`, compare the fence nonce FIRST (another owner means fenced, never adopt its ETag), then check whether our change is present.
+
+| Answer | What `RunIo` returns | `CURRENT` callers (`publish_wal`, `publish_compaction`, `publish_annotations`, `replace_runs_and_annotations`, `expire_runs_older_than`, `fencing_cas` for GC and the zero-match GDPR delete) |
+| :--- | :--- | :--- |
+| Stored | `CasOutcome::Stored { etag }` | Adopt the new manifest and ETag; success. |
+| `412` (or `404` on `If-Match`) | `CasOutcome::PreconditionFailed` | Reconcile. Our change present: success. Same owner, newer ETag: adopt and retry (2 attempts). Another owner: the writer marks itself fenced and deletes nothing; a change that landed before the takeover is still reported as committed (except by `fencing_cas`, which returns an error), otherwise the call fails (`publish_wal` with `Uncertain`). Unchanged at our ETag: `ManifestConflict` error. |
+| `409`, then a later attempt is stored or gets `412` | as that later answer | As the row above. The refused requests changed nothing. |
+| `409` on all 4 attempts | `StorageUnavailable` error | The ambiguous arm below. Nothing reached the store, so reconcile finds `CURRENT` unchanged (error, the writer stays owner) unless someone else moved it (fenced, or adopt and retry). |
+| Timeout, lost response, `5xx`, `401`/`403` | `StorageUnavailable` error | Ambiguous arm: reconcile. Our change present: success. Same owner moved on: adopt and retry. Another owner: fenced. Unchanged or GET failed: return the error, and `publish_wal` reports `Uncertain` so the WAL object is kept (a delayed PUT may still land) and a retry with the same `batch_id` is answered from the receipt; `fencing_cas` never reports the fence as done. |
+
+Other callers:
+
+| Caller | Stored | `412` | Error (incl. `409` on every attempt) |
+| :--- | :--- | :--- | :--- |
+| `Catalog::open_with_clock` (create or take over `CURRENT`) | Open succeeds. | Re-read `CURRENT` and try again (4 attempts). | GET `CURRENT`: our new nonce there means the takeover landed; otherwise the open fails and nobody is fenced. |
+| `Catalog::finish_feed` (data-only `feed_safe_ms` CAS) | Horizon raised. | Reconcile; adopt same-owner state and retry once; otherwise give up. | Give up; the next WAL publish raises the horizon. |
+| `Kura::edit_rules` (`rules/CURRENT`) | Rule change saved. | Reload and retry (8 attempts), never while fenced. | Error to the caller; nothing saved. |
+| `RuleWatcher` (`rules/STATE`) | Position saved. | Fenced: stop. Otherwise read the stored position and keep the newer one. | The tick fails and the next tick retries. |
+| Immutable uploads (`runs/*.krun`, `annotations/*.kannot`, `put_if_absent`) | Uploaded. | Already there (ULID keys are unique; a retry of our own upload). | The ingest, compaction, annotation batch, delete or rewrite fails before anything is published. |
+
+The TLA+ model has the new answer too: `WalPutConflict`, `RwPutConflict`, `ZmPutConflict`, `GcPutConflict` and `CompactPutFailed` are "every attempt got 409" steps (see [FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md#conflict-retry-answers-issue-22)); a `409` that a later attempt gets past needs no step of its own, because re-sending the same conditional PUT later is exactly a CAS step taken later.
+
+**What we accept.** A locked bucket fails each write after under half a second of Kura's retries (plus object_store's own `409` retries on `If-Match`), instead of waiting for it to unlock; the client retries. Telling `409` from `412` on `If-None-Match` depends on object_store's error text, which is pinned by a test against a real HTTP server, so an object_store upgrade that changes it fails CI instead of silently reverting to the old behaviour.
+
+**Checking a store before deploying.** `kura check-store` (`check_store.rs`) runs the same `RunIo` methods against a real bucket: create-only, a many-writer `If-Match` race, read-after-write and list-after-write. See [operations.md](operations.md#verify-your-object-store-kura-check-store).
 
 ## Alternatives considered
 

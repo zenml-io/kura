@@ -25,7 +25,7 @@ pub(crate) use crate::annotation_order::{
 use crate::feed::{stamp_floor, FeedTicket};
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
-use crate::store::{PutOutcome, RunIo};
+use crate::store::{CasOutcome, RunIo};
 
 const MANIFEST_FORMAT_VERSION: u16 = 2;
 const MAX_RECENT_RECEIPTS: usize = 1_000;
@@ -266,7 +266,7 @@ impl Catalog {
                     let new_nonce = initial.fence_nonce.clone();
                     let body = encode_manifest(&initial)?;
                     match io.put_if_absent(&current_key, body).await {
-                        Ok(PutOutcome::Stored { etag }) => {
+                        Ok(CasOutcome::Stored { etag }) => {
                             return Ok(Self::from_initial(
                                 io,
                                 current_key,
@@ -277,7 +277,7 @@ impl Catalog {
                                 initial,
                             ));
                         }
-                        Ok(PutOutcome::PreconditionFailed) => continue,
+                        Ok(CasOutcome::PreconditionFailed) => continue,
                         Err(orig_err) => {
                             if let Ok(Some((raw, live_etag))) = io.get_with_etag(&current_key).await {
                                 if let Ok(live) = decode_manifest(&raw) {
@@ -309,7 +309,7 @@ impl Catalog {
                     }
                     let body = encode_manifest(&manifest)?;
                     match io.put_if_match(&current_key, &etag, body).await {
-                        Ok(PutOutcome::Stored { etag: new_etag }) => {
+                        Ok(CasOutcome::Stored { etag: new_etag }) => {
                             return Ok(Self::from_initial(
                                 io,
                                 current_key,
@@ -320,7 +320,7 @@ impl Catalog {
                                 manifest,
                             ));
                         }
-                        Ok(PutOutcome::PreconditionFailed) => continue,
+                        Ok(CasOutcome::PreconditionFailed) => continue,
                         Err(orig_err) => {
                             if let Ok(Some((raw2, live_etag))) = io.get_with_etag(&current_key).await {
                                 if let Ok(live) = decode_manifest(&raw2) {
@@ -768,13 +768,13 @@ impl Catalog {
             };
 
             let reconciled = match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
                     return Ok(Some((target_gen, self.protected_keys_for_manifest(&gate.manifest))));
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self.reconcile_current(&our_nonce, &expected_etag, landed).await? {
                         ReconcileState::UnchangedAtExpectedEtag => {
                             return Err(KuraError::ManifestConflict(
@@ -873,13 +873,13 @@ impl Catalog {
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, retired_keys);
                     return Ok(expired_count);
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self
                         .reconcile_current(&our_nonce, &expected_etag, change_present)
                         .await?
@@ -1106,7 +1106,7 @@ impl Catalog {
             let run_present = |m: &Manifest| m.live_runs.iter().any(|r| r.id == run_id);
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
@@ -1115,7 +1115,7 @@ impl Catalog {
                         used_uploaded_run: true,
                     });
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self
                         .reconcile_current(&our_nonce, &expected_etag, run_present)
                         .await
@@ -1239,13 +1239,13 @@ impl Catalog {
             next.feed_safe_ms = Some(target);
             let Ok(body) = encode_manifest(&next) else { return };
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag }) => {
+                Ok(CasOutcome::Stored { etag }) => {
                     gate.etag = etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
                     return;
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     let raised = |m: &Manifest| m.feed_safe_ms.is_some_and(|p| p >= target);
                     match self.reconcile_current(&our_nonce, &expected_etag, raised).await {
                         Ok(ReconcileState::Committed { etag, manifest } | ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
@@ -1350,14 +1350,14 @@ impl Catalog {
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     let generation = next.generation;
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, retired_keys);
                     return Ok(generation);
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self
                         .reconcile_current(&our_nonce, &expected_etag, all_new_present)
                         .await?
@@ -1466,14 +1466,14 @@ impl Catalog {
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     let generation = next.generation;
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, Vec::new());
                     return Ok((generation, true));
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self.reconcile_current(&our_nonce, &expected_etag, present).await? {
                         ReconcileState::Committed { etag, manifest } => {
                             let generation = manifest.generation;
@@ -1657,13 +1657,13 @@ impl Catalog {
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
-                Ok(PutOutcome::Stored { etag: new_etag }) => {
+                Ok(CasOutcome::Stored { etag: new_etag }) => {
                     gate.etag = new_etag;
                     gate.manifest = next.clone();
                     self.install_view(next, retired_keys.clone());
                     return Ok((next_gen, retired_keys));
                 }
-                Ok(PutOutcome::PreconditionFailed) => {
+                Ok(CasOutcome::PreconditionFailed) => {
                     match self
                         .reconcile_current(&our_nonce, &expected_etag, change_present)
                         .await?

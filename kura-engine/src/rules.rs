@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::Kura;
 use crate::model::{KuraError, Result, ThreadPatternQuery, TracePatternQuery};
-use crate::store::PutOutcome;
+use crate::store::CasOutcome;
 
 /// Object key (under the store prefix) holding every saved rule.
 pub(crate) const RULES_KEY: &str = "rules/CURRENT";
@@ -243,7 +243,7 @@ impl Kura {
                 Some(ref e) => self.io.put_if_match(&key, e, bytes).await?,
                 None => self.io.put_if_absent(&key, bytes).await?,
             };
-            if let PutOutcome::Stored { .. } = put {
+            if let CasOutcome::Stored { .. } = put {
                 return Ok(out);
             }
         }
