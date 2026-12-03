@@ -336,7 +336,7 @@ List effective annotations, newest commit first, with `GET /v1/annotations?trace
 
 ### Which annotation wins
 
-Two annotations are the same thing when they share target (`trace_id`, `span_id`, `thread_id`), `key`, and `source`. Kura compares `key` and `source` case-insensitively. Only one of them is effective: the one committed last.
+Two annotations are the same thing when they share target (`trace_id`, `span_id`, `thread_id`), `key`, and `source`. Kura compares `key` and `source` ASCII case-insensitively. Only one of them is effective: the one committed last.
 
 "Last" means commit order, not the clock. When a batch commits, it gets the `CURRENT` generation of that commit (a counter that goes up by one with every manifest update), and each item gets its index in the batch. A higher generation wins; inside one batch, a later item wins. Kura stores this position with every annotation and keeps it when it compacts batches, so:
 
@@ -347,9 +347,9 @@ Annotations written before commit positions existed keep working. They count as 
 
 Different sources never replace each other. If `human` scores `correctness` 0.9 on a trace and `llm-judge` later scores it 0.3, both stay effective:
 
-- `score.correctness:<0.5` and `score.correctness:>0.8` both match the trace. Search, `POST /v1/traces/query` `score_filter`, and `POST /v1/threads/query` match when any source's effective annotation matches.
-- `POST /v1/aggregate` `score_keys` and `label.<key>` group-bys use the most recently committed annotation for that key on the target, across sources (here 0.3). When a trace average rolls up span scores, each span counts once, with its most recent score.
-- `GET /v1/annotations` and the `kura_annotations` DuckDB view return one row per source. Filter on `source` there to pick one evaluator.
+- `score.correctness:<0.5` and `score.correctness:>0.8` both match the trace. Search, `POST /v1/traces/query` `score_filter`, and `POST /v1/threads/query` match when any source's effective annotation matches (and search unions matches across applicable span, trace, and thread targets).
+- `POST /v1/aggregate` `score_keys` and `label.<key>` group-bys use the most recently committed effective annotation **that carries the requested field** (numeric `score` or string `label`) for that key on the target, across sources (here 0.3; a later label-only annotation from another source leaves an earlier numeric score eligible). When a trace average rolls up span scores, each span counts once, with its most recent score.
+- `GET /v1/annotations` (query parameters: `trace_id`, `thread_id`, `key`) and the `kura_annotations` DuckDB view return one row per effective source, with `source` on every row. In DuckDB, add `WHERE source = '...'` to select one evaluator.
 
 ## Export eval datasets
 

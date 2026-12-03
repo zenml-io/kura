@@ -20,12 +20,13 @@ use crate::annotation_order::{
     apply_commit_gen, decode_annotations_zstd, effective_annotations, encode_annotations_zstd,
     encode_stamped_annotations_zstd,
 };
-use crate::catalog::{AnnotationRunRef, Clock};
+use crate::catalog::{AnnotationRunRef, Clock, Manifest};
 use crate::engine::{Config, Kura};
-use crate::gdpr_delete_tests::span;
+use crate::gdpr_delete_tests::{span, CurrentPut, HoldingStore, PREFIX as GDPR_PREFIX};
 use crate::model::{
-    AggregateGrain, AggregateRequest, Annotation, AnnotationInput, ScoreCmp, ScoreFilter,
-    SearchCountMode, SearchRequest, SearchReturnMode, SpanBatch, TraceId, TracePatternQuery,
+    AggregateGrain, AggregateRequest, Annotation, AnnotationInput, KuraError, ScoreCmp,
+    ScoreFilter, SearchCountMode, SearchRequest, SearchReturnMode, SpanBatch, TraceId,
+    TracePatternQuery,
 };
 
 struct Rng(u64);
@@ -132,7 +133,13 @@ fn apply_in_commit_order(all: &[Annotation]) -> Vec<Annotation> {
     });
     let mut state: HashMap<_, (usize, Annotation)> = HashMap::new();
     for (pos, a) in sorted.into_iter().enumerate() {
-        let ident = (a.trace_id.clone(), a.span_id.clone(), a.thread_id.clone(), a.key.to_lowercase(), a.source.to_lowercase());
+        let ident = (
+            a.trace_id.clone(),
+            a.span_id.clone(),
+            a.thread_id.clone(),
+            a.key.to_ascii_lowercase(),
+            a.source.to_ascii_lowercase(),
+        );
         state.insert(ident, (pos, a.clone()));
     }
     let mut winners: Vec<(usize, Annotation)> = state.into_values().collect();
@@ -429,9 +436,178 @@ async fn multi_source_rule_agrees_across_search_aggregate_trajectory_and_duckdb(
     // The human re-scores trace 1: now the newest commit, so aggregate follows it.
     k.add_annotations(vec![score(1, None, "correctness", 0.95, "human")]).await.unwrap();
     assert_eq!(trace_avg(&k, "correctness").await, Some(0.95));
+
+    // A later label-only annotation from another source does not clear an earlier source's score:
+    // aggregate picks the newest commit that carries a score for `avg_scores` and the newest commit
+    // that carries a label for `group_by: ["label.<key>"]`.
+    k.add_annotations(vec![AnnotationInput {
+        trace_id: Some(trace1.clone()),
+        key: "correctness".into(),
+        score: None,
+        label: Some("reviewed".into()),
+        source: "qa".into(),
+        ..Default::default()
+    }])
+    .await
+    .unwrap();
+    let agg = k
+        .aggregate(&AggregateRequest {
+            grain: AggregateGrain::Traces,
+            group_by: vec!["label.correctness".into()],
+            score_keys: vec!["correctness".into()],
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reviewed = agg
+        .rows
+        .iter()
+        .find(|r| r.group.get("label.correctness").map(String::as_str) == Some("reviewed"))
+        .expect("trace 1 should group under label.correctness=reviewed");
+    assert_eq!(reviewed.avg_scores.get("correctness").copied(), Some(0.95));
+
     k.compact_all().await.unwrap();
     assert_eq!(trace_avg(&k, "correctness").await, Some(0.95));
     assert_eq!(trace_avg(&k, "helpfulness").await, Some(0.25));
-    assert_eq!(k.list_annotations(Some(&trace1), None, None).await.unwrap().len(), 2);
+    assert_eq!(k.list_annotations(Some(&trace1), None, None).await.unwrap().len(), 3);
     k.shutdown().await;
+}
+
+/// Upgrading with pre-#19 legacy batches (`commit_gen: None`) at the same millisecond must keep
+/// the later manifest batch's winner even when it sits at a smaller batch-local index and smaller
+/// ULID, both before and after v3 compaction and reload.
+#[tokio::test]
+async fn legacy_same_ms_batches_preserve_manifest_order_before_and_after_compaction() {
+    use object_store::path::Path as ObjPath;
+    use object_store::{ObjectStore, PutPayload};
+
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let prefix = "ann-legacy-tie";
+    let clock = Arc::new(FakeClock(AtomicI64::new(1_700_000_000_000)));
+    let k = Kura::open_with_store_and_clock(config(prefix), store.clone(), clock.clone()).await.unwrap();
+    k.ingest(SpanBatch { batch_id: Some("b".into()), spans: vec![span(1, 1), span(2, 2)] }).await.unwrap();
+    k.shutdown().await;
+
+    let t1 = TraceId(1).to_ulid_string();
+    let t2 = TraceId(2).to_ulid_string();
+    // Earlier batch: trace 1 sits at index 1 with a larger ULID and score 0.81.
+    let batch1 = encode_annotations_zstd(
+        &[
+            ann("01JDQ7Z8M00000000000000001", Some(&t2), None, None, "other", "judge", 0.5, 5_000),
+            ann("01JDQ7Z8M0ZZZZZZZZZZZZZZZZ", Some(&t1), None, None, "correctness", "judge", 0.81, 5_000),
+        ],
+        3,
+    )
+    .unwrap();
+    // Later batch: trace 1 sits at index 0 with a smaller ULID and score 0.79 (same ms).
+    // Include an earlier-ms record at a higher legacy ordinal so v3 stores it before trace 1.
+    let batch2 = encode_annotations_zstd(
+        &[
+            ann("01JDQ7Z8M00000000000000000", Some(&t1), None, None, "correctness", "judge", 0.79, 5_000),
+            ann("01JDQ7Z8M00000000000000002", Some(&t2), None, None, "early", "judge", 0.1, 1_000),
+        ],
+        3,
+    )
+    .unwrap();
+    let key1 = format!("{prefix}/annotations/legacy-1.kannot");
+    let key2 = format!("{prefix}/annotations/legacy-2.kannot");
+    store.put(&ObjPath::from(key1.as_str()), PutPayload::from(batch1.clone())).await.unwrap();
+    store.put(&ObjPath::from(key2.as_str()), PutPayload::from(batch2.clone())).await.unwrap();
+
+    let cur_path = ObjPath::from(format!("{prefix}/CURRENT"));
+    let raw = store.get(&cur_path).await.unwrap().bytes().await.unwrap();
+    let mut manifest: Manifest = serde_json::from_slice(&raw).unwrap();
+    manifest.annotation_runs = vec![
+        AnnotationRunRef {
+            id: "legacy-1".into(),
+            object_key: key1,
+            object_bytes: batch1.len() as u64,
+            count: 2,
+            created_at_ms: 5_000,
+            commit_gen: None,
+        },
+        AnnotationRunRef {
+            id: "legacy-2".into(),
+            object_key: key2,
+            object_bytes: batch2.len() as u64,
+            count: 2,
+            created_at_ms: 5_000,
+            commit_gen: None,
+        },
+    ];
+    let updated = serde_json::to_vec(&manifest).unwrap();
+    store.put(&cur_path, PutPayload::from(updated)).await.unwrap();
+
+    let k2 = Kura::open_with_store_and_clock(config(prefix), store.clone(), clock.clone()).await.unwrap();
+    let check_winner = |listed: &[Annotation], phase: &str| {
+        let w = listed.iter().find(|a| a.key == "correctness").expect(phase);
+        assert_eq!(w.score, Some(0.79), "{phase}: later legacy batch must keep winning");
+    };
+    check_winner(&k2.list_annotations(Some(&t1), None, None).await.unwrap(), "before compaction");
+    assert_eq!(trace_avg(&k2, "correctness").await, Some(0.79));
+    k2.compact_all().await.unwrap();
+    check_winner(&k2.list_annotations(Some(&t1), None, None).await.unwrap(), "after compaction");
+    k2.shutdown().await;
+
+    // Reopen fresh from the compacted v3 object: persisted legacy ordinals must stay intact.
+    let k3 = Kura::open_with_store_and_clock(config(prefix), store, clock).await.unwrap();
+    check_winner(&k3.list_annotations(Some(&t1), None, None).await.unwrap(), "after reopen");
+    assert_eq!(trace_avg(&k3, "correctness").await, Some(0.79));
+    k3.shutdown().await;
+}
+
+/// If `publish_annotations` hits a 412 (`SameOwnerAdvanced`) and retries at a higher generation,
+/// the manifest ref must record the generation that actually committed, not the failed attempt.
+#[tokio::test]
+async fn publish_annotations_records_final_generation_after_412_retry() {
+    let store = Arc::new(HoldingStore::default());
+    let clock = Arc::new(FakeClock(AtomicI64::new(1_700_000_000_000)));
+    let k = Kura::open_with_store_and_clock(config(GDPR_PREFIX), store.clone(), clock).await.unwrap();
+    k.ingest(SpanBatch { batch_id: Some("b1".into()), spans: vec![span(1, 1)] }).await.unwrap();
+    let gen_before = k.pin_manifest().generation;
+
+    // Hold a same-owner CURRENT PUT in flight so it advances CURRENT right before our annotation CAS.
+    store.queue(CurrentPut::Hold);
+    assert!(
+        k.ingest(SpanBatch { batch_id: Some("b2".into()), spans: vec![span(2, 2)] }).await.is_err(),
+        "held ingest should surface timeout"
+    );
+    assert_eq!(store.held_count(), 1);
+    assert_eq!(k.pin_manifest().generation, gen_before);
+
+    // Next CURRENT PUT delivers the held same-owner PUT first, forcing publish_annotations into a
+    // 412 SameOwnerAdvanced retry at gen_before + 2.
+    store.queue(CurrentPut::ReleaseHeldFirst);
+    let rec = k.add_annotations(vec![score(1, None, "correctness", 0.88, "judge")]).await.unwrap();
+    assert_eq!(rec.generation, gen_before + 2, "retried CAS should land one generation after held PUT");
+    let refs = k.pin_manifest().annotation_runs.clone();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].commit_gen, Some(rec.generation));
+    let listed = k.list_annotations(None, None, None).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].score, listed[0].commit_gen), (Some(0.88), rec.generation));
+    k.shutdown().await;
+}
+
+/// Corrupt magic, truncated payloads, and oversized zstd bombs must return `CorruptData`.
+#[test]
+fn corrupt_truncated_and_oversized_kannot_are_rejected() {
+    let bad_magic = zstd::stream::encode_all(b"NOPE\x00\x01\x00\x00".as_slice(), 1).unwrap();
+    assert!(matches!(decode_annotations_zstd(&bad_magic), Err(KuraError::CorruptData(_))));
+
+    let truncated_v3 = zstd::stream::encode_all(b"KRAN\x00\x03\x00\x00\xff\xff".as_slice(), 1).unwrap();
+    assert!(matches!(decode_annotations_zstd(&truncated_v3), Err(KuraError::CorruptData(_))));
+
+    assert!(matches!(decode_annotations_zstd(b"not zstd"), Err(KuraError::CorruptData(_))));
+
+    // Build a tiny zstd frame that expands past MAX_SIDECAR_DECODED_BYTES (64 MiB).
+    let mut enc = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    let zeros = vec![0u8; 1024 * 1024];
+    for _ in 0..65 {
+        std::io::Write::write_all(&mut enc, &zeros).unwrap();
+    }
+    let bomb = enc.finish().unwrap();
+    assert!(bomb.len() < 16 * 1024, "sanity: bomb input is tiny ({} bytes)", bomb.len());
+    assert!(matches!(decode_annotations_zstd(&bomb), Err(KuraError::CorruptData(_))));
 }

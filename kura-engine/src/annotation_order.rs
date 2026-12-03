@@ -164,12 +164,16 @@ pub(crate) fn encode_stamped_annotations_zstd(anns: &[Annotation], zstd_level: i
     frame_and_compress(ANNOT_V3_MAGIC, &p, zstd_level)
 }
 
-/// Decode any `.kannot` version. v1/v2 records come back with `commit_gen = 0` and their index
-/// in the object as `batch_index`; `load_all_annotations` then applies the ref's `commit_gen`.
-pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
-    let dec = zstd::stream::decode_all(raw)
-        .map_err(|e| KuraError::CorruptData(format!("annotations zstd decode: {e}")))?;
-    let weight = dec.len() * 2;
+struct DecodedAnnotations {
+    anns: Vec<Annotation>,
+    /// `true` for v3 objects (each record already carries its persisted `(commit_gen, batch_index)`),
+    /// `false` for raw v1/v2 batches whose positions come from the manifest.
+    stamped: bool,
+}
+
+fn decode_annotations_zstd_inner(raw: &[u8]) -> Result<(DecodedAnnotations, usize)> {
+    let dec = crate::sidecar_guard::decode_sidecar_zstd(raw, "annotations")?;
+    let weight = dec.len().saturating_mul(2);
     if let Some(body) = dec.strip_prefix(ANNOT_V3_MAGIC) {
         let recs: Vec<RecordV3> = bincode::deserialize(body)
             .map_err(|e| KuraError::CorruptData(format!("annotations v3 bincode decode: {e}")))?;
@@ -177,7 +181,7 @@ pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, us
             .into_iter()
             .map(|r| r.rec.into_annotation(r.commit_gen, r.batch_index))
             .collect();
-        return Ok((anns, weight));
+        return Ok((DecodedAnnotations { anns, stamped: true }, weight));
     }
     if let Some(body) = dec.strip_prefix(ANNOT_V2_MAGIC) {
         let recs: Vec<RecordV2> = bincode::deserialize(body)
@@ -187,7 +191,7 @@ pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, us
             .enumerate()
             .map(|(i, r)| r.into_annotation(0, index_u32(i)))
             .collect();
-        return Ok((anns, weight));
+        return Ok((DecodedAnnotations { anns, stamped: false }, weight));
     }
     if let Some(body) = dec.strip_prefix(ANNOT_V1_MAGIC) {
         let recs: Vec<RecordV1> = bincode::deserialize(body)
@@ -210,11 +214,20 @@ pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, us
                 batch_index: index_u32(i),
             })
             .collect();
-        return Ok((anns, weight));
+        return Ok((DecodedAnnotations { anns, stamped: false }, weight));
     }
     Err(KuraError::CorruptData(
         "annotations missing KRAN v1/v2/v3 magic".into(),
     ))
+}
+
+/// Decode any `.kannot` version. v1/v2 records come back with `commit_gen = 0` and their index
+/// in the object as `batch_index`; `load_all_annotations` then applies the ref's `commit_gen`
+/// (or preserves legacy manifest order across pre-#19 v1/v2 batches).
+#[cfg(test)]
+pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
+    let (decoded, weight) = decode_annotations_zstd_inner(raw)?;
+    Ok((decoded.anns, weight))
 }
 
 /// Copy a raw batch's committed generation onto its records. Records that already carry a
@@ -228,16 +241,40 @@ pub(crate) fn apply_commit_gen(batch: &mut [Annotation], ann_ref: &AnnotationRun
 }
 
 /// Load all live annotations from immutable `.kannot` objects through `RunIo`'s RAM + NVMe cache,
-/// with each record's commit position resolved.
+/// with each record's commit position resolved. Uncompacted legacy pre-#19 v1/v2 objects
+/// (`commit_gen = None` and not v3) receive a monotonic sequence across `manifest.annotation_runs`
+/// so upgrading preserves pre-#19 manifest-order tie-breaks for same-millisecond batches before
+/// and after v3 compaction.
 pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Result<Vec<Annotation>> {
     let mut out = Vec::new();
+    let mut legacy_seq: u32 = 0;
     for ann_ref in &manifest.annotation_runs {
-        let batch: Arc<Vec<Annotation>> = io
-            .get_decoded_cached(&ann_ref.object_key, 0, ann_ref.object_bytes, decode_annotations_zstd)
+        let batch: Arc<DecodedAnnotations> = io
+            .get_decoded_cached(
+                &ann_ref.object_key,
+                0,
+                ann_ref.object_bytes,
+                decode_annotations_zstd_inner,
+            )
             .await?;
         let start = out.len();
-        out.extend(batch.iter().cloned());
-        apply_commit_gen(&mut out[start..], ann_ref);
+        out.extend(batch.anns.iter().cloned());
+        if ann_ref.commit_gen.is_some() {
+            apply_commit_gen(&mut out[start..], ann_ref);
+        } else if batch.stamped {
+            for a in &out[start..] {
+                if a.commit_gen == 0 {
+                    legacy_seq = legacy_seq.max(a.batch_index.saturating_add(1));
+                }
+            }
+        } else {
+            for a in &mut out[start..] {
+                if a.commit_gen == 0 {
+                    a.batch_index = legacy_seq;
+                    legacy_seq = legacy_seq.saturating_add(1);
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -257,7 +294,7 @@ pub(crate) fn stamped_annotation_batch(
         id,
         object_key,
         object_bytes: bytes.len() as u64,
-        count: anns.len() as u32,
+        count: u32::try_from(anns.len()).unwrap_or(u32::MAX),
         created_at_ms: now_ms,
         commit_gen: None,
     };
