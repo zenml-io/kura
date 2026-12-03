@@ -89,10 +89,13 @@ fn decode_columns(
     }
     let mut out = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
-        let parts: Vec<&dyn arrow::array::Array> = batches.iter().map(|b| b.column(i).as_ref()).collect();
-        let array = if parts.is_empty() {
+        let array = if batches.is_empty() {
             arrow::array::new_empty_array(field.data_type())
+        } else if batches.len() == 1 {
+            batches[0].column(i).clone()
         } else {
+            let parts: Vec<&dyn arrow::array::Array> =
+                batches.iter().map(|b| b.column(i).as_ref()).collect();
             concat(&parts).map_err(|e| KuraError::Internal(format!("concat column: {e}")))?
         };
         out.push((field.clone(), array));
@@ -114,6 +117,26 @@ pub(crate) fn decode_row_group_trace_spans(
 ) -> Result<Vec<TraceSpan>> {
     let (_active, idle_cores) = ActiveDecode::enter();
     let parallel = idle_cores && rg_bytes.len() >= MIN_PARALLEL_BYTES;
+    decode_row_group_trace_spans_mode(
+        parquet_len,
+        footer_offset,
+        footer_bytes,
+        rg,
+        rg_bytes,
+        row_intervals,
+        parallel,
+    )
+}
+
+fn decode_row_group_trace_spans_mode(
+    parquet_len: u64,
+    footer_offset: u64,
+    footer_bytes: Bytes,
+    rg: &RowGroupRange,
+    rg_bytes: Bytes,
+    row_intervals: &[(u32, u32)],
+    parallel: bool,
+) -> Result<Vec<TraceSpan>> {
     let reader = SingleRowGroupReader {
         parquet_len,
         rg_offset: rg.byte_offset,
@@ -180,5 +203,80 @@ mod tests {
         assert!(!idle);
         drop(guard);
         drop(held);
+    }
+
+    #[test]
+    fn parallel_and_serial_decode_match_exactly() {
+        use crate::model::{Span, SpanId, ThreadId, TraceId};
+        use crate::run::{build_run, decode_routes_sidecar, RunKind};
+
+        let spans: Vec<Span> = (0..6)
+            .map(|i| Span {
+                trace_id: TraceId(100 + (i / 2) as u128),
+                span_id: SpanId(200 + i as u128),
+                parent_span_id: if i % 2 == 1 {
+                    Some(SpanId(200 + (i - 1) as u128))
+                } else {
+                    None
+                },
+                thread_id: ThreadId(format!("thread-{}", i / 3)),
+                turn_index: i as i32,
+                agent: format!("agent-{}", i % 2),
+                name: format!("step-{i}"),
+                span_type: "llm".to_string(),
+                status: if i == 4 { "error" } else { "ok" }.to_string(),
+                model: Some("gpt-5".to_string()),
+                provider: Some("openai".to_string()),
+                tool_name: None,
+                start_time_ms: 1_700_000_000_000 + i as i64 * 100,
+                end_time_ms: 1_700_000_000_050 + i as i64 * 100,
+                arrival_time_ms: 1_700_000_000_100 + i as i64 * 100,
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_usd: 0.01,
+                prompt: (i != 2).then(|| format!("prompt payload {i}")),
+                completion: (i != 3).then(|| format!("completion payload {i}")),
+                tool_io_text: (i % 2 == 0).then(|| format!("tool io {i}")),
+                attributes_json: "{}".to_string(),
+            })
+            .collect();
+
+        let built = build_run(spans, RunKind::Wal, |id| format!("runs/{id}.krun"), 1).unwrap();
+        let routes_off = built.run_ref.routes.offset as usize;
+        let routes_end = routes_off + built.run_ref.routes.len as usize;
+        let (routes, _) = decode_routes_sidecar(&built.object_bytes[routes_off..routes_end]).unwrap();
+        let rg = &routes.row_groups[0];
+        let pq_off = built.run_ref.parquet.offset as usize;
+        let rg_start = pq_off + rg.byte_offset as usize;
+        let rg_end = rg_start + rg.byte_len as usize;
+        let rg_bytes = built.object_bytes.slice(rg_start..rg_end);
+        let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
+
+        for intervals in [vec![(0u32, 6u32)], vec![(1, 3), (4, 5)], vec![]] {
+            let serial = decode_row_group_trace_spans_mode(
+                routes.parquet_len,
+                routes.parquet_footer_offset,
+                footer_bytes.clone(),
+                rg,
+                rg_bytes.clone(),
+                &intervals,
+                false,
+            )
+            .unwrap();
+            let parallel = decode_row_group_trace_spans_mode(
+                routes.parquet_len,
+                routes.parquet_footer_offset,
+                footer_bytes.clone(),
+                rg,
+                rg_bytes.clone(),
+                &intervals,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_string(&serial).unwrap(),
+                serde_json::to_string(&parallel).unwrap()
+            );
+        }
     }
 }

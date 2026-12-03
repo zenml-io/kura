@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import statistics
 import subprocess
 import tempfile
@@ -32,10 +33,13 @@ import pyarrow.parquet as pq
 
 
 def start(bin_path: Path, data_dir: Path, port: int) -> subprocess.Popen[bytes]:
+    env = dict(os.environ)
+    env.setdefault("RUST_LOG", "warn,kura::access=off")
     proc = subprocess.Popen(
         [str(bin_path), "--listen", f"127.0.0.1:{port}", "--data-dir", str(data_dir), "--max-concurrent-queries", "64"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
     deadline = time.perf_counter() + 60
     while time.perf_counter() < deadline:
@@ -113,7 +117,13 @@ def load(base: str, paths: list[str], clients: int, seconds: float) -> dict[str,
     for t in threads:
         t.join()
     lat.sort()
-    return {"qps": len(lat) / seconds, "p50_ms": lat[len(lat) // 2], "p99_ms": lat[int(len(lat) * 0.99)]}
+    if not lat:
+        return {"qps": 0.0, "p50_ms": 0.0, "p99_ms": 0.0}
+    return {
+        "qps": len(lat) / seconds,
+        "p50_ms": lat[len(lat) // 2],
+        "p99_ms": lat[min(len(lat) - 1, int(len(lat) * 0.99))],
+    }
 
 
 def main() -> None:
@@ -130,7 +140,8 @@ def main() -> None:
 
     bins = [(x.split("=", 1)[0], Path(x.split("=", 1)[1]).resolve()) for x in args.bin]
     manifest = json.loads((args.dataset_dir / "manifest.json").read_text(encoding="utf-8"))
-    files = [args.dataset_dir / p for p in manifest["parquet_files"]]
+    files = [args.dataset_dir / p if not Path(p).is_absolute() else Path(p) for p in manifest["parquet_files"]]
+    files = [f if f.exists() else args.dataset_dir / f.name for f in files]
     traces = [f"/v1/traces/{t}" for t in manifest["sample_trace_ids"]]
     threads = [f"/v1/threads/{t}" for t in manifest["sample_thread_ids"]]
     base = f"http://127.0.0.1:{args.port}"
