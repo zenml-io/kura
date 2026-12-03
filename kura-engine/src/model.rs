@@ -561,6 +561,9 @@ pub struct ThreadPatternResponse {
 pub struct TraceDiffRequest {
     pub trace_a: String,
     pub trace_b: String,
+    /// Also align the two step lists (LCS over step signatures) and return `alignment`.
+    #[serde(default)]
+    pub align: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -597,6 +600,9 @@ pub struct TraceDiffResponse {
     pub delta_cost_usd: f64,
     pub steps_a: Vec<TraceStepSummary>,
     pub steps_b: Vec<TraceStepSummary>,
+    /// Present only when the request set `"align": true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<crate::trace_align::TraceAlignment>,
 }
 
 // ===========================================================================

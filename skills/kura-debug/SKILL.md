@@ -42,7 +42,7 @@ Agent bugs frequently hide behind `ok` root spans or retry storms. Pick the narr
 
 ## 4. Diff first, then read full spans
 
-When you have a passing trace and a failing trace, call `kura_diff_traces` (`POST /v1/traces/diff`) before reading full payloads. It returns `first_divergence_step`, `divergence_reason`, `tools_added`, `tools_removed`, and latency/token/cost deltas without dumping megabytes of text into context.
+When you have a passing trace and a failing trace, call `kura_diff_traces` (`POST /v1/traces/diff`) with `"align": true` before reading full payloads. `alignment.first_divergence` gives the step in each run and the kind of difference (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`). It returns `first_divergence_step`, `divergence_reason`, `tools_added`, `tools_removed`, and latency/token/cost deltas without dumping megabytes of text into context.
 
 Then call `kura_get_trace` (or `kura_get_thread` if the bug spans turns) on the targeted failing ID and inspect the prompt, completion, `tool_io_text`, and `attributes_json` around the failing step. Note that MCP caps returned spans at 500 (`truncated: true`); for larger traces, stream via `GET /v1/traces/{id}?detail=true`.
 

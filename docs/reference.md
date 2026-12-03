@@ -60,7 +60,7 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
 | `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
-| `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "..." }`. |
+| `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
 | `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
 | `GET /v1/traces/{trace_id}` | read | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
 | `GET /v1/threads/{thread_id}` | read | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
@@ -183,6 +183,34 @@ A step without a tool never satisfies a `*_tool` comparison, and a step without 
 
 **Limits and cost.** A pattern has at most 32 elements and 16 `absent` rules, and must expand to at most 512 matcher states (each element costs `1 + max` states, or `1 + max(min, 1)` when unbounded; a gap costs `1 + max_steps`). Violations return `400`. Matching is a single pass of a non-backtracking automaton: a trace costs at most `steps x states` operations for any pattern, so no pattern can blow up on a long trace. Back-references are deliberately local (the previous step element, or the previous repeat) so they keep that bound; to relate steps that are further apart, use `among` to drop the steps in between. Like the other tree queries, `step_pattern` needs runs with tree columns (run `POST /v1/compact` on legacy v1 runs) and is subject to the 500,000-span scan limit per query.
 
+## Aligned trace diff reference
+
+`POST /v1/traces/diff` (and the `kura_diff_traces` MCP tool) accepts `"align": true`. Without it the response is unchanged. With it the response gains `alignment`; every other field keeps its positional meaning.
+
+Trace A is the baseline and trace B the candidate. Steps are aligned when their **signature** (`span_type`, `tool_name`, `name`) is equal; `status`, the tool input/output hash, and the prompt hash are compared afterwards on each aligned pair.
+
+| `alignment` field | Meaning |
+| :--- | :--- |
+| `algorithm`, `exact`, `band` | `lcs` = exact longest common subsequence (`exact: true`). `banded_lcs` = bounded search near the length-scaled diagonal with half-width `band` (a valid alignment that may miss a longer one). `prefix_suffix_only` = only the common start and end were aligned and the middle is reported as replaced. |
+| `steps_a`, `steps_b` | Step counts (same order as `steps_a` / `steps_b` in the response). |
+| `aligned_prefix_len` | Number of leading aligned steps that are identical in signature, status, tool input, and prompt. |
+| `aligned_steps`, `changed_steps`, `deleted_steps`, `inserted_steps` | Aligned pairs; aligned pairs with a secondary difference; steps only in A; steps only in B. |
+| `first_divergence` | `null` when the runs are identical, otherwise `{ index_a, index_b, kind, detail }`. An index equals the step count when that trace ended first. |
+| `edit_script` | Run-length operations from A to B: `{ op, a_start?, b_start?, len, changes? }` with `op` = `equal`, `changed` (`changes` lists `status`, `tool_input`, `prompt`), `delete` (only in A), or `insert` (only in B). At most 500 operations; `edit_script_truncated` says when it was cut (the counts stay complete). |
+
+`first_divergence.kind` is one of:
+
+| Kind | Meaning |
+| :--- | :--- |
+| `missing_step` | A has a step that B lacks. |
+| `extra_step` | B has a step that A lacks. |
+| `different_tool` | Both runs called a tool at this point, but not the same one. |
+| `different_step` | Both runs did something at this point that does not align (for example a tool call versus an LLM call). |
+| `status_changed` | Same step, different `status`. |
+| `input_changed` | Same step and status, different tool input/output hash. |
+| `prompt_changed` | Same step, status, and tool input; different prompt hash. |
+
+**Cost bound.** The common signature prefix and suffix are removed first, so two long runs that differ in one place are always aligned exactly. The remaining middle is aligned exactly when its table fits in 4,000,000 cells (about 2,000 x 2,000 differing steps, 16 MB). Larger middles use `banded_lcs` within the same budget, and if no usable band fits, `prefix_suffix_only`. `exact: false` tells you the alignment is valid but may not be the longest one.
 ## Parquet span schema
 
 Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
@@ -223,6 +251,6 @@ All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, e
 - `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`)
 - `kura_get_trace` (`{ trace_id }`)
 - `kura_get_thread` (`{ thread_id }`)
-- `kura_diff_traces` (`{ trace_a, trace_b }`)
+- `kura_diff_traces` (`{ trace_a, trace_b, align? }`; `align: true` adds [`alignment`](#aligned-trace-diff-reference))
 - `kura_annotate` (`{ trace_id?, span_id?, thread_id?, key, score?, label?, comment?, source?, idempotency_key? }`)
 - `kura_duckdb_view_sql` (`{ source?, base_url?, view? }`)

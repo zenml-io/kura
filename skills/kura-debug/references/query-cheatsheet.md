@@ -71,7 +71,7 @@ curl -sf "$KURA_URL/v1/threads/query" \
 ```bash
 curl -sf "$KURA_URL/v1/traces/diff" \
   -H 'content-type: application/json' \
-  -d '{"trace_a": "<good_id>", "trace_b": "<bad_id>"}'
+  -d '{"trace_a": "<good_id>", "trace_b": "<bad_id>", "align": true}'
 
 curl -sf "$KURA_URL/v1/traces/<trace_id>?detail=true"
 curl -sf "$KURA_URL/v1/threads/<thread_id>?detail=true"

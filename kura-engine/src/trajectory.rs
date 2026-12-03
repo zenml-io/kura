@@ -16,6 +16,7 @@ use crate::query::execute_trace_detail_query;
 use crate::run::{hash_opt_text64, load_cols, load_routes, ColsSidecar, RoutesSidecar};
 use crate::step_pattern::CompiledStepPattern;
 use crate::store::RunIo;
+use crate::trace_align::{align_steps, MAX_ALIGN_CELLS};
 use crate::traj_span::{span_matches_pred, CompactSpanRef, LoadedRun};
 
 const MAX_TRAJECTORY_SCAN_SPANS: usize = 500_000;
@@ -1120,8 +1121,26 @@ pub(crate) async fn execute_trace_diff(
     let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
     let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
 
+    let (prompts_a, prompts_b) = if req.align {
+        let prompt_hashes = |spans: &[Span]| -> HashMap<String, u64> {
+            spans
+                .iter()
+                .map(|s| (s.span_id.to_ulid_string(), hash_opt_text64(s.prompt.as_deref())))
+                .collect()
+        };
+        (prompt_hashes(&spans_a), prompt_hashes(&spans_b))
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
     let steps_a = spans_to_steps(spans_a);
     let steps_b = spans_to_steps(spans_b);
+    let alignment = req.align.then(|| {
+        let in_step_order = |steps: &[TraceStepSummary], by_id: &HashMap<String, u64>| -> Vec<u64> {
+            steps.iter().map(|s| by_id.get(&s.span_id).copied().unwrap_or(0)).collect()
+        };
+        let (pa, pb) = (in_step_order(&steps_a, &prompts_a), in_step_order(&steps_b, &prompts_b));
+        align_steps(&steps_a, &pa, &steps_b, &pb, MAX_ALIGN_CELLS)
+    });
 
     let tool_sequence_a: Vec<String> = steps_a
         .iter()
@@ -1200,5 +1219,6 @@ pub(crate) async fn execute_trace_diff(
         delta_cost_usd: cost_b - cost_a,
         steps_a,
         steps_b,
+        alignment,
     })
 }

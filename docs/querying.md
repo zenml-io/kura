@@ -228,6 +228,44 @@ curl -s http://127.0.0.1:18095/v1/traces/diff \
   -d '{ "trace_a": "<good_trace_id>", "trace_b": "<bad_trace_id>" }'
 ```
 
+That comparison is positional (step `i` against step `i`), so one skipped or repeated step makes every later step look different. Add `"align": true` to align the two trajectories first:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/diff \
+  -H 'content-type: application/json' \
+  -d '{ "trace_a": "<good_trace_id>", "trace_b": "<bad_trace_id>", "align": true }'
+```
+
+Kura matches up the steps of both runs (longest common subsequence over `span_type` + `tool_name` + `name`) and adds an `alignment` object. For a passing run `agent → llm → search → verify → submit` and a failing run that skipped `verify` and whose `submit` failed:
+
+```json
+"alignment": {
+  "algorithm": "lcs",
+  "exact": true,
+  "steps_a": 5,
+  "steps_b": 4,
+  "aligned_prefix_len": 3,
+  "aligned_steps": 4,
+  "changed_steps": 1,
+  "deleted_steps": 1,
+  "inserted_steps": 0,
+  "first_divergence": {
+    "index_a": 3,
+    "index_b": 3,
+    "kind": "missing_step",
+    "detail": "B is missing tool 'verify' (tool.verify) from A"
+  },
+  "edit_script": [
+    { "op": "equal", "a_start": 0, "b_start": 0, "len": 3 },
+    { "op": "delete", "a_start": 3, "len": 1 },
+    { "op": "changed", "a_start": 4, "b_start": 3, "len": 1, "changes": ["status"] }
+  ],
+  "edit_script_truncated": false
+}
+```
+
+Read it as: the first three steps are identical, then run B is missing `verify`, and the `submit` step that follows exists in both runs but with a different status. `index_a` / `index_b` index `steps_a` / `steps_b` in the same response. See [the aligned diff reference](reference.md#aligned-trace-diff-reference) for every `kind` and the cost bound on long traces.
+
 ## Fetch a full trace or thread
 
 Stream all spans in one trace or thread as newline-delimited JSON (NDJSON). Both endpoints accept either a 26-character ULID or a 32-character hex OpenTelemetry trace ID. Pass `?detail=true` to include all 22 columns (tokens, cost, model, provider, tool name, and `attributes_json`).
