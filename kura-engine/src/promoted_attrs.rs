@@ -170,13 +170,15 @@ pub(crate) fn lookup<'a>(root: &'a Value, path_lower: &str) -> Option<&'a Value>
         return None;
     };
     for (k, v) in map {
-        if k == "_events" || k.len() > path_lower.len() {
+        if k == "_events" {
             continue;
         }
-        let (head, rest) = path_lower.split_at(k.len());
+        // `get` (not `split_at`): a key length can fall inside a multi-byte character of the path.
+        let Some(head) = path_lower.get(..k.len()) else { continue };
         if !head.eq_ignore_ascii_case(k) {
             continue;
         }
+        let rest = &path_lower[k.len()..];
         let found = if rest.is_empty() {
             matches!(v, Value::Number(_) | Value::String(_) | Value::Bool(_)).then_some(v)
         } else if let Some(sub) = rest.strip_prefix('.') {
@@ -194,16 +196,29 @@ pub(crate) fn lookup<'a>(root: &'a Value, path_lower: &str) -> Option<&'a Value>
 /// The number at `path_lower` in raw `attributes_json` text (`None` when absent, not a JSON
 /// number, or the text is not valid JSON). This is the JSON fallback behind
 /// `attr.<path>:<cmp><number>` and `attr_metrics` for runs without a promoted column.
+#[cfg(test)]
 pub(crate) fn lookup_number(attrs_json: &str, path_lower: &str) -> Option<f64> {
-    // Cheap pre-check: the last key on the path always contains the path's last segment, so a
-    // document without it (and without JSON escapes that could spell it) cannot match.
-    let seg = path_lower.rsplit('.').next().unwrap_or(path_lower).as_bytes();
+    lookup_numbers(attrs_json, std::slice::from_ref(&path_lower)).pop().flatten()
+}
+
+/// [`lookup_number`] for several paths, parsing the JSON text at most once.
+pub(crate) fn lookup_numbers<P: AsRef<str>>(attrs_json: &str, paths: &[P]) -> Vec<Option<f64>> {
     let doc = attrs_json.as_bytes();
-    if !doc.contains(&b'\\') && !doc.windows(seg.len().max(1)).any(|w| w.eq_ignore_ascii_case(seg)) {
-        return None;
-    }
-    let root: Value = serde_json::from_str(attrs_json).ok()?;
-    lookup(&root, path_lower).and_then(Value::as_f64)
+    let escaped = doc.contains(&b'\\');
+    // Cheap pre-check: the last key on the path always contains the path's last segment, so a
+    // document without it (and without JSON escapes that could spell it) cannot match. A path
+    // ending in '.' has an empty last segment, which every document trivially contains.
+    let may_match = |path: &str| {
+        let seg = path.rsplit('.').next().unwrap_or(path).as_bytes();
+        escaped || seg.is_empty() || doc.windows(seg.len()).any(|w| w.eq_ignore_ascii_case(seg))
+    };
+    let candidates: Vec<bool> = paths.iter().map(|p| may_match(p.as_ref())).collect();
+    let root: Option<Value> = candidates.contains(&true).then(|| serde_json::from_str(attrs_json).ok()).flatten();
+    paths
+        .iter()
+        .zip(candidates)
+        .map(|(p, c)| c.then(|| root.as_ref().and_then(|r| lookup(r, p.as_ref())).and_then(Value::as_f64)).flatten())
+        .collect()
 }
 
 /// One extracted promoted value, before it is split into a typed Parquet column and the sidecar.
@@ -290,29 +305,93 @@ impl PromotedCols {
 
     /// Decode and check the promoted block of a `cols` v4 sidecar holding `rows` rows. Corrupt
     /// input returns `CorruptData`: bad paths, duplicates, wrong value presence, row-count
-    /// mismatches, and non-finite numbers are all rejected.
+    /// mismatches, non-finite numbers, and trailing bytes are all rejected.
+    ///
+    /// The block is the `bincode` 1 encoding of `Vec<PromotedColumn>` (little-endian `u64`
+    /// lengths, `u32` enum tags, `u8` option tags), read by hand so every count is checked before
+    /// anything is allocated: a plain `bincode::deserialize` would grow a `Vec<Option<f64>>` of 16
+    /// bytes per element from 1-byte `None` tags before the row count could be compared.
     pub(crate) fn decode(bytes: &[u8], rows: usize) -> Result<Self> {
         let bad = |m: String| KuraError::CorruptData(format!("cols promoted block: {m}"));
-        let cols: Vec<PromotedColumn> = bincode::deserialize(bytes).map_err(|e| bad(format!("bincode: {e}")))?;
-        if cols.len() > MAX_PROMOTED_ATTRS {
-            return Err(bad(format!("{} attributes exceed {MAX_PROMOTED_ATTRS}", cols.len())));
+        let mut r = BlockReader { buf: bytes };
+        let n_cols = r.u64()?;
+        if n_cols > MAX_PROMOTED_ATTRS as u64 {
+            return Err(bad(format!("{n_cols} attributes exceed {MAX_PROMOTED_ATTRS}")));
         }
-        for (i, c) in cols.iter().enumerate() {
-            if !valid_path(&c.attr.path) || cols[..i].iter().any(|d| d.attr.path == c.attr.path) {
-                return Err(bad(format!("invalid or repeated path '{}'", c.attr.path.escape_debug())));
+        let mut cols: Vec<PromotedColumn> = Vec::with_capacity(n_cols as usize);
+        for _ in 0..n_cols {
+            let path_len = r.u64()?;
+            if path_len > MAX_PROMOTED_PATH_BYTES as u64 {
+                return Err(bad(format!("path length {path_len} exceeds {MAX_PROMOTED_PATH_BYTES}")));
             }
-            match &c.numbers {
-                Some(n) if !c.attr.ty.is_numeric() || n.len() != rows => {
-                    return Err(bad(format!("'{}' numbers do not match type/rows", c.attr.path)))
-                }
-                Some(n) if n.iter().flatten().any(|f| !f.is_finite()) => {
-                    return Err(bad(format!("'{}' holds a non-finite number", c.attr.path)))
-                }
-                None if c.attr.ty.is_numeric() => return Err(bad(format!("'{}' missing numbers", c.attr.path))),
-                _ => {}
+            let path = std::str::from_utf8(r.take(path_len as usize)?).map_err(|_| bad("path is not UTF-8".into()))?;
+            if !valid_path(path) || cols.iter().any(|d| d.attr.path == path) {
+                return Err(bad(format!("invalid or repeated path '{}'", path.escape_debug())));
             }
+            let ty = match r.u32()? {
+                0 => PromotedType::F64,
+                1 => PromotedType::I64,
+                2 => PromotedType::Bool,
+                3 => PromotedType::String,
+                t => return Err(bad(format!("unknown type tag {t}"))),
+            };
+            let numbers = match (r.u8()?, ty.is_numeric()) {
+                (0, false) => None,
+                (1, true) => {
+                    let len = r.u64()?;
+                    // Each row takes at least its 1-byte tag, so a valid length also fits the input.
+                    if len != rows as u64 || len > r.buf.len() as u64 {
+                        return Err(bad(format!("'{path}' holds {len} numbers for {rows} rows")));
+                    }
+                    let mut nums = Vec::with_capacity(rows);
+                    for _ in 0..rows {
+                        nums.push(match r.u8()? {
+                            0 => None,
+                            1 => match f64::from_le_bytes(r.take(8)?.try_into().expect("8 bytes")) {
+                                f if f.is_finite() => Some(f),
+                                _ => return Err(bad(format!("'{path}' holds a non-finite number"))),
+                            },
+                            t => return Err(bad(format!("bad option tag {t}"))),
+                        });
+                    }
+                    Some(nums)
+                }
+                (t, _) => return Err(bad(format!("'{path}' numbers tag {t} does not match type {ty:?}"))),
+            };
+            cols.push(PromotedColumn { attr: PromotedAttr { path: path.to_string(), ty }, numbers });
+        }
+        if !r.buf.is_empty() {
+            return Err(bad(format!("{} trailing bytes", r.buf.len())));
         }
         Ok(Self { cols })
+    }
+}
+
+/// Little-endian cursor over a promoted block; running out of bytes is `CorruptData`.
+struct BlockReader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> BlockReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.buf.len() < n {
+            return Err(KuraError::CorruptData("cols promoted block: truncated".into()));
+        }
+        let (head, rest) = self.buf.split_at(n);
+        self.buf = rest;
+        Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
     }
 }
 

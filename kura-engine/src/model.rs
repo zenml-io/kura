@@ -868,7 +868,8 @@ pub struct AggregateBucketRow {
 }
 
 /// Summary of one numeric attribute over a group's spans (`POST /v1/aggregate` `attr_metrics`).
-/// Percentiles use nearest rank over at most 4,096 uniformly sampled values per group.
+/// `sum`/`avg` are exact (rounded once); percentiles use nearest rank over the group's values, or
+/// above 4,096 values over the 4,096 whose span ids hash lowest, so compaction never changes them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AttrMetricStats {
     pub count: u64,

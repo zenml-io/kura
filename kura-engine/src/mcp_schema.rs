@@ -120,7 +120,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "kura_aggregate",
-            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads directly from Kura sidecars without reading Parquet. For traces and threads grains, `q` and window bounds select complete entities (all spans of each matching trace/thread are rolled up, invariant to compaction) and bucket assignment uses each entity's earliest start timestamp.",
+            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads from Kura sidecars (Parquet is read only to verify a quoted phrase in q, and for numeric attr.<path> comparisons in q or attr_metrics paths that a run did not promote, which parse attributes_json). For traces and threads grains, `q` and window bounds select complete entities (all spans of each matching trace/thread are rolled up, invariant to compaction) and bucket assignment uses each entity's earliest start timestamp.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

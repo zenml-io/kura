@@ -867,7 +867,9 @@ pub(crate) async fn execute_aggregate_query(
                 };
                 let attr_maps =
                     build_attr_dim_lookups(io, run, &matched, &attr_paths, cancelled).await?;
-                let attr_vals = attr_plan.load_run(io, run, &cols, &routes, &matched).await?;
+                let attr_vals = attr_plan
+                    .load_run(io, run, &cols, &routes, &matched, cancelled)
+                    .await?;
 
                 let mut score_buf = vec![None; score_keys_lower.len()];
                 for ord in matched.iter() {
@@ -935,7 +937,7 @@ pub(crate) async fn execute_aggregate_query(
                             "aggregate exceeded {MAX_AGGREGATE_GROUPS}-group cardinality limit; remove high-cardinality group_by dimensions or narrow window"
                         )));
                     }
-                    attr_acc.record(&attr_plan, &gkey, &attr_vals, ord);
+                    attr_acc.record(&attr_plan, &gkey, &attr_vals, ord, sh);
                     let acc = groups
                         .entry(gkey)
                         .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));

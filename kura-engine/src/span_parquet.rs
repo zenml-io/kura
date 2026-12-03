@@ -312,4 +312,3 @@ pub(crate) fn encode_spans_parquet_with(
         .map_err(|e| KuraError::Internal(format!("parquet close: {e}")))?;
     Ok(parquet_buf)
 }
-

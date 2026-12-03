@@ -208,3 +208,41 @@ fn empty_promoted_list_writes_byte_identical_runs() {
     let b = build_run_with(spans, RunKind::Wal, |id| format!("t/{id}.krun"), 3, &PromotedAttrs::default()).unwrap();
     assert_eq!(a.object_bytes, b.object_bytes);
 }
+
+#[test]
+fn lookup_handles_non_ascii_paths_and_trailing_dots() {
+    let v = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+    // "ab" is 2 bytes and "aé" is 3: splitting the path at 2 bytes lands inside 'é'.
+    assert_eq!(lookup(&v(r#"{"ab": 1, "aé": 10}"#), "aé"), Some(&json!(10)));
+    assert_eq!(lookup_number(r#"{"ab": 1, "aé": 10}"#, "aé"), Some(10.0));
+    assert_eq!(lookup_number(r#"{"foo.": 10}"#, "foo."), Some(10.0), "an empty last segment skips the pre-check");
+    assert_eq!(lookup_number(r#"{"eps": 1e-23}"#, "eps"), serde_json::from_str::<f64>("1e-23").ok());
+}
+
+/// A tiny zstd frame whose promoted block claims 32M numbers for a 20-row run (and carries 32M
+/// 1-byte `None` tags): rejected before the 512 MB `Vec<Option<f64>>` is allocated.
+#[test]
+fn cols_v4_huge_numbers_length_is_rejected_before_allocating() {
+    let spans = random_spans(37, 20, 1);
+    let plain = zstd::bulk::decompress(&build_cols_sidecar(&spans, 1, &PromotedCols::default()).unwrap(), 1 << 24).unwrap();
+    let n: u64 = 1 << 25;
+    let mut block = Vec::new();
+    block.extend_from_slice(&1u64.to_le_bytes());
+    block.extend_from_slice(&1u64.to_le_bytes());
+    block.push(b'a');
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.push(1);
+    block.extend_from_slice(&n.to_le_bytes());
+    block.resize(block.len() + n as usize, 0);
+    let mut framed = frame_cols_v4(&plain[8..], None, &PromotedCols::default()).unwrap();
+    framed.truncate(framed.len() - 8); // drop the empty block (`u64` count 0)
+    framed.extend_from_slice(&block);
+    let input = zstd::bulk::compress(&framed, 3).unwrap();
+    assert!(input.len() < 64 << 10, "{} bytes", input.len());
+    assert!(decode_clean("cols v4 numbers bomb", &input, decode_cols_sidecar).is_none());
+    // The same block with a trailing byte after a valid empty list is rejected too.
+    let mut trailing = frame_cols_v4(&plain[8..], None, &PromotedCols::default()).unwrap();
+    trailing.push(0);
+    let res = decode_cols_sidecar(&zstd::bulk::compress(&trailing, 1).unwrap());
+    assert!(matches!(res, Err(KuraError::CorruptData(_))), "{res:?}");
+}

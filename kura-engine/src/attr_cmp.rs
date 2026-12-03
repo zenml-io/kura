@@ -6,6 +6,7 @@
 //! promoted list, or by a legacy writer) reads its `attributes_json` Parquet column and applies
 //! the same [`lookup`](crate::promoted_attrs::lookup), so both paths return the same rows.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{Array, LargeStringArray};
@@ -16,7 +17,7 @@ use roaring::RoaringBitmap;
 
 use crate::index::lower_like_duckdb;
 use crate::model::{KuraError, Result};
-use crate::promoted_attrs::lookup_number;
+use crate::promoted_attrs::lookup_numbers;
 use crate::run::{
     build_row_selection, column_chunk_window, decode_footer_metadata, load_cols, load_routes, ColsSidecar,
     RoutesSidecar, RunRef, SingleRowGroupReader,
@@ -69,11 +70,19 @@ pub(crate) fn parse_attr_clause(path_lower: &str, val: &str, was_quoted: bool) -
     let cmp = (!was_quoted)
         .then(|| NumCmp::split(val))
         .flatten()
-        .and_then(|(op, num)| num.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (op, v)));
+        .and_then(|(op, num)| parse_literal(num.trim()).filter(|v| v.is_finite()).map(|v| (op, v)));
     match cmp {
         Some((op, value)) => Expr::AttrCmp { path_lower: path_lower.to_string(), op, value },
         None => Expr::AttrEq { path_lower: path_lower.to_string(), val_lower: lower_like_duckdb(val) },
     }
+}
+
+/// The number a query literal stands for. Stored values are parsed by `serde_json`, whose float
+/// parser can differ from `str::parse` by one ULP (`1e-23`), so a literal in JSON number syntax
+/// goes through the same parser and `attr.x:=1e-23` matches a stored `1e-23`. Other spellings
+/// (`.5`, `+5`) still parse with `str::parse`.
+fn parse_literal(num: &str) -> Option<f64> {
+    serde_json::from_str::<f64>(num).ok().or_else(|| num.parse::<f64>().ok())
 }
 
 /// Rows of `run` (out of `row_count`) whose attribute `path_lower` is a JSON number `n` with
@@ -104,20 +113,45 @@ pub(crate) async fn numbers_for_ordinals(
     path_lower: &str,
     ords: &RoaringBitmap,
 ) -> Result<Vec<(u32, f64)>> {
-    if ords.is_empty() {
-        return Ok(Vec::new());
-    }
     let loaded = match cols {
         Some(_) => None,
+        None if ords.is_empty() => return Ok(Vec::new()),
         None => load_cols(io, run).await?,
     };
-    if let Some(nums) = cols.or(loaded.as_deref()).and_then(|c| c.promoted.numbers(path_lower)) {
-        let n = nums.len();
-        return Ok(ords
-            .iter()
-            .take_while(|&o| (o as usize) < n)
-            .filter_map(|o| nums[o as usize].map(|v| (o, v)))
-            .collect());
+    let paths = [path_lower.to_string()];
+    let mut out = numbers_for_paths(io, run, cols.or(loaded.as_deref()), routes, &paths, ords, None).await?;
+    Ok(out.pop().unwrap_or_default())
+}
+
+/// [`numbers_for_ordinals`] for several paths at once: one `Vec<(ordinal, number)>` per path, in
+/// `paths` order. Paths the run promoted read the `cols` numbers; all the others share ONE
+/// `attributes_json` pass (each row's JSON parsed at most once), checking `cancelled` between
+/// row groups.
+pub(crate) async fn numbers_for_paths(
+    io: &RunIo,
+    run: &RunRef,
+    cols: Option<&ColsSidecar>,
+    routes: Option<&RoutesSidecar>,
+    paths: &[String],
+    ords: &RoaringBitmap,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<Vec<(u32, f64)>>> {
+    let mut out: Vec<Vec<(u32, f64)>> = vec![Vec::new(); paths.len()];
+    if ords.is_empty() {
+        return Ok(out);
+    }
+    let mut json_paths: Vec<(usize, String)> = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        match cols.and_then(|c| c.promoted.numbers(p)) {
+            Some(nums) => {
+                let n = nums.len();
+                out[i] = ords.iter().take_while(|&o| (o as usize) < n).filter_map(|o| nums[o as usize].map(|v| (o, v))).collect();
+            }
+            None => json_paths.push((i, p.clone())),
+        }
+    }
+    if json_paths.is_empty() {
+        return Ok(out);
     }
     let routes_arc;
     let routes = match routes {
@@ -127,8 +161,20 @@ pub(crate) async fn numbers_for_ordinals(
             &routes_arc
         }
     };
-    let path = path_lower.to_string();
-    read_attributes_json(io, run, routes, ords, move |ord, json| lookup_number(json, &path).map(|v| (ord, v))).await
+    let wanted: Arc<Vec<String>> = Arc::new(json_paths.iter().map(|(_, p)| p.clone()).collect());
+    let rows = read_attributes_json(io, run, routes, ords, cancelled, move |ord, json| {
+        let nums: Vec<Option<f64>> = lookup_numbers(json, &wanted);
+        nums.iter().any(Option::is_some).then_some((ord, nums))
+    })
+    .await?;
+    for (ord, nums) in rows {
+        for ((i, _), v) in json_paths.iter().zip(nums) {
+            if let Some(v) = v {
+                out[*i].push((ord, v));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Decode `attributes_json` for the rows in `ords` (one column window per touched row group,
@@ -138,6 +184,7 @@ async fn read_attributes_json<T, F>(
     run: &RunRef,
     routes: &RoutesSidecar,
     ords: &RoaringBitmap,
+    cancelled: Option<&AtomicBool>,
     map_row: F,
 ) -> Result<Vec<T>>
 where
@@ -153,6 +200,9 @@ where
         let rg_ords: Vec<u32> = ords.range(rg.row_start..rg.row_end.max(rg.row_start)).collect();
         if rg_ords.is_empty() {
             continue;
+        }
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(KuraError::QueryTimeout("aggregate query cancelled after exceeding timeout".into()));
         }
         let mut intervals: Vec<(u32, u32)> = Vec::new();
         for &o in &rg_ords {

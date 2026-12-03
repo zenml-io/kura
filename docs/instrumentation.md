@@ -121,7 +121,7 @@ Kura also extracts OpenTelemetry span events into searchable text columns:
 
 ### Spans without a thread or agent
 
-`thread_id` and `agent` are never empty in Kura. When an OTLP span carries none of the keys in the table above, `wire.rs` fills them in:
+When an OTLP span carries none of the keys in the table above, `wire.rs` fills in `thread_id` and `agent`, so OTLP spans never lack them (a key that is present but set to an empty string is stored as an empty string):
 
 - **No thread key:** `thread_id` becomes `thread-<trace_ulid>`, where `<trace_ulid>` is the span's `trace_id` as a 26-character ULID. Every trace is then its own one-trace "thread": `GET /v1/threads/{thread_id}` returns that trace's spans, `kura_threads` has one row per trace, and thread queries such as `min_traces` or `min_repeated_prompts` across turns find nothing that spans more than one trace. Nothing else changes; search, aggregates, and trace loads work as usual. Set `gen_ai.conversation.id` (or `session.id`) on every span to group traces into real conversations.
 - **No agent key:** `agent` becomes the resource `service.name`, or `"unknown-agent"` when the resource has none.

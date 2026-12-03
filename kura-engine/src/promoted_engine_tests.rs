@@ -382,7 +382,7 @@ async fn pre16_krun_fixture_reads_mixes_and_compacts_with_promoted_runs() {
     }
     let before = fingerprint(&k).await;
     let sql = k.duckdb_view_sql("http", "http://127.0.0.1:1", "kura_spans").await.unwrap();
-    assert!(sql.contains("union_by_name = true") && sql.contains("COALESCE(TRY_CAST(\"attr.retrieval.latency_ms\" AS DOUBLE)"), "{sql}");
+    assert!(sql.contains("union_by_name = true") && sql.contains("COALESCE(\"attr.retrieval.latency_ms\", CASE WHEN json_valid"), "{sql}");
     k.compact_all().await.unwrap();
     assert_eq!(fingerprint(&k).await, before);
     for r in &k.pin_manifest().live_runs.clone() {
@@ -402,4 +402,64 @@ async fn default_config_keeps_the_plain_duckdb_view() {
     let empty = open(&empty_store, &format!("{LAT}:f64")).await;
     let sql = empty.duckdb_view_sql("http", "http://127.0.0.1:1", "kura_spans").await.unwrap();
     assert!(sql.contains("CAST(NULL AS DOUBLE) AS \"attr.retrieval.latency_ms\""), "{sql}");
+}
+
+fn span_with(i: usize, attrs: &str) -> Span {
+    let mut s = random_spans(21, i + 1, 60).pop().unwrap();
+    s.attributes_json = attrs.into();
+    s
+}
+
+/// Review regressions: non-ASCII paths, exact `1e-23`, trailing-dot keys, `ATTR.` prefixes,
+/// and averages of values near `f64::MAX`, with and without promotion.
+#[tokio::test]
+async fn attr_edge_cases_answer_identically_with_and_without_promotion() {
+    for promote in ["", "eps:f64,big:f64"] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let k = open(&store, promote).await;
+        let docs = [r#"{"ab": 1, "aé": 10}"#, r#"{"eps": 1e-23}"#, r#"{"foo.": 10}"#, r#"{"big": 1e308}"#, r#"{"big": 1e308}"#];
+        let spans: Vec<Span> = docs.iter().enumerate().map(|(i, d)| span_with(i, d)).collect();
+        ingest(&k, spans.clone()).await;
+        for (q, want) in [("attr.aé:>5", 0), ("attr.eps:=1e-23", 1), ("attr.foo.:>5", 2)] {
+            assert_eq!(search_keys(&k, q).await, BTreeSet::from([key(&spans[want])]), "{promote:?}: {q}");
+        }
+        let req = AggregateRequest { attr_metrics: vec!["ATTR.Big".into()], ..AggregateRequest::default() };
+        let rows = k.aggregate(&req).await.unwrap().rows;
+        let big = &rows[0].attr_metrics["big"];
+        assert_eq!((big.count, big.avg, big.max, big.p50), (2, 1e308, 1e308, 1e308), "{promote:?}");
+        assert_eq!(big.sum, f64::INFINITY, "the true sum is past f64::MAX");
+    }
+}
+
+async fn lat_stats(k: &Kura) -> AttrMetricStats {
+    let req = AggregateRequest { attr_metrics: vec![LAT.into()], ..AggregateRequest::default() };
+    k.aggregate(&req).await.unwrap().rows[0].attr_metrics[LAT].clone()
+}
+
+/// Percentiles over more than 4,096 values depend only on which spans are in the group, not on
+/// run layout or ingest order: compaction and a reversed ingest give identical stats.
+#[tokio::test]
+async fn attr_metrics_above_sample_cap_are_compaction_and_order_invariant() {
+    let mut spans = random_spans(22, 9_000, 70);
+    for (i, s) in spans.iter_mut().enumerate() {
+        s.attributes_json = format!(r#"{{"retrieval.latency_ms": {}}}"#, (i * 7919) % 10_007);
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let k = open(&store, "").await;
+    for chunk in spans.chunks(1_500) {
+        k.ingest(SpanBatch { batch_id: None, spans: chunk.to_vec() }).await.unwrap();
+    }
+    let before = lat_stats(&k).await;
+    assert_eq!(before.count, 9_000);
+    k.compact_all().await.unwrap();
+    assert_eq!(k.pin_manifest().live_runs.len(), 1);
+    assert_eq!(lat_stats(&k).await, before, "compaction keeps every statistic");
+
+    let rev_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let rev = open(&rev_store, &format!("{LAT}:f64")).await;
+    spans.reverse();
+    for chunk in spans.chunks(1_000) {
+        rev.ingest(SpanBatch { batch_id: None, spans: chunk.to_vec() }).await.unwrap();
+    }
+    assert_eq!(lat_stats(&rev).await, before, "reversed ingest order and promotion keep every statistic");
 }
