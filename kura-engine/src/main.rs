@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use kura_engine::auth::AuthConfig;
 use kura_engine::{Config, Kura, S3Config};
 use tracing_subscriber::EnvFilter;
 
@@ -68,8 +69,18 @@ struct Cli {
     /// Per-query execution timeout in seconds before returning 504 Gateway Timeout (1..=3600, default 30s).
     #[arg(long, env = "KURA_QUERY_TIMEOUT_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
     query_timeout_secs: u64,
+    /// Bearer token with every permission: ingest, read, and admin routes (logged as "admin").
     #[arg(long, env = "KURA_ADMIN_TOKEN")]
     admin_token: Option<String>,
+    /// Bearer token that may read, search, export, tail, and use MCP read tools (logged as "read").
+    #[arg(long, env = "KURA_READ_TOKEN")]
+    read_token: Option<String>,
+    /// Bearer token that may only write spans: POST /v1/traces and /v1/ingest (logged as "ingest").
+    #[arg(long, env = "KURA_INGEST_TOKEN")]
+    ingest_token: Option<String>,
+    /// JSON file of named tokens ({"tokens": [{"name", "role", "token"}]}), re-read when it changes.
+    #[arg(long, env = "KURA_TOKENS_FILE")]
+    tokens_file: Option<PathBuf>,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
 }
@@ -77,12 +88,21 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always write logs to stderr so `--mcp-stdio` JSON-RPC output on stdout is never corrupted.
+    // The `kura::access` access log is on by default; silence it with `RUST_LOG=kura::access=off`.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,kura::access=info".into()),
+        )
         .init();
 
     let cli = Cli::parse();
+    let auth_cfg = AuthConfig {
+        admin_token: cli.admin_token.clone(),
+        read_token: cli.read_token,
+        ingest_token: cli.ingest_token,
+        tokens_file: cli.tokens_file,
+    };
     let cfg = Config {
         s3: S3Config {
             endpoint: cli.s3_endpoint,
@@ -121,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.mcp_stdio {
         kura_engine::mcp::serve_stdio(engine).await?;
     } else {
-        kura_engine::server::serve(engine, &cli.listen).await?;
+        kura_engine::server::serve(engine, &cli.listen, auth_cfg).await?;
     }
     Ok(())
 }

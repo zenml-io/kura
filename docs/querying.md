@@ -9,7 +9,7 @@ Kura gives you six ways to read stored traces, depending on the question you are
 - `GET /v1/tail` for watching newly committed spans live over Server-Sent Events (SSE).
 - `GET /v1/duckdb/view.sql` and `POST /v1/export` for ad-hoc SQL and eval dataset exports.
 
-> **Auth note:** If you pass `--admin-token` or bind `--listen` to a non-loopback address, include `Authorization: Bearer <token>` on `/v1/aggregate`, `/v1/tail`, `/v1/annotations`, `/v1/annotations.parquet`, and `/v1/export`.
+> **Auth note:** When Kura listens off loopback or has any token configured, every route on this page needs `Authorization: Bearer <token>` with a `read` (or `admin`) token; writing annotations needs `admin`. The examples omit the header for an open loopback server. See [Lock down authentication](operations.md#lock-down-authentication).
 
 ## Search spans and traces
 
@@ -266,7 +266,17 @@ duckdb -c "$(curl -s http://127.0.0.1:18095/v1/duckdb/view.sql)" \
 
 You can choose how DuckDB reads the Parquet files via the `source` query parameter:
 
-- `?source=http` (default) reads through Kura's HTTP Range endpoints (`/v1/runs/{id}.parquet` and `/v1/annotations.parquet`), using Kura's RAM and NVMe caches. Note that if `--admin-token` is set, `/v1/annotations.parquet` requires auth while `/v1/runs/{id}.parquet` stays open on the server listener.
+- `?source=http` (default) reads through Kura's HTTP Range endpoints (`/v1/runs/{id}.parquet` and `/v1/annotations.parquet`), using Kura's RAM and NVMe caches. Both endpoints need a `read` token when tokens are enforced. In that case the generated SQL starts with a DuckDB HTTP secret that adds the header for this server only:
+
+  ```sql
+  CREATE OR REPLACE SECRET kura_http_auth (
+      TYPE http,
+      EXTRA_HTTP_HEADERS MAP {'Authorization': 'Bearer <KURA_READ_TOKEN>'},
+      SCOPE 'http://127.0.0.1:18095'
+  );
+  ```
+
+  Kura never puts your real token in the SQL. Replace `<KURA_READ_TOKEN>` before running it, for example `curl -s -H "Authorization: Bearer $KURA_READ_TOKEN" "$KURA_URL/v1/duckdb/view.sql" | sed "s/<KURA_READ_TOKEN>/$KURA_READ_TOKEN/" | duckdb`. If you leave the placeholder in, DuckDB fails with `HTTP 401 Unauthorized`.
 - `?source=local` points directly at local `.krun` paths when Kura runs with `--data-dir`.
 - `?source=s3` points directly at `s3://<bucket>/<prefix>/runs/<id>.krun` URIs when Kura runs against S3.
 

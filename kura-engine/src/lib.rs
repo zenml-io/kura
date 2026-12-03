@@ -4,7 +4,9 @@
 //! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
 //! or manifest internals.
 
+mod access_log;
 mod aggregate;
+pub mod auth;
 mod bloom;
 mod catalog;
 mod disk_cache;
@@ -21,6 +23,8 @@ pub mod server;
 mod store;
 mod trajectory;
 mod wire;
+#[cfg(test)]
+mod auth_tests;
 #[cfg(test)]
 mod dst;
 #[cfg(test)]
