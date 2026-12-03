@@ -44,6 +44,14 @@ impl Clock for SystemClock {
     }
 }
 
+/// Local grace start for a persisted `CURRENT.retired_runs` entry a handle has not tracked yet.
+/// Writers floor it at `now_ms`: the entry was stamped before its `CURRENT` PUT was sent, so a PUT
+/// delayed past `deletion_grace` would otherwise land already expired and be deleted at once while
+/// replicas still read it. Replicas keep the stamp so their metadata never outlives writer protection.
+fn local_retired_at_ms(read_only: bool, persisted_ms: i64, now_ms: i64) -> i64 {
+    if read_only { persisted_ms } else { persisted_ms.max(now_ms) }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BatchReceipt {
     pub batch_id: String,
@@ -332,6 +340,7 @@ impl Catalog {
         // Seed local retirement tracking from persisted `CURRENT.retired_runs` so a failover or
         // restarted writer protects in-grace retired objects from orphan GC and finishes reclaiming
         // them cleanly once grace elapses.
+        let now_ms = clock.now_ms();
         let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
         for entry in &manifest.retired_runs {
             let runs = if entry.parquet_http_len > 0 {
@@ -345,7 +354,7 @@ impl Catalog {
             };
             initial_retired.push(RetiredBatch {
                 retired_at_gen: entry.retired_at_gen,
-                retired_at_ms: entry.retired_at_ms,
+                retired_at_ms: local_retired_at_ms(read_only, entry.retired_at_ms, now_ms),
                 keys: vec![entry.object_key.clone()],
                 runs,
             });
@@ -486,7 +495,7 @@ impl Catalog {
                 };
                 state.retired.push(RetiredBatch {
                     retired_at_gen: entry.retired_at_gen,
-                    retired_at_ms: entry.retired_at_ms,
+                    retired_at_ms: local_retired_at_ms(self.read_only, entry.retired_at_ms, now_ms),
                     keys: vec![entry.object_key],
                     runs,
                 });
