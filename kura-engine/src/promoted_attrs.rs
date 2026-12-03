@@ -75,9 +75,25 @@ impl PromotedAttr {
 }
 
 /// The operator's promoted attribute list (`Config::promoted_attrs`, `--promote-attr`).
+/// Deserializing validates like [`PromotedAttrs::from_list`], so a path can never smuggle
+/// quotes into the generated DuckDB view SQL.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "Vec<PromotedAttr>", into = "Vec<PromotedAttr>")]
 pub struct PromotedAttrs(Vec<PromotedAttr>);
+
+impl TryFrom<Vec<PromotedAttr>> for PromotedAttrs {
+    type Error = KuraError;
+
+    fn try_from(items: Vec<PromotedAttr>) -> Result<Self> {
+        Self::from_list(items)
+    }
+}
+
+impl From<PromotedAttrs> for Vec<PromotedAttr> {
+    fn from(p: PromotedAttrs) -> Self {
+        p.0
+    }
+}
 
 impl PromotedAttrs {
     /// Parse `path:type[,path:type...]`, for example `retrieval.latency_ms:f64,customer.id:string`.

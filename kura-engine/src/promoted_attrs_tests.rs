@@ -36,6 +36,7 @@ fn spec_parses_typed_list_and_rejects_bad_input() {
     assert!(PromotedAttrs::parse(&many.join(",")).is_err());
     let json = serde_json::to_string(&p).unwrap();
     assert_eq!(serde_json::from_str::<PromotedAttrs>(&json).unwrap(), p, "Config round-trips through serde");
+    assert!(serde_json::from_str::<PromotedAttrs>(r#"[{"path": "a'\"b", "ty": "f64"}]"#).is_err(), "serde validates paths");
 }
 
 #[test]
