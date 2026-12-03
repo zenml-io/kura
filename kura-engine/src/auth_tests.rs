@@ -48,6 +48,7 @@ const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
     ("POST", "/v1/threads/query", 200, [U, F, A, A]),
     ("POST", "/v1/traces/query", 200, [U, F, A, A]),
     ("POST", "/v1/traces/diff", 200, [U, F, A, A]),
+    ("POST", "/v1/traces/variants", 200, [U, F, A, A]),
     ("GET", "/v1/annotations", 200, [U, F, A, A]),
     ("POST", "/v1/annotations", 200, [U, F, F, A]),
     ("GET", "/v1/annotations.parquet", 200, [U, F, A, A]),
@@ -198,6 +199,7 @@ fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
         "/v1/admin/retention" => json!({"retention_days": 36500}),
         "/v1/admin/delete" => json!({"trace_id": ulid::Ulid::new().to_string()}),
         "/v1/traces/diff" => json!({"trace_a": t, "trace_b": t}),
+        "/v1/traces/variants" => json!({"reference_trace_id": t}),
         "/v1/annotations" => json!({"trace_id": t, "key": "matrix", "label": "ok"}),
         "/v1/export" => json!({"trace_ids": [t]}),
         "/mcp" => json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
@@ -507,6 +509,7 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
         ("kura_get_trace", json!({"trace_id": "01JEZ0000000000000000000AA"})),
         ("kura_get_thread", json!({"thread_id": "th-x"})),
         ("kura_diff_traces", json!({"trace_a": "01JEZ0000000000000000000AA", "trace_b": "01JEZ0000000000000000000AB"})),
+        ("kura_trace_variants", json!({"sequence_by": "name", "collapse_repeats": true})),
         ("kura_duckdb_view_sql", json!({})),
     ];
     for (tool, args) in &read_tools {

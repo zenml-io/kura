@@ -101,6 +101,7 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     ("POST", "/v1/threads/query", Access::Read),
     ("POST", "/v1/traces/query", Access::Read),
     ("POST", "/v1/traces/diff", Access::Read),
+    ("POST", "/v1/traces/variants", Access::Read),
     ("GET", "/v1/annotations", Access::Read),
     ("POST", "/v1/annotations", Access::Admin),
     ("GET", "/v1/annotations.parquet", Access::Read),

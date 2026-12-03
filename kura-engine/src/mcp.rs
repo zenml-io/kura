@@ -2,7 +2,7 @@
 //! HTTP (`POST /mcp`) and stdio (`kura --mcp-stdio --data-dir ./traces`).
 //!
 //! Exposes Kura's search, tree/trajectory pattern queries, session frustration queries,
-//! trace/thread inspection, trajectory diffing, annotations, the change feed, and DuckDB view SQL directly to
+//! trace/thread inspection, trajectory diffing, trace variants, annotations, the change feed, and DuckDB view SQL directly to
 //! coding agents and monitoring agents.
 
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::changes::ChangesRequest;
 use crate::engine::Kura;
 use crate::paged_search::PagedSearchRequest;
+use crate::variants::TraceVariantsRequest;
 use crate::model::{
     AggregateRequest, AnnotationInput, SpanDetailWireOut, ThreadId,
     ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery,
@@ -20,6 +21,47 @@ use crate::model::{
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_MCP_SPANS_RETURNED: usize = 500;
+
+/// `kura_trace_variants` tool definition (kept out of the big `json!` literal).
+fn trace_variants_tool() -> Value {
+    json!({
+        "name": "kura_trace_variants",
+        "description": "Group traces by the order of their steps to show the most common paths and the outliers. Each row: sequence, trace_count, share, error_rate, p50_duration_ms, avg_cost_usd, example_trace_ids. Steps follow the same order as kura_diff_traces (start time, then tree depth, then span hash). Pass at most one of reference_sequence or reference_trace_id to list traces ordered by where they first leave that path (divergence_index, kind, expected, actual). Reads only sidecars for grouping (only verifying a quoted phrase in q can touch Parquet text columns).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "q": { "type": "string", "description": "Optional search filter (same grammar as kura_search): select traces with at least one matching span." },
+                "window_start_ms": { "type": "integer", "description": "Select traces with a (matching) span starting at or after this time." },
+                "window_end_ms": { "type": "integer", "description": "Select traces with a (matching) span starting at or before this time." },
+                "sequence_by": { "type": "string", "enum": ["tool_name", "span_type", "name"], "default": "tool_name", "description": "Span field that names each step. With tool_name only tool calls are steps." },
+                "by": { "type": "string", "enum": ["tool_name", "span_type", "name"], "description": "Alias for sequence_by." },
+                "collapse_repeats": { "type": "boolean", "default": false, "description": "Replace a run of 2+ identical consecutive steps A, A, A with `A+` (literal `+` and `\\` are escaped as `\\+` / `\\\\`)." },
+                "max_steps": { "type": "integer", "default": 30, "minimum": 1, "maximum": 200, "description": "Steps kept per sequence; longer traces group on their first max_steps steps with truncated=true." },
+                "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 1000 },
+                "examples": { "type": "integer", "default": 3, "minimum": 0, "maximum": 20 },
+                "rename_rules": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "description": "Clean noisy step names before grouping. First rule matching the whole value wins; replace \"\" drops the step.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "match": { "type": "string", "enum": ["exact", "prefix", "glob"], "default": "exact" },
+                            "pattern": { "type": "string" },
+                            "replace": { "type": "string" }
+                        },
+                        "required": ["pattern", "replace"]
+                    }
+                },
+                "reference_sequence": { "type": "array", "maxItems": 1000, "items": { "type": "string" }, "description": "Expected step sequence, compared verbatim with each trace's final sequence (mutually exclusive with reference_trace_id)." },
+                "reference_trace_id": { "type": "string", "description": "Use this trace's sequence (built with the same options) as the reference (mutually exclusive with reference_sequence)." },
+                "deviation_limit": { "type": "integer", "default": 50, "minimum": 0, "maximum": 1000 }
+            }
+        }
+    })
+}
 
 /// JSON Schema for `step_pattern` on `kura_query_traces` (kept out of the big `json!` literal).
 fn step_pattern_schema(pred: &Value) -> Value {
@@ -301,6 +343,7 @@ fn tool_definitions() -> Value {
                 "required": ["trace_a", "trace_b"]
             }
         },
+        trace_variants_tool(),
         {
             "name": "kura_annotate",
             "description": "Attach a late evaluator score, label, or comment to an existing trace, span, or conversation thread (at least one of trace_id or thread_id is required; persisted atomically in CURRENT).",
@@ -478,6 +521,12 @@ async fn execute_tool(
                 "spans": spans_val,
                 "annotations": anns_val,
             }))
+        }
+        "kura_trace_variants" => {
+            let req: TraceVariantsRequest = serde_json::from_value(args)
+                .map_err(|e| ToolCallErr::Execution(format!("invalid kura_trace_variants args: {e}")))?;
+            let resp = engine.trace_variants(&req).await.map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_diff_traces" => {
             let req: TraceDiffRequest = serde_json::from_value(args)

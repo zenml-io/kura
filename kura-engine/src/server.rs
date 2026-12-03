@@ -21,6 +21,7 @@ use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::changes::ChangesRequest;
+use crate::variants::TraceVariantsRequest;
 use crate::paged_search::PagedSearchRequest;
 use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable, TokenGrant};
 use crate::engine::{Kura, TailItem, TailSubscription};
@@ -145,6 +146,7 @@ pub(crate) fn route_table() -> RouteTable<ServerState> {
         .post("/v1/threads/query", handle_query_threads)
         .post("/v1/traces/query", handle_query_traces)
         .post("/v1/traces/diff", handle_diff_traces)
+        .post("/v1/traces/variants", handle_trace_variants)
         .get("/v1/annotations", handle_list_annotations)
         .post("/v1/annotations", handle_add_annotations)
         .get("/v1/annotations.parquet", handle_annotations_parquet)
@@ -659,6 +661,14 @@ async fn handle_query_threads(
 ) -> std::result::Result<impl IntoResponse, Response> {
     let resp = state.engine.query_threads(&req).await.map_err(map_err)?;
     Ok(Json(resp))
+}
+
+async fn handle_trace_variants(
+    State(state): State<ServerState>,
+    body: std::result::Result<Json<TraceVariantsRequest>, axum::extract::rejection::JsonRejection>,
+) -> std::result::Result<impl IntoResponse, Response> {
+    let Json(req) = body.map_err(|e| map_err(KuraError::InvalidInput(e.body_text())))?;
+    Ok(Json(state.engine.trace_variants(&req).await.map_err(map_err)?))
 }
 
 async fn handle_diff_traces(
