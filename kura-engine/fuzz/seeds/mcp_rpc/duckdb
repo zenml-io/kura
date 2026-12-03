@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"kura_duckdb_view_sql","arguments":{"source":"http","base_url":"http://127.0.0.1:4318","view":"kura_spans"}}}

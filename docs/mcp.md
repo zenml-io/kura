@@ -11,7 +11,7 @@ You can run MCP in two modes:
 
 Use **`--mcp-stdio --read-only`** when a coding agent runs on the same machine as your `--data-dir` folder or S3 credentials, and you do not want to expose a separate MCP port.
 
-Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (and optionally write annotations with `--admin-token`).
+Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (with a `read` token, or an `admin` token to also write annotations).
 
 > **Important for `--data-dir` users:** Kura acquires an exclusive lock (`.kura.lock`) in `--data-dir` for writers. If a Kura HTTP server is already writing to `./traces`, always pass `--read-only` to `--mcp-stdio`. Without `--read-only`, the MCP process fails fast with a lock conflict.
 
@@ -82,13 +82,15 @@ All Kura log output goes to `stderr`, so `--mcp-stdio` JSON-RPC frames on `stdou
 Any running Kura HTTP server serves MCP JSON-RPC 2.0 on `POST /mcp`:
 
 ```bash
-# List available tools
+# List available tools (drop the Authorization header on an open loopback server)
 curl -s http://127.0.0.1:18095/mcp \
+  -H "Authorization: Bearer $KURA_READ_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 
 # Call kura_aggregate
 curl -s http://127.0.0.1:18095/mcp \
+  -H "Authorization: Bearer $KURA_READ_TOKEN" \
   -H 'content-type: application/json' \
   -d '{
     "jsonrpc": "2.0",
@@ -105,12 +107,16 @@ curl -s http://127.0.0.1:18095/mcp \
   }'
 ```
 
-### Write authorization on HTTP `/mcp`
+### Tokens on HTTP `/mcp`
 
-Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires admin authorization:
+Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
-- On loopback (`127.0.0.1` / `::1`) with no `--admin-token` set, `kura_annotate` is allowed.
-- When `--admin-token` is set, or when Kura listens on a non-loopback interface, include `Authorization: Bearer <token>` on `POST /mcp` to allow `kura_annotate`. Without it, `kura_annotate` returns an MCP tool error (`isError: true`).
+- Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
+- The nine read tools work with a `read` token.
+- `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
+- On a loopback listener with no tokens configured, everything is allowed without a token.
+
+Most MCP clients that connect over HTTP accept headers in their server entry, for example `"headers": { "Authorization": "Bearer <token>" }`. Give each agent its own named token in `--tokens-file` so the access log shows which agent read which trace. Stdio MCP (`--mcp-stdio`) needs no token: it runs as your local user with direct storage access.
 
 ## Available MCP tools
 
@@ -119,21 +125,44 @@ Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires 
 | `kura_stats` | Returns live engine generation, run counts, total rows, storage bytes, and cache metrics. |
 | `kura_search` | Runs `POST /v1/search` queries (text, phrases, wildcards, boolean logic, metadata ranges, `attr.*`, `score.*`, `label.*`). |
 | `kura_aggregate` | Computes grouped and time-bucketed rollups across `spans`, `traces`, or `threads` with error rates, p50/p95/p99 latency, tokens, cost, and average scores. |
-| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, handoff depth, cost thresholds, and open/idle in-flight traces. |
+| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, ordered step patterns (`step_pattern`: retries, loops, missing steps), handoff depth, cost thresholds, and open/idle in-flight traces. |
 | `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. |
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
-| `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. |
-| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and admin auth on HTTP `/mcp`). |
-| `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. |
+| `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |
+| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `admin` token on HTTP `/mcp`). |
+| `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 
 ## Typical agent debugging workflow
+
+`kura_query_traces` also accepts `step_pattern` for ordered questions that a single predicate cannot express. The arguments are the same JSON as `POST /v1/traces/query`:
+
+```json
+{
+  "name": "kura_query_traces",
+  "arguments": {
+    "window_start_ms": 1767225600000,
+    "step_pattern": {
+      "among": { "span_type": "tool" },
+      "sequence": [
+        { "step": { "status": "error" } },
+        { "step": { "status": "ok" }, "same_tool_as_prev": true },
+        { "gap": {} },
+        { "step": { "tool_name": "submit", "status": "ok" } }
+      ],
+      "absent": [ { "step": { "tool_name": "verify" }, "before": 3 } ]
+    }
+  }
+}
+```
+
+That finds traces where a tool failed, the very next tool call retried the same tool successfully, and `submit` then succeeded without any `verify` call before it. Other useful shapes: `{"step": {}, "min": 3, "or_more": true, "repeat_same_tool": true, "repeat_same_input": true}` (a loop), `"anchor_end": true` after a `{"status": "error"}` step (the run died there), and `"absent": [{"step": {...}, "after": 0}]` (something never happened afterwards). Each hit returns `step_match.steps` with the matched `step_index` positions; see [the step pattern reference](reference.md#step-pattern-reference).
 
 When you ask a coding agent "Why did our checkout agent's error rate spike in the last 6 hours?", a strong tool sequence is:
 
 1. Call `kura_aggregate` with `q: "start:>now-6h"`, `grain: "traces"`, `bucket: "1h"`, `group_by: ["agent", "model"]` to pinpoint when the spike started and which agent or model moved.
 2. Call `kura_query_traces` (for hidden child errors, tool loops, or stuck agents) or `kura_search` (for specific error strings) to grab a failing `trace_id` and a passing baseline `trace_id`.
-3. Call `kura_diff_traces` on the passing and failing trace IDs to locate the exact step where tool calls or statuses diverged.
+3. Call `kura_diff_traces` on the passing and failing trace IDs with `"align": true` to locate the exact step where tool calls or statuses diverged. `alignment.first_divergence` names the step in each run (`index_a`, `index_b`) and what differed, even when one run has extra or missing steps; `alignment.edit_script` summarises the rest.
 4. Call `kura_get_trace` on the failing trace to read the full prompt, completion, and tool output around that step.
 5. Call `kura_annotate` (if writable) to tag the root cause (`label: "tool-timeout"`, `key: "triage"`) so the team can track every affected trace.
 

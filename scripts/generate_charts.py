@@ -11,9 +11,10 @@ from pathlib import Path
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "docs" / "assets"
 
-# Verified 5-run medians on .data/medium (50,016 spans, 1.27 GB raw, 20 ms S3 RTT).
-# Sources: .data/results/medium_5x.json, .data/results/stress_faults.json,
-#          .data/results/phase4_final_5x.json.
+# Verified 5-run medians on .data/medium (50,016 spans, 1.27 GB raw, 20 ms S3 RTT), all engines
+# measured on one machine: 4-vCPU Intel Xeon 2.1 GHz / 16 GB cloud VM, VersityGW S3 + Postgres 16,
+# DuckDB 2.0.1, Zenith dd0c71a (+ a one-line FTS temp-dir race fix so compaction completes).
+# Sources: .data/results/kura_5x.json, .data/results/baselines_5x.json.
 ENGINES = [
     ("kura", "Kura", "#0F766E"),
     ("parquet", "DuckDB Parquet", "#475569"),
@@ -22,37 +23,36 @@ ENGINES = [
 ]
 
 COLD_MS = [
-    ("Trace Load (9 spans)", {"kura": 61.1, "parquet": 166.1, "vortex": 158.6, "zenith": 2198.5}),
-    ("Metadata Filter (top-50)", {"kura": 36.2, "parquet": 440.1, "vortex": 126.0, "zenith": 1992.0}),
-    ("FTS Count by Agent", {"kura": 55.4, "parquet": 383.2, "vortex": 911.7, "zenith": 2300.4}),
-    ("Thread Reconstruct (135)", {"kura": 72.0, "parquet": 207.2, "vortex": 159.0, "zenith": 2224.0}),
+    ("Trace Load (9 spans)", {"kura": 84.2, "parquet": 234.7, "vortex": 142.6, "zenith": 2973.7}),
+    ("Metadata Filter (top-50)", {"kura": 36.9, "parquet": 948.1, "vortex": 358.7, "zenith": 3063.5}),
+    ("FTS Count by Agent", {"kura": 108.5, "parquet": 1366.6, "vortex": 1630.6, "zenith": 3544.2}),
+    ("Thread Reconstruct (135)", {"kura": 104.2, "parquet": 286.4, "vortex": 171.3, "zenith": 3102.7}),
 ]
 
 WARM_MS = [
-    ("Trace Load (9 spans)", {"kura": 3.62, "parquet": 48.07, "vortex": 150.19, "zenith": 1.73}),
-    ("Metadata Filter (top-50)", {"kura": 0.67, "parquet": 52.54, "vortex": 129.50, "zenith": 1.79}),
-    ("FTS Count by Agent", {"kura": 0.92, "parquet": 222.21, "vortex": 868.13, "zenith": 4.23}),
-    ("Thread Reconstruct (135)", {"kura": 11.37, "parquet": 54.15, "vortex": 148.08, "zenith": 10.13}),
+    ("Trace Load (9 spans)", {"kura": 29.18, "parquet": 68.61, "vortex": 128.61, "zenith": 5.00}),
+    ("Metadata Filter (top-50)", {"kura": 1.09, "parquet": 80.32, "vortex": 354.79, "zenith": 9.35}),
+    ("FTS Count by Agent", {"kura": 2.85, "parquet": 1109.82, "vortex": 1586.32, "zenith": 4.56}),
+    ("Thread Reconstruct (135)", {"kura": 49.63, "parquet": 111.56, "vortex": 150.11, "zenith": 36.18}),
 ]
 
-# Storage (50k and 1M) and cold trace-load bytes/GETs re-measured on current main (Phase 1
-# datasets; storage and bytes/GETs are deterministic and identical to the pre-page-skipping binary).
+# Storage (MiB) and cold trace-load bytes (decimal MB) / GETs from the same runs.
 STORAGE_MB = [
-    ("kura", "Kura (Parquet+idx)", 35.6, "35.6 MB (18.7 Parquet + idx)"),
-    ("parquet", "DuckDB Parquet", 20.8, "20.8 MB (no FTS)"),
-    ("vortex", "DuckDB Vortex", 173.8, "173.8 MB"),
-    ("zenith", "Zenith (PAX)", 633.7, "633.7 MB (18×)"),
+    ("kura", "Kura (Parquet+idx)", 35.6, "35.6 MiB (18.7 Parquet + idx)"),
+    ("parquet", "DuckDB Parquet", 21.3, "21.3 MiB (no FTS)"),
+    ("vortex", "DuckDB Vortex", 175.2, "175.2 MiB"),
+    ("zenith", "Zenith (PAX)", 621.7, "621.7 MiB (17×)"),
 ]
 
 COLD_READ_MB = [
     ("kura", "Kura", 0.51, "0.51 MB · 2 GETs"),
-    ("parquet", "DuckDB Parquet", 1.01, "1.01 MB · 13 GETs"),
-    ("vortex", "DuckDB Vortex", 26.20, "26.2 MB · 5 GETs"),
-    ("zenith", "Zenith", 633.70, "633.7 MB · full seg"),
+    ("parquet", "DuckDB Parquet", 1.18, "1.18 MB · 23 GETs"),
+    ("vortex", "DuckDB Vortex", 16.97, "17.0 MB · 3 GETs"),
+    ("zenith", "Zenith", 651.94, "651.9 MB · full seg"),
 ]
 
-# Verified 3-run medians on .data/full_1m (1,000,008 spans, 26.72 GB raw, 20 ms S3 RTT).
-# Source: .data/results/scale_1m_v2.json.
+# Verified 3-run medians on .data/full_1m (1,000,008 spans, 26.72 GB raw, 20 ms S3 RTT), same
+# 4-vCPU / 16 GB cloud VM as above. Source: .data/results/scale_1m.json.
 SCALE_1M_SERIES = [
     ("kura_ram", "Kura Warm RAM (0 S3)", "#0F766E"),
     ("kura_nvme", "Kura NVMe Restart (0 S3)", "#14B8A6"),
@@ -64,19 +64,19 @@ SCALE_1M_SERIES = [
 SCALE_1M_MS = [
     (
         "Trace Load (24 spans)",
-        {"kura_ram": 7.26, "kura_nvme": 11.96, "kura_cold": 71.01, "pq_warm": 65.37, "pq_cold": 288.01},
+        {"kura_ram": 39.79, "kura_nvme": 53.45, "kura_cold": 106.11, "pq_warm": 141.74, "pq_cold": 364.01},
     ),
     (
         "Metadata Filter (top-50)",
-        {"kura_ram": 0.56, "kura_nvme": 6.38, "kura_cold": 98.12, "pq_warm": 72.64, "pq_cold": 1557.96},
+        {"kura_ram": 1.55, "kura_nvme": 56.34, "kura_cold": 114.64, "pq_warm": 173.30, "pq_cold": 5861.13},
     ),
     (
         "FTS Count by Agent (1M spans)",
-        {"kura_ram": 1.94, "kura_nvme": 48.37, "kura_cold": 278.34, "pq_warm": 5339.23, "pq_cold": 6346.90},
+        {"kura_ram": 41.96, "kura_nvme": 91.16, "kura_cold": 251.98, "pq_warm": 19478.81, "pq_cold": 20660.31},
     ),
     (
         "Thread Reconstruct (118 spans)",
-        {"kura_ram": 18.23, "kura_nvme": 24.05, "kura_cold": 75.68, "pq_warm": 77.63, "pq_cold": 292.42},
+        {"kura_ram": 69.30, "kura_nvme": 95.12, "kura_cold": 127.05, "pq_warm": 212.31, "pq_cold": 506.73},
     ),
 ]
 
@@ -124,7 +124,7 @@ def render_latency_svg() -> str:
         "  </style>",
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
         '  <text x="26" y="32" class="title">Query Latency: Cold S3 vs. Warm Cache</text>',
-        '  <text x="26" y="50" class="sub">Lower is better · log scale · 50,016 spans (1.27 GB raw) · 20 ms S3 RTT · 5-run median · 100% DuckDB parity</text>',
+        '  <text x="26" y="50" class="sub">Lower is better · log scale · 50,016 spans (1.27 GB raw) · 20 ms S3 RTT · 5-run median · 4-vCPU cloud VM · 100% DuckDB parity</text>',
     ]
 
     lx = 26.0
@@ -171,7 +171,7 @@ def render_latency_svg() -> str:
                 )
 
     lines.append(
-        '  <text x="26" y="465" class="tick">Kura warm queries: 0 S3 GETs, 0 S3 HEADs. DuckDB Parquet: 6 HEADs (48–54 ms floor). DuckDB Vortex: bypasses external_file_cache.</text>'
+        '  <text x="26" y="465" class="tick">Kura warm queries: 0 S3 GETs, 0 S3 HEADs. DuckDB Parquet: 11 HEADs (69–112 ms floor). DuckDB Vortex: bypasses external_file_cache.</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -247,7 +247,7 @@ def render_storage_svg() -> str:
 
     lines.append('  <rect x="26" y="250" width="728" height="36" rx="8" class="pill-bg"/>')
     lines.append(
-        '  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.61 MB stored · 1.29 MB read (2 GETs) · 402 MB RSS (vs. DuckDB 695 MB, Zenith 821 MB)</text>'
+        '  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.61 MB stored · 1.29 MB read (2 GETs) · 268 MB cold-query RSS (vs. DuckDB 705 MB, Zenith 779 MB)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -264,7 +264,7 @@ def render_scale_1m_svg() -> str:
     bar_gap = 2.5
 
     min_log = math.log10(0.4)
-    max_log = math.log10(7500.0)
+    max_log = math.log10(25000.0)
 
     def x_pos(val: float) -> float:
         t = (math.log10(max(val, 0.4)) - min_log) / (max_log - min_log)
@@ -286,7 +286,7 @@ def render_scale_1m_svg() -> str:
         "  </style>",
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>',
         '  <text x="26" y="31" class="title">At 1,000,000 Spans (26.7 GB raw): Kura vs. Sorted DuckDB Parquet</text>',
-        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 746 MB total on S3</text>',
+        '  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 4-vCPU cloud VM · 100% DuckDB parity · 746 MB total on S3</text>',
     ]
 
     # Compact legend across 1 clean row
@@ -298,7 +298,7 @@ def render_scale_1m_svg() -> str:
 
     grid_top = top_y - 12
     grid_bottom = top_y + len(SCALE_1M_MS) * group_h - 8
-    for t in [1, 10, 100, 1000, 5000]:
+    for t in [1, 10, 100, 1000, 10000]:
         gx = x_pos(float(t))
         lines.append(
             f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="#E2E8F0" stroke-dasharray="3,3"/>'
@@ -325,27 +325,27 @@ def render_scale_1m_svg() -> str:
 
     lines.append('  <rect x="26" y="418" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        '  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 746 MB on S3 (36× smaller than raw) · Query RSS: 93–131 MB (DuckDB: 1.5–1.7 GB) · Concurrent load: 943 QPS (0 errors)</text>'
+        '  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 746 MB on S3 (36× smaller than raw) · Query RSS: 34–117 MB (DuckDB: 1.0–2.2 GB) · 50k concurrent load: 232 QPS (0 errors)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 # Verified 5-run medians from Bench v2 (`uv run scripts/bench_complex_search.py --spans 20000 --iterations 5`)
-# Local --data-dir mode on a 2-vCPU / 8 GB cloud container, main binary with 8 MiB data pages
-# (column-window + offset-index phrase verification): 20,000 realistic 45k-vocab agent spans
-# (15.62 MB total) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts
+# Local --data-dir mode on an 8-vCPU cloud container (mean of two 5-run medians), adaptive page
+# layout + page-skipping parallel hit reads: 20,000 realistic 45k-vocab agent spans
+# (15.79 MB total) incl. adversarial token-boundary near-misses, 8/8 EXACT DuckDB 2.0.1 parity on counts
 # AND newest-20 hit IDs/order.
 # Columns: (label, kura_count_ms, duckdb_count_ms, kura_top20_ms, duckdb_top20_ms)
 COMPLEX_SEARCH_MS = [
-    ("Prefix wildcard (tool:rate_limit*)", 0.44, 5.75, 56.06, 49.52),
-    ("Exact error ID (tool:rate_limit_exceeded)", 0.85, 8.06, 60.68, 67.40),
-    ("Metadata + range + JSON (duration>30s)", 0.92, 4.38, 58.39, 60.28),
-    ("NOT quoted phrase + agent + JSON tier", 1.07, 9.76, 66.98, 72.01),
-    ("Scoped refusal phrase (skips 20% sys prompt)", 10.49, 11.16, 91.97, 60.37),
-    ("Boolean combo (scoped phrase + JSON + >24h)", 11.71, 13.20, 93.34, 75.67),
-    ("Infix wildcard (*watchdog* across all fields)", 12.63, 207.51, 85.55, 258.59),
-    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 12.91, 66.00, 99.98, 115.92),
+    ("Prefix wildcard (tool:rate_limit*)", 1.0, 5.3, 6.1, 37.1),
+    ("Exact error ID (tool:rate_limit_exceeded)", 1.5, 5.7, 5.8, 35.7),
+    ("Metadata + range + JSON (duration>30s)", 1.5, 4.9, 5.6, 34.5),
+    ("NOT quoted phrase + agent + JSON tier", 2.0, 8.0, 5.9, 37.3),
+    ("Scoped refusal phrase (skips 20% sys prompt)", 14.0, 8.4, 18.9, 35.5),
+    ("Boolean combo (scoped phrase + JSON + >24h)", 12.3, 7.6, 16.4, 35.5),
+    ("Infix wildcard (*watchdog* across all fields)", 18.1, 63.1, 22.6, 89.4),
+    ("Boolean OR + NOT (rate_limit* OR *watchdog*)", 18.5, 26.9, 23.2, 64.2),
 ]
 
 
@@ -425,7 +425,7 @@ def render_complex_search_svg() -> str:
     py = h - 44
     lines.append(f'  <rect x="26" y="{py}" width="728" height="30" rx="8" class="pill-bg"/>')
     lines.append(
-        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">2-vCPU container · Token/metadata counts: 0.44–1.07 ms (4.8–13.1× faster) · Count + newest 20 hits: 56–100 ms</text>'
+        f'  <text x="390" y="{py + 19}" text-anchor="middle" class="pill-txt">8-vCPU container · Token/metadata counts: 1.0–2.0 ms (3–5× faster) · Count + newest 20 hits: 5.6–23 ms</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

@@ -7,27 +7,35 @@ Instructions for coding agents working in `zenml-io/kura`.
 - **Keep `README.md` showcase-ready and easy to understand:** Whenever you land significant architectural changes, new features, or updated benchmark results, update `README.md` and regenerate the SVG charts in `docs/assets/` (`uv run scripts/generate_charts.py`). Lead `README.md` with a plain-English TL;DR ("what problem we're solving, what we tried first, and why Kura is better") so any teammate gets it in 30 seconds — crisp graphs, a compact scorecard, and short summaries rather than dense jargon or walls of statistics.
 - **Never push to remote unless explicitly authorized:** Local commits are fine at verified pause points, but do not run `git push` without explicit user permission.
 - **Keep `experiments.tsv` local:** The append-only decision log is gitignored on purpose. Do not commit it.
-- **Verify manifest/fencing changes formally:** Whenever modifying `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` on `CURRENT` CAS, fencing, retirement, or orphan GC paths, follow `.agents/skills/verify-kura-manifest-protocol/SKILL.md` and run `everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla` (pinned to `everystate 0.4.2`).
+- **Verify manifest/fencing changes formally:** Whenever modifying `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` on `CURRENT` CAS, fencing, retirement, or orphan GC paths, follow `.agents/skills/verify-kura-manifest-protocol/SKILL.md` and run `everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla` (pinned to `everystate 0.4.2`) plus the `.annotations`, `.spans` and `.core` configs (CI runs these four with `-workers 2`; keep each at or under 4.5 GB peak RSS) and the local-only `.deep` / `.annotations_deep` configs. Then record the new covered-files digest (`uv run scripts/check_manifest_sync.py --print-digest`) and the verified commit in both `SKILL.md` and the `.tla` header; CI's drift guard (`uv run scripts/check_manifest_sync.py`) fails any PR or merge that changes those four files without doing so.
 - **Keep hand-written source files at or under 1000 lines:** CI runs `uv run scripts/check_file_length.py` over every non-ignored `.rs` and `.py` file (tracked or untracked). A new file over 1000 lines fails. Files that were already over when the rule landed are listed in `BASELINE` inside that script with their line count at the time: they may shrink but not grow, so add new code in a new module rather than appending to them. Never add a `BASELINE` entry or raise a number (renaming a baselined file does not carry over its allowance); when a split brings a file to 1000 lines or fewer, delete its entry.
 - **Verify every change before claiming done:** After modifying Rust code, run `cargo test --locked` and rebuild the release binary (keep `Cargo.lock` synced whenever `Cargo.toml` changes). After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`, `fuzz_tests`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `par_decode`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `infix`, `run`, `catalog`, `search`, `aggregate`, `query`, `hits`, `pagesize`, `trajectory`, `traj_span`, `step_pattern`, `trace_align`, `mcp`, `wire`, `metrics`, `engine`, `server`, `auth`, `access_log`, `dst`, `fuzz_tests`, `step_pattern_tests`, `step_pattern_engine_tests`, `trace_align_tests`, plus `http_util`, `sidecar_guard`, and the `fuzzing`-feature-gated `fuzz_api` harnesses behind the `cargo-fuzz` targets in `kura-engine/fuzz/`).
+  - `POST /v1/traces/query` trajectory queries live in `trajectory.rs` (tree/loop/stuck/open predicates) and `step_pattern.rs` (ordered step patterns: a bitset NFA bounded by `steps x states`, differentially tested against a brute-force matcher in `step_pattern_tests.rs`); both share the sidecar span accessors and predicate evaluator in `traj_span.rs`. `POST /v1/traces/diff` with `align: true` adds an LCS step alignment from `trace_align.rs` (exact up to a 4M-cell table, banded beyond).
+  - Every HTTP route is registered through `auth::RouteTable` and needs a role in `auth::ROUTE_POLICY` (`public`, `ingest`, `read`, `admin`) plus a row in the `auth_tests` route-by-role `MATRIX`; `cargo test` fails otherwise and the middleware denies unclassified routes. Tokens come from `--ingest-token`, `--read-token`, `--admin-token`, and a reloadable `--tokens-file`; off loopback, trace routes fail closed without a token. Never log span payload text in `access_log.rs`.
   - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly via `GET /v1/duckdb/view.sql` (`kura_spans`, `kura_traces`, `kura_threads`, plus `kura_annotations` over cached `/v1/annotations.parquet`) with zero extra bytes.
   - Late evaluator scores/labels (targeting traces, spans, or whole `thread_id`s) live in immutable compacted `annotations/{ulid}.kannot` objects referenced in `CURRENT` (v2 manifest with persisted `retired_runs`, `recent_ops`, and `revoked_run_ids`).
   - Read/search/aggregate/pattern/export queries are guarded by `--max-concurrent-queries` (`429 Too Many Requests` + `Retry-After: 1`) and `--query-timeout-secs` (`504 Gateway Timeout`).
   - Supports S3-only mode (default), single-process local disk mode (`--data-dir ./traces` via `LocalCasStore` + `.kura.lock`, zero Docker required), and stdio MCP mode (`--mcp-stdio`, 10 tools including `kura_aggregate`).
 - `examples/` — Standalone PEP 723 Python scripts (`otel_agent_demo.py` for OTLP ingest; `kura_swarm.py` for external thread classification -> `POST /v1/annotations` -> `POST /v1/aggregate`).
 - `src/kura_bench/` — Frozen Phase 1 deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
-- `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
+- `tests/` — Unit tests for the generator, DuckDB oracle, `S3Proxy`, the file length check, and the realistic dataset generator (`test_bench_realistic.py`).
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
+- `scripts/bench_phase1_local.py` — Phase 1 dataset in local `--data-dir` mode: storage breakdown plus `POST /v1/search` count and count + newest-20-hits latency. Run it next to Bench v2 for every Parquet layout or read-path change (shared-context prompts make Phase 1 storage the sensitive one).
+- `scripts/bench_realistic.py` + `scripts/realistic_dataset.py` — Realistic agent-trace benchmark: seeded generator of multi-turn conversations whose prompts resend shared context (2–20 KB system prompts, tool schemas, growing history), heavy-tailed tool outputs, reused KB chunks, 0.2–2 MB base64 blobs, long-running and late eval spans (`--profile chat|tools|mixed`); prints raw bytes, `/v1/stats` storage breakdown and compression ratio, then checks 10 `POST /v1/search` queries plus trace/thread loads for exact DuckDB parity (local `--data-dir`). Validate every layout/read-path change on this dataset as well as Bench v2 or Phase 1, never on one dataset alone.
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
 - `scripts/bench_ingest_replicas.py` — Paced ingest at target spans/s into one writer with N `--read-only` replicas on the local S3 gateway; reports achieved rate, ingest/read latency, replica lag and live runs. Results in `docs/INGEST_SCALING.md`.
+- `scripts/bench_trace_load_local.py` — A/B of warm trace/thread load latency and 8-client throughput for two or more Kura binaries on one local `--data-dir` (also checks the responses are byte-identical).
+- `scripts/bench_real_s3.py` / `scripts/bench_clickhouse_s3.py` — Phase 1 dataset against a real bucket (no proxy, no injected latency): Kura in S3-only mode vs a ClickHouse server with MergeTree on an S3 disk; cold/warm latency plus each engine's own GET and byte counters. Results in `docs/REAL_OBJECT_STORE.md`.
+- `scripts/bench_regression.py` — Same-machine A/B gate (`.github/workflows/bench-regression.yml`, nightly + `workflow_dispatch`): runs Bench v2 and `bench_phase1_local.py` with a baseline and a current binary and fails on >5% storage growth, >15% (and >2 ms) latency regression, or a parity mismatch. The nightly baseline commit is pinned in `.github/bench-baseline-ref`; move it forward only after a deliberate, reviewed performance change.
 - `scripts/check_file_length.py` — CI check that no non-ignored `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
+- `scripts/check_manifest_sync.py` — CI drift guard: `SKILL.md` and the `.tla` header must record the same SHA-256 digest of `kura-engine/src/{catalog,engine,local_store,store}.rs`, equal to the current digest, plus the same 40-char provenance commit (format-checked only, so squash merges and fresh clones work). `--print-digest` prints the current digest.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
-- `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
+- `formal/` — TLA+ specification (`KuraManifestProtocol.tla`), CI model configs (main, `.annotations`, `.spans`, `.core`), local-only deep configs (`.deep`, `.annotations_deep`) and conform configs (`.conform`, `.conform_pin_gc`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
 - `docs/` — User-facing documentation ([`docs/README.md`](docs/README.md), `quickstart.md`, `instrumentation.md`, `querying.md`, `mcp.md`, `operations.md`, `reference.md`) plus internal architecture (`ARCHITECTURE.md`), TLA+ verification notes (`FORMAL_VERIFICATION.md`), and manifest scaling measurements (`MANIFEST_SCALING.md`).
 - `skills/` — Self-contained user-facing agent skills (`kura-setup`, `kura-debug`) for external users (`npx skills add zenml-io/kura`), kept separate from internal contributor skills in `.agents/skills/`.
 - `deploy/docker-compose.bench.yml` — Local VersityGW (S3 with conditional PUTs) and Postgres 16 (for Zenith baseline comparisons).
@@ -42,11 +50,23 @@ cd kura-engine && CARGO_BUILD_JOBS=6 cargo build --release && cp target/release/
 # Longer deterministic fuzz / differential campaigns (stable toolchain; default budget runs in `cargo test`)
 cd kura-engine && KURA_FUZZ_ITERS=10 KURA_FUZZ_SEED=$RANDOM cargo test --locked fuzz_tests
 
+# Coverage-guided libFuzzer targets (nightly + `cargo install cargo-fuzz --locked`; ASan by default).
+# Targets, input layouts, and asserted invariants: kura-engine/fuzz/README.md. Max 2 fuzz jobs at once.
+# Put minimised crash inputs in kura-engine/fuzz/regressions/<target>/ so `cargo test` replays them.
+cd kura-engine && mkdir -p fuzz/corpus/query_requests && CARGO_BUILD_JOBS=2 cargo +nightly fuzz run query_requests \
+  fuzz/corpus/query_requests fuzz/seeds/query_requests -- -dict=fuzz/dict/json.dict -max_total_time=300 -rss_limit_mb=2048 -timeout=30
+
 # Python harness tests (run serially; never pass -n auto or -n > 4)
 uv run pytest tests/ -v
 
 # Bench v2: realistic-vocabulary complex search + DuckDB parity (local --data-dir, zero Docker)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Phase 1 storage + search-hit latency in local --data-dir mode (zero Docker; needs .data/medium)
+uv run scripts/bench_phase1_local.py --dataset-dir .data/medium
+
+# Realistic agent traces (shared-context prompts, tool output, blobs): storage breakdown + DuckDB parity
+uv run scripts/bench_realistic.py --spans 20000 --profile mixed   # also: --profile chat | tools
 
 # Bench v2 + ClickHouse text-index baseline (embedded chdb, zero Docker)
 uv run scripts/bench_clickhouse.py --spans 20000
@@ -58,8 +78,14 @@ uv run kura-bench run-kura --dataset-dir .data/medium --results .data/results/ku
 # Run 1M-span scale benchmark (Kura Cold S3 + NVMe Restart + Warm RAM vs DuckDB Parquet)
 uv run kura-bench run-scale --dataset-dir .data/full_1m --results .data/results/scale_1m.json --preset full --iterations 3 --s3-latency-ms 20.0
 
+# A/B regression gate: baseline binary vs current binary on this machine
+uv run scripts/bench_regression.py --base-bin /path/to/base/kura --new-bin .cache/.bin/kura --dataset-dir .data/medium
+
 # Check the 1000-line file length limit (also runs in CI)
 uv run scripts/check_file_length.py
+
+# Check the TLA+ model's recorded digest still matches the covered manifest code (also runs in CI)
+uv run scripts/check_manifest_sync.py
 
 # Regenerate README charts after verified benchmark changes
 uv run scripts/generate_charts.py

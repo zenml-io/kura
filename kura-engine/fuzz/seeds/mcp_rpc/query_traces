@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"kura_query_traces","arguments":{"any_node":{"span_type":"tool","min_duration_ms":1},"min_depth":1,"sequence":[{"span_type":"llm"},{"tool_name":"search"}]}}}

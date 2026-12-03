@@ -13,16 +13,17 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use futures::stream;
+use axum::{Extension, Json, Router};
+use futures::{stream, StreamExt as _};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable, TokenGrant};
 use crate::engine::{Kura, TailItem, TailSubscription};
-use crate::mcp::handle_rpc_value_with_auth;
+use crate::http_util::parse_byte_range;
+use crate::mcp::{handle_rpc_value_with_access, McpAccess};
 use crate::model::{
     AggregateRequest, AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter,
     RetentionRequest, SearchRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent,
@@ -33,16 +34,17 @@ use crate::wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
 };
 
-const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CONCURRENT_TAIL_SUBSCRIBERS: usize = 64;
+/// How often an idle `/v1/tail` stream re-checks that its token is still valid.
+const TAIL_TOKEN_RECHECK: Duration = Duration::from_secs(1);
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
-struct ServerState {
+pub(crate) struct ServerState {
     engine: Arc<Kura>,
     ingest_sem: Arc<Semaphore>,
     tail_sem: Arc<Semaphore>,
-    is_loopback: bool,
 }
 
 fn map_err(e: KuraError) -> Response {
@@ -73,37 +75,6 @@ fn map_ingest_err(e: KuraError) -> Response {
         KuraError::ManifestConflict(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
         other => map_err(other),
     }
-}
-
-fn verify_admin_auth(state: &ServerState, headers: &HeaderMap) -> std::result::Result<(), Response> {
-    let Some(expected) = state.engine.admin_token() else {
-        if state.is_loopback {
-            return Ok(());
-        }
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "admin token required on non-loopback listener (set --admin-token / KURA_ADMIN_TOKEN)"
-                .to_string(),
-        )
-            .into_response());
-    };
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
-    let Some(token) = provided else {
-        return Err((StatusCode::UNAUTHORIZED, "missing admin bearer token".to_string()).into_response());
-    };
-    let a = token.as_bytes();
-    let b = expected.as_bytes();
-    let mut diff = a.len() ^ b.len();
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= (x ^ y) as usize;
-    }
-    if diff != 0 {
-        return Err((StatusCode::UNAUTHORIZED, "invalid admin bearer token".to_string()).into_response());
-    }
-    Ok(())
 }
 
 fn stream_spans_ndjson(spans: Vec<TraceSpan>) -> Response {
@@ -140,57 +111,56 @@ pub fn router(engine: Arc<Kura>) -> Router {
     router_with_loopback(engine, true)
 }
 
+/// Router that enforces only the engine's `admin_token` (if any); used by tests and embedders.
 pub fn router_with_loopback(engine: Arc<Kura>, is_loopback: bool) -> Router {
+    let cfg = AuthConfig { admin_token: engine.admin_token().map(str::to_owned), ..AuthConfig::default() };
+    let auth = Authenticator::new(&cfg, is_loopback).expect("engine admin token must be a valid bearer token");
+    router_with_auth(engine, auth)
+}
+
+pub fn router_with_auth(engine: Arc<Kura>, auth: Arc<Authenticator>) -> Router {
     let ingest_sem = Arc::new(Semaphore::new(engine.max_concurrent_ingests()));
     let tail_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TAIL_SUBSCRIBERS));
-    let state = ServerState {
-        engine,
-        ingest_sem,
-        tail_sem,
-        is_loopback,
-    };
-    Router::new()
-        .route("/", get(handle_ui))
-        .route("/metrics", get(handle_metrics))
-        .route("/v1/healthz", get(handle_healthz))
-        .route("/v1/readyz", get(handle_readyz))
-        .route("/v1/stats", get(handle_stats))
-        .route("/v1/traces", post(handle_otlp_traces))
-        .route("/v1/ingest", post(handle_ingest))
-        .route("/v1/compact", post(handle_compact))
-        .route("/v1/admin/gc", post(handle_admin_gc))
-        .route("/v1/admin/retention", post(handle_admin_retention))
-        .route("/v1/admin/delete", post(handle_admin_delete))
-        .route("/v1/threads", get(handle_list_threads))
-        .route("/v1/threads/query", post(handle_query_threads))
-        .route("/v1/traces/query", post(handle_query_traces))
-        .route("/v1/traces/diff", post(handle_diff_traces))
-        .route(
-            "/v1/annotations",
-            get(handle_list_annotations).post(handle_add_annotations),
-        )
-        .route(
-            "/v1/annotations.parquet",
-            get(handle_annotations_parquet).head(handle_head_annotations_parquet),
-        )
-        .route("/v1/aggregate", post(handle_aggregate))
-        .route("/v1/export", post(handle_export))
-        .route("/mcp", post(handle_mcp_rpc))
-        .route("/v1/runs", get(handle_list_runs))
-        .route(
-            "/v1/runs/{run_file}",
-            get(handle_get_run_range).head(handle_head_run_range),
-        )
-        .route("/v1/duckdb/view.sql", get(handle_duckdb_view_sql))
-        .route("/v1/traces/{trace_id}", get(handle_get_trace))
-        .route("/v1/threads/{thread_id}", get(handle_get_thread))
-        .route("/v1/spans/filter", post(handle_filter))
-        .route("/v1/search", post(handle_complex_search))
-        .route("/v1/tail", get(handle_tail_sse))
-        .route("/v1/search/count-by-agent", get(handle_fts_count))
-        .route("/v1/search/spans", get(handle_fts_search_spans))
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .with_state(state)
+    let state = ServerState { engine, ingest_sem, tail_sem };
+    route_table().into_router(auth).layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES)).with_state(state)
+}
+
+/// Every HTTP route. Each needs a matching `auth::ROUTE_POLICY` entry (enforced by tests).
+pub(crate) fn route_table() -> RouteTable<ServerState> {
+    RouteTable::default()
+        .get("/", handle_ui)
+        .get("/metrics", handle_metrics)
+        .get("/v1/healthz", handle_healthz)
+        .get("/v1/readyz", handle_readyz)
+        .get("/v1/stats", handle_stats)
+        .post("/v1/traces", handle_otlp_traces)
+        .post("/v1/ingest", handle_ingest)
+        .post("/v1/compact", handle_compact)
+        .post("/v1/admin/gc", handle_admin_gc)
+        .post("/v1/admin/retention", handle_admin_retention)
+        .post("/v1/admin/delete", handle_admin_delete)
+        .get("/v1/threads", handle_list_threads)
+        .post("/v1/threads/query", handle_query_threads)
+        .post("/v1/traces/query", handle_query_traces)
+        .post("/v1/traces/diff", handle_diff_traces)
+        .get("/v1/annotations", handle_list_annotations)
+        .post("/v1/annotations", handle_add_annotations)
+        .get("/v1/annotations.parquet", handle_annotations_parquet)
+        .head("/v1/annotations.parquet", handle_head_annotations_parquet)
+        .post("/v1/aggregate", handle_aggregate)
+        .post("/v1/export", handle_export)
+        .post("/mcp", handle_mcp_rpc)
+        .get("/v1/runs", handle_list_runs)
+        .get("/v1/runs/{run_file}", handle_get_run_range)
+        .head("/v1/runs/{run_file}", handle_head_run_range)
+        .get("/v1/duckdb/view.sql", handle_duckdb_view_sql)
+        .get("/v1/traces/{trace_id}", handle_get_trace)
+        .get("/v1/threads/{thread_id}", handle_get_thread)
+        .post("/v1/spans/filter", handle_filter)
+        .post("/v1/search", handle_complex_search)
+        .get("/v1/tail", handle_tail_sse)
+        .get("/v1/search/count-by-agent", handle_fts_count)
+        .get("/v1/search/spans", handle_fts_search_spans)
 }
 
 async fn handle_ui() -> Html<&'static str> {
@@ -211,9 +181,7 @@ async fn handle_metrics(State(state): State<ServerState>) -> Response {
 
 async fn handle_admin_gc(
     State(state): State<ServerState>,
-    headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let report = state.engine.gc_and_retention().await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -239,19 +207,24 @@ async fn shutdown_signal() {
     }
 }
 
-pub async fn serve(engine: Arc<Kura>, listen_addr: &str) -> std::io::Result<()> {
+pub async fn serve(engine: Arc<Kura>, listen_addr: &str, auth_cfg: AuthConfig) -> std::io::Result<()> {
+    let prepared = Authenticator::prepare(&auth_cfg)?;
+    serve_with_prepared_auth(engine, listen_addr, prepared).await
+}
+
+pub async fn serve_with_prepared_auth(
+    engine: Arc<Kura>,
+    listen_addr: &str,
+    prepared: crate::auth::PreparedAuth,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    let is_loopback = listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
-    tracing::info!(
-        addr = %listen_addr,
-        read_only = engine.is_read_only(),
-        loopback = is_loopback,
-        "kura http server listening"
-    );
+    let is_loopback = listener.local_addr().is_ok_and(|a| crate::auth::listener_is_loopback(&a));
+    let auth = prepared.into_authenticator(is_loopback);
+    crate::auth::log_startup(&auth, listen_addr, engine.is_read_only(), is_loopback);
     let eng_for_sig = engine.clone();
     let eng_for_shutdown = engine.clone();
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
-    let srv_fut = axum::serve(listener, router_with_loopback(engine, is_loopback))
+    let srv_fut = axum::serve(listener, router_with_auth(engine, auth))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             eng_for_sig.begin_shutdown();
@@ -389,9 +362,7 @@ async fn handle_ingest(
 
 async fn handle_compact(
     State(state): State<ServerState>,
-    headers: HeaderMap,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let report = state.engine.compact_all().await.map_err(map_err)?;
     Ok(Json(report))
 }
@@ -497,10 +468,8 @@ async fn handle_complex_search(
 
 async fn handle_aggregate(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     Json(req): Json<AggregateRequest>,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let resp = state.engine.aggregate(&req).await.map_err(map_err)?;
     Ok(Json(resp))
 }
@@ -533,6 +502,7 @@ struct DuckDbViewParams {
 
 async fn handle_duckdb_view_sql(
     State(state): State<ServerState>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     Query(params): Query<DuckDbViewParams>,
 ) -> std::result::Result<Response, Response> {
@@ -549,6 +519,7 @@ async fn handle_duckdb_view_sql(
         .engine
         .duckdb_view_sql(source, &base_url, view)
         .map_err(map_err)?;
+    let sql = with_duckdb_auth(sql, source, &base_url, caller.auth_enforced);
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -567,39 +538,6 @@ fn strip_run_extension(run_file: &str) -> Option<&str> {
     } else {
         Some(id)
     }
-}
-
-fn parse_byte_range(header_val: &str, total: u64) -> std::result::Result<(u64, u64), ()> {
-    if total == 0 {
-        return Err(());
-    }
-    let spec = header_val.trim().strip_prefix("bytes=").ok_or(())?;
-    if spec.contains(',') {
-        return Err(());
-    }
-    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
-    if start_s.is_empty() {
-        let suffix: u64 = end_s.trim().parse().map_err(|_| ())?;
-        if suffix == 0 {
-            return Err(());
-        }
-        let start = total.saturating_sub(suffix);
-        return Ok((start, total - 1));
-    }
-    let start: u64 = start_s.trim().parse().map_err(|_| ())?;
-    if start >= total {
-        return Err(());
-    }
-    let end = if end_s.trim().is_empty() {
-        total - 1
-    } else {
-        let parsed: u64 = end_s.trim().parse().map_err(|_| ())?;
-        if parsed < start {
-            return Err(());
-        }
-        parsed.min(total - 1)
-    };
-    Ok((start, end))
 }
 
 fn run_common_headers(run_id: &str, content_len: u64) -> HeaderMap {
@@ -729,10 +667,8 @@ enum AnnotationPayload {
 
 async fn handle_add_annotations(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let payload: AnnotationPayload = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid annotation payload: {e}")).into_response())?;
     let inputs = match payload {
@@ -759,10 +695,8 @@ struct ListAnnotationsParams {
 
 async fn handle_list_annotations(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     Query(params): Query<ListAnnotationsParams>,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let anns = state
         .engine
         .list_annotations(
@@ -777,9 +711,7 @@ async fn handle_list_annotations(
 
 async fn handle_head_annotations_parquet(
     State(state): State<ServerState>,
-    headers: HeaderMap,
 ) -> std::result::Result<Response, Response> {
-    verify_admin_auth(&state, &headers)?;
     let (bytes, etag_id) = state
         .engine
         .cached_annotations_parquet()
@@ -793,7 +725,6 @@ async fn handle_annotations_parquet(
     State(state): State<ServerState>,
     req_headers: HeaderMap,
 ) -> std::result::Result<Response, Response> {
-    verify_admin_auth(&state, &req_headers)?;
     let (bytes, etag_id) = state
         .engine
         .cached_annotations_parquet()
@@ -847,10 +778,8 @@ async fn handle_annotations_parquet(
 
 async fn handle_admin_retention(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let req: RetentionRequest = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid retention request: {e}")).into_response())?;
     let report = state.engine.apply_retention(&req).await.map_err(map_err)?;
@@ -859,10 +788,8 @@ async fn handle_admin_retention(
 
 async fn handle_admin_delete(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    verify_admin_auth(&state, &headers)?;
     let req: DeleteRequest = serde_json::from_slice(&body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid delete request: {e}")).into_response())?;
     let report = state.engine.delete_data(&req).await.map_err(map_err)?;
@@ -871,10 +798,8 @@ async fn handle_admin_delete(
 
 async fn handle_export(
     State(state): State<ServerState>,
-    headers: HeaderMap,
     Json(req): Json<ExportRequest>,
 ) -> std::result::Result<Response, Response> {
-    verify_admin_auth(&state, &headers)?;
     let (bytes, content_type) = state.engine.export_dataset(&req).await.map_err(map_err)?;
     Ok((
         StatusCode::OK,
@@ -886,7 +811,7 @@ async fn handle_export(
 
 async fn handle_mcp_rpc(
     State(state): State<ServerState>,
-    headers: HeaderMap,
+    Extension(caller): Extension<Caller>,
     body: Bytes,
 ) -> Response {
     let req: serde_json::Value = match serde_json::from_slice(&body) {
@@ -903,8 +828,8 @@ async fn handle_mcp_rpc(
                 .into_response();
         }
     };
-    let allow_writes = verify_admin_auth(&state, &headers).is_ok();
-    match handle_rpc_value_with_auth(&state.engine, req, allow_writes).await {
+    let access = McpAccess { allow_writes: caller.role == crate::auth::Role::Admin, auth_enforced: caller.auth_enforced };
+    match handle_rpc_value_with_access(&state.engine, req, access).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -925,12 +850,10 @@ struct TailStreamState {
 
 async fn handle_tail_sse(
     State(state): State<ServerState>,
-    headers: HeaderMap,
+    Extension(grant): Extension<TokenGrant>,
     Query(params): Query<TailParams>,
 ) -> std::result::Result<Response, Response> {
-    // Require admin auth on non-loopback listeners or whenever `--admin-token` is configured
-    // BEFORE allocating one of the 64 tail slots.
-    verify_admin_auth(&state, &headers)?;
+    // The auth middleware has already checked the read token before we take one of the 64 slots.
     let permit = state.tail_sem.clone().try_acquire_owned().map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -945,58 +868,74 @@ async fn handle_tail_sse(
         pending_gap: None,
         _permit: permit,
     };
-    let event_stream = stream::unfold(init, |mut st| async move {
-        loop {
-            // Check shutdown BEFORE popping queued events so SIGTERM closes streams immediately.
-            if st.sub.is_shutting_down() {
-                return None;
-            }
-            if let Some(sp) = st.pending.pop_front() {
-                // Never emit queued events whose source run was revoked by GDPR delete mid-stream!
-                if st.sub.is_run_revoked(&sp.run_id) {
-                    let revoked_id = sp.run_id.clone();
-                    st.pending.retain(|e| e.run_id != revoked_id);
-                    let gap = TailGapEvent {
-                        reason: format!("run '{revoked_id}' was revoked during tail stream; omitted"),
-                        skipped_batches: Some(1),
-                        generation: Some(sp.generation),
-                    };
-                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+    // Two checks close the stream once its token is revoked (removed from `--tokens-file`):
+    // one before every event, and a timer for idle streams. The timer ends the stream with
+    // `take_until`, which drops the inner stream instead of cancelling `next_item` mid-poll.
+    let event_grant = grant.clone();
+    let event_stream = stream::unfold(init, move |mut st| {
+        let grant = event_grant.clone();
+        async move {
+            loop {
+                // Check shutdown BEFORE popping queued events so SIGTERM closes streams immediately.
+                if st.sub.is_shutting_down() || !grant.still_authorized() {
+                    return None;
                 }
-                let evt_id = format!("{}:{}", sp.generation, sp.run_id);
-                if let Ok(data) = serde_json::to_string(&sp) {
-                    return Some((
-                        Ok::<Event, Infallible>(Event::default().id(evt_id).event("span").data(data)),
-                        st,
-                    ));
-                }
-                continue;
-            }
-            if let Some(gap) = st.pending_gap.take() {
-                let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
-            }
-            match st.sub.next_item().await {
-                None => return None,
-                Some(TailItem::Gap(gap)) => {
-                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
-                }
-                Some(TailItem::Spans { spans, truncated }) => {
-                    st.pending.extend(spans);
-                    if truncated {
-                        st.pending_gap = Some(TailGapEvent {
-                            reason: "batch exceeded per-batch tail cap (500 spans); backfill via POST /v1/spans/filter"
-                                .into(),
+                if let Some(sp) = st.pending.pop_front() {
+                    // Never emit queued events whose source run was revoked by GDPR delete mid-stream!
+                    if st.sub.is_run_revoked(&sp.run_id) {
+                        let revoked_id = sp.run_id.clone();
+                        st.pending.retain(|e| e.run_id != revoked_id);
+                        let gap = TailGapEvent {
+                            reason: format!("run '{revoked_id}' was revoked during tail stream; omitted"),
                             skipped_batches: Some(1),
-                            generation: None,
-                        });
+                            generation: Some(sp.generation),
+                        };
+                        let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                        return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                    }
+                    let evt_id = format!("{}:{}", sp.generation, sp.run_id);
+                    if let Ok(data) = serde_json::to_string(&sp) {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().id(evt_id).event("span").data(data)),
+                            st,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(gap) = st.pending_gap.take() {
+                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                }
+                match st.sub.next_item().await {
+                    None => return None,
+                    Some(TailItem::Gap(gap)) => {
+                        let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                        return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                    }
+                    Some(TailItem::Spans { spans, truncated }) => {
+                        st.pending.extend(spans);
+                        if truncated {
+                            st.pending_gap = Some(TailGapEvent {
+                                reason: "batch exceeded per-batch tail cap (500 spans); backfill via POST /v1/spans/filter"
+                                    .into(),
+                                skipped_batches: Some(1),
+                                generation: None,
+                            });
+                        }
                     }
                 }
             }
         }
     });
+    let revoked = async move {
+        loop {
+            tokio::time::sleep(TAIL_TOKEN_RECHECK).await;
+            if !grant.still_authorized() {
+                return;
+            }
+        }
+    };
+    let event_stream = event_stream.take_until(revoked);
     let sse = Sse::new(event_stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

@@ -22,8 +22,10 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::infix::InfixArena;
 use crate::model::{AgentCount, KuraError, Result, Span};
 use crate::run::RunRef;
+use crate::sidecar_guard::{decode_sidecar_zstd, open_verified_fst};
 use crate::store::RunIo;
 
 const MAX_WINDOW_BYTES: usize = 128;
@@ -88,6 +90,8 @@ pub(crate) struct FtsIndex {
     agent_dict: Vec<String>,
     row_agents: Vec<u32>,
     row_start_ms: Vec<i64>,
+    /// Lazily built substring index over `terms` (see `infix`).
+    infix: InfixArena,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -417,8 +421,7 @@ pub(crate) fn build_fts_v3(spans: &[Span], zstd_level: i32) -> Result<BuiltFts> 
 
 /// Decode the compressed FTS v3 dictionary slice (`[0..dict_len]`) without downloading postings.
 pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
-    let raw = zstd::stream::decode_all(dict_compressed)
-        .map_err(|e| KuraError::CorruptData(format!("fts v3 dict zstd decode: {e}")))?;
+    let raw = decode_sidecar_zstd(dict_compressed, "fts v3 dict")?;
     let body = raw
         .strip_prefix(FTS_V3_MAGIC)
         .ok_or_else(|| KuraError::CorruptData("fts v3 dict missing KRFT v3 magic".into()))?;
@@ -439,8 +442,7 @@ pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
             )));
         }
     }
-    let terms = Map::new(wire.fst_bytes)
-        .map_err(|e| KuraError::CorruptData(format!("fst v3 open: {e}")))?;
+    let terms = open_verified_fst(wire.fst_bytes, "fst v3")?;
     Ok(FtsIndex {
         terms,
         field_prefixed: true,
@@ -449,13 +451,13 @@ pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
         agent_dict: wire.agent_dict,
         row_agents: wire.row_agents,
         row_start_ms: wire.row_start_ms,
+        infix: Default::default(),
     })
 }
 
 /// Decode a full legacy v1/v2 FTS blob (or a full v3 blob in unit tests).
 pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
-    let raw = zstd::stream::decode_all(compressed)
-        .map_err(|e| KuraError::CorruptData(format!("fts zstd decode: {e}")))?;
+    let raw = decode_sidecar_zstd(compressed, "fts")?;
     let (fst_bytes, postings, agent_dict, row_agents, row_start_ms) =
         if let Some(body) = raw.strip_prefix(FTS_V2_MAGIC) {
             let wire: FtsWireV2 = bincode::deserialize(body)
@@ -493,8 +495,7 @@ pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
             )));
         }
     }
-    let terms = Map::new(fst_bytes)
-        .map_err(|e| KuraError::CorruptData(format!("fst open: {e}")))?;
+    let terms = open_verified_fst(fst_bytes, "fst")?;
     Ok(FtsIndex {
         terms,
         field_prefixed: false,
@@ -503,6 +504,7 @@ pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
         agent_dict,
         row_agents,
         row_start_ms,
+        infix: Default::default(),
     })
 }
 
@@ -675,27 +677,9 @@ impl FtsIndex {
         fields: &[u8],
         needle_lower: &str,
     ) -> Result<Vec<PostingRef>> {
-        let needle_bytes = needle_lower.as_bytes();
-        let mut refs = Vec::new();
-        if self.field_prefixed {
-            for &f in fields {
-                let lo = [f];
-                let hi = [f.wrapping_add(1)];
-                let mut stream = self.terms.range().ge(&lo).lt(&hi).into_stream();
-                while let Some((term_bytes, idx)) = stream.next() {
-                    if term_bytes.len() > 1 && contains_bytes(&term_bytes[1..], needle_bytes) {
-                        refs.push(self.resolve_posting_ref(idx)?);
-                    }
-                }
-            }
-        } else {
-            let mut stream = self.terms.stream();
-            while let Some((term_bytes, idx)) = stream.next() {
-                if contains_bytes(term_bytes, needle_bytes) {
-                    refs.push(self.resolve_posting_ref(idx)?);
-                }
-            }
-        }
+        let needle = needle_lower.as_bytes();
+        let ids = self.infix.posting_ids(&self.terms, self.field_prefixed, fields, needle);
+        let refs = ids.into_iter().map(|idx| self.resolve_posting_ref(idx)).collect::<Result<Vec<_>>>()?;
         Ok(refs)
     }
 
@@ -995,14 +979,6 @@ pub(crate) async fn candidate_rows_for_fragments_async(
         acc &= next;
     }
     Ok(acc)
-}
-
-#[inline]
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]

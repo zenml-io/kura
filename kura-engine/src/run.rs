@@ -35,19 +35,14 @@ use crate::model::{
     span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
     ThreadSummary, TraceId, TraceSpan,
 };
+use crate::pagesize::{choose_page_layout, PageLayout};
+use crate::sidecar_guard::{
+    catch_decoder_panic, decode_sidecar_zstd, validate_routes, validate_thrift_compact,
+};
 use crate::store::RunIo;
 
-const MAX_ROW_GROUP_ROWS: usize = 2_048;
-const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
-/// Target uncompressed data-page size. Kept large on purpose: Zstd compresses each page
-/// independently, and agent prompts repeat long shared context (system prompts, conversation
-/// history) across spans, so big pages let it deduplicate across rows. On the Phase 1 50k dataset,
-/// 512 KiB pages made Parquet 2.8x larger (18.7 -> 52.4 MB) and 2 MiB pages ~1.5x larger.
-/// Multi-page column chunks still benefit from offset-index page skipping in `TextColumnReader`
-/// (`load_page_skip_metadata`).
-const DATA_PAGE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
-/// Rows per write mini-batch (the page-size limit is checked between mini-batches).
-const WRITE_BATCH_ROWS: usize = 1024;
+pub(crate) const MAX_ROW_GROUP_ROWS: usize = 2_048;
+pub(crate) const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
 /// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns).
@@ -198,8 +193,13 @@ pub(crate) fn encode_routes_sidecar(routes: &RoutesSidecar, zstd_level: i32) -> 
 }
 
 pub(crate) fn decode_routes_sidecar(raw_zstd: &[u8]) -> Result<(RoutesSidecar, usize)> {
-    let decompressed = zstd::stream::decode_all(raw_zstd)
-        .map_err(|e| KuraError::CorruptData(format!("routes zstd decode: {e}")))?;
+    let decoded = decode_routes_unvalidated(raw_zstd)?;
+    validate_routes(&decoded.0)?;
+    Ok(decoded)
+}
+
+fn decode_routes_unvalidated(raw_zstd: &[u8]) -> Result<(RoutesSidecar, usize)> {
+    let decompressed = decode_sidecar_zstd(raw_zstd, "routes")?;
     let est = decompressed.len() * 2;
     if let Some(body) = decompressed.strip_prefix(ROUTES_V2_MAGIC) {
         let mut routes: RoutesSidecar = bincode::deserialize(body)
@@ -527,8 +527,7 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
 }
 
 pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
-    let dec = zstd::stream::decode_all(raw_zstd)
-        .map_err(|e| KuraError::CorruptData(format!("cols zstd decode: {e}")))?;
+    let dec = decode_sidecar_zstd(raw_zstd, "cols")?;
     let cols = if let Some(body) = dec.strip_prefix(COLS_V2_MAGIC) {
         let mut c: ColsSidecar = bincode::deserialize(body)
             .map_err(|e| KuraError::CorruptData(format!("cols v2 bincode decode: {e}")))?;
@@ -752,15 +751,15 @@ fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
 }
 
 /// Encode canonical spans into a standard Parquet byte buffer (shared by `build_run` and `POST /v1/export`).
-pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32, layout: PageLayout) -> Result<Vec<u8>> {
     let schema = span_arrow_schema();
     let mut props_builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(
             ZstdLevel::try_new(zstd_level).unwrap_or_default(),
         ))
         .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
-        .set_data_page_size_limit(DATA_PAGE_SIZE_LIMIT)
-        .set_write_batch_size(WRITE_BATCH_ROWS);
+        .set_data_page_size_limit(layout.page_bytes)
+        .set_write_batch_size(layout.batch_rows);
     for wide_col in ["prompt", "completion", "tool_io_text", "attributes_json"] {
         let path = ColumnPath::new(vec![wide_col.to_string()]);
         props_builder = props_builder
@@ -832,7 +831,7 @@ pub(crate) fn build_run(
     let max_thread_id = spans.last().unwrap().thread_id.0.clone();
 
     // 1. Write Parquet with bounded row groups and tuned wide-column Zstd settings.
-    let parquet_buf = encode_spans_parquet(&spans, zstd_level)?;
+    let parquet_buf = encode_spans_parquet(&spans, zstd_level, choose_page_layout(&spans, kind, zstd_level))?;
 
     // 2. Extract exact Parquet footer + per-row-group contiguous byte ranges
     let parquet_bytes = Bytes::from(parquet_buf);
@@ -1053,12 +1052,12 @@ pub(crate) fn build_run(
 /// column chunks) + its cached footer bytes.
 /// Guarantees zero extra S3 GETs or HEADs during Parquet decoding.
 #[derive(Clone)]
-struct SingleRowGroupReader {
-    parquet_len: u64,
-    rg_offset: u64,
-    rg_bytes: Bytes,
-    footer_offset: u64,
-    footer_bytes: Bytes,
+pub(crate) struct SingleRowGroupReader {
+    pub(crate) parquet_len: u64,
+    pub(crate) rg_offset: u64,
+    pub(crate) rg_bytes: Bytes,
+    pub(crate) footer_offset: u64,
+    pub(crate) footer_bytes: Bytes,
 }
 
 impl Length for SingleRowGroupReader {
@@ -1155,12 +1154,16 @@ impl ChunkReader for PageIndexRegion {
 }
 
 /// Decode the Thrift `FileMetaData` from cached footer bytes (`metadata | len | PAR1`).
-fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaData> {
+pub(crate) fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaData> {
     if footer_bytes.len() < 8 {
         return Err(KuraError::CorruptData("parquet footer shorter than 8 bytes".into()));
     }
-    ParquetMetaDataReader::decode_metadata(&footer_bytes[..footer_bytes.len() - 8])
-        .map_err(|e| KuraError::CorruptData(format!("parquet footer decode: {e}")))
+    let thrift = &footer_bytes[..footer_bytes.len() - 8];
+    validate_thrift_compact(thrift, "parquet footer decode")?;
+    catch_decoder_panic("parquet footer decode", || {
+        ParquetMetaDataReader::decode_metadata(thrift)
+            .map_err(|e| KuraError::CorruptData(format!("parquet footer decode: {e}")))
+    })
 }
 
 /// Byte range `[start, end)` covering every column's offset index, if the file has them.
@@ -1288,26 +1291,27 @@ pub(crate) async fn load_routes(io: &RunIo, run: &RunRef) -> Result<Arc<RoutesSi
 }
 
 pub(crate) async fn load_filter(io: &RunIo, run: &RunRef) -> Result<Arc<FilterSidecar>> {
-    io.get_decoded_cached(&run.object_key, run.filter.offset, run.filter.len, |raw| {
-        let decompressed = zstd::stream::decode_all(raw)
-            .map_err(|e| KuraError::CorruptData(format!("filter zstd decode: {e}")))?;
-        let est = decompressed.len() * 2;
-        let filter: FilterSidecar = bincode::deserialize(&decompressed)
-            .map_err(|e| KuraError::CorruptData(format!("filter bincode decode: {e}")))?;
-        let dict_len = filter.name_dict.len();
-        for g in &filter.groups {
-            for row in &g.rows {
-                if (row.name_idx as usize) >= dict_len {
-                    return Err(KuraError::CorruptData(format!(
-                        "filter name_idx {} out of bounds for dict len {dict_len}",
-                        row.name_idx
-                    )));
-                }
+    io.get_decoded_cached(&run.object_key, run.filter.offset, run.filter.len, decode_filter_sidecar)
+        .await
+}
+
+pub(crate) fn decode_filter_sidecar(raw: &[u8]) -> Result<(FilterSidecar, usize)> {
+    let decompressed = decode_sidecar_zstd(raw, "filter")?;
+    let est = decompressed.len() * 2;
+    let filter: FilterSidecar = bincode::deserialize(&decompressed)
+        .map_err(|e| KuraError::CorruptData(format!("filter bincode decode: {e}")))?;
+    let dict_len = filter.name_dict.len();
+    for g in &filter.groups {
+        for row in &g.rows {
+            if (row.name_idx as usize) >= dict_len {
+                return Err(KuraError::CorruptData(format!(
+                    "filter name_idx {} out of bounds for dict len {dict_len}",
+                    row.name_idx
+                )));
             }
         }
-        Ok((filter, est))
-    })
-    .await
+    }
+    Ok((filter, est))
 }
 
 pub(crate) async fn load_fts(io: &RunIo, run: &RunRef) -> Result<Arc<FtsIndex>> {
@@ -1343,12 +1347,12 @@ pub(crate) async fn load_cols(io: &RunIo, run: &RunRef) -> Result<Option<Arc<Col
 
 /// Column indices needed by Query (a) trace load and Query (d) thread reconstruct.
 /// Skips `model`, `provider`, `tool_name`, `arrival_time_ms`, tokens, cost, and `attributes_json`.
-const QUERY_COL_INDICES: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 18, 19, 20];
+pub(crate) const QUERY_COL_INDICES: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 18, 19, 20];
 
 /// Column indices needed by the exact FTS fallback scan (`agent`, `prompt`, `completion`, `tool_io_text`).
 const FTS_FALLBACK_COL_INDICES: [usize; 4] = [5, 18, 19, 20];
 
-fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
+pub(crate) fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
     let n = batch.num_rows();
     let col_str = |idx: usize| -> &StringArray {
         batch
@@ -1421,7 +1425,7 @@ fn record_batch_to_trace_spans(batch: &RecordBatch) -> Result<Vec<TraceSpan>> {
     Ok(spans)
 }
 
-fn build_row_selection(rg: &RowGroupRange, intervals: &[(u32, u32)]) -> Option<RowSelection> {
+pub(crate) fn build_row_selection(rg: &RowGroupRange, intervals: &[(u32, u32)]) -> Option<RowSelection> {
     let rg_len = rg.row_end.saturating_sub(rg.row_start) as usize;
     let mut local: Vec<(usize, usize)> = Vec::new();
     for &(lo, hi) in intervals {
@@ -1540,7 +1544,7 @@ async fn read_row_groups_trace_spans_impl(
         let decoded = tokio::task::spawn_blocking(move || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
-                batch_out.extend(decode_row_group_trace_spans(
+                batch_out.extend(crate::par_decode::decode_row_group_trace_spans(
                     parquet_len,
                     footer_offset,
                     footer_bytes.clone(),
@@ -1554,50 +1558,6 @@ async fn read_row_groups_trace_spans_impl(
         .await
         .map_err(|e| KuraError::Internal(format!("parquet decode join: {e}")))??;
         out.extend(decoded);
-    }
-    Ok(out)
-}
-
-fn decode_row_group_trace_spans(
-    parquet_len: u64,
-    footer_offset: u64,
-    footer_bytes: Bytes,
-    rg: &RowGroupRange,
-    rg_bytes: Bytes,
-    row_intervals: &[(u32, u32)],
-) -> Result<Vec<TraceSpan>> {
-    let reader = SingleRowGroupReader {
-        parquet_len,
-        rg_offset: rg.byte_offset,
-        rg_bytes,
-        footer_offset,
-        footer_bytes,
-    };
-    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
-        .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
-    if rg.rg_index >= builder.metadata().num_row_groups() {
-        return Err(KuraError::CorruptData(format!(
-            "routes rg_index {} >= parquet num_row_groups {}",
-            rg.rg_index,
-            builder.metadata().num_row_groups()
-        )));
-    }
-    let mask = ProjectionMask::roots(builder.parquet_schema(), QUERY_COL_INDICES);
-    let mut builder = builder.with_projection(mask);
-    if let Some(sel) = build_row_selection(rg, row_intervals) {
-        builder = builder.with_row_selection(sel);
-    }
-    let batch_reader = builder
-        .with_row_groups(vec![rg.rg_index])
-        .with_batch_size(2048)
-        .build()
-        .map_err(|e| KuraError::CorruptData(format!("parquet build reader: {e}")))?;
-
-    let mut out = Vec::new();
-    for batch_res in batch_reader {
-        let batch =
-            batch_res.map_err(|e| KuraError::CorruptData(format!("parquet read batch: {e}")))?;
-        out.extend(record_batch_to_trace_spans(&batch)?);
     }
     Ok(out)
 }

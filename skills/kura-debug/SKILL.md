@@ -9,7 +9,7 @@ Investigate agent failures in Kura using a **cheap-to-deep funnel**: slice with 
 
 ## 1. Orient and pick transport
 
-Use Kura's MCP tools (`kura_stats`, `kura_aggregate`, `kura_query_traces`, `kura_query_threads`, `kura_search`, `kura_diff_traces`, `kura_get_trace`, `kura_get_thread`, `kura_annotate`, `kura_duckdb_view_sql`) when connected. Otherwise call Kura's HTTP API (`KURA_URL`, default `http://127.0.0.1:18095`), passing `-H "Authorization: Bearer $KURA_ADMIN_TOKEN"` whenever `--admin-token` is set or the server listens off loopback.
+Use Kura's MCP tools (`kura_stats`, `kura_aggregate`, `kura_query_traces`, `kura_query_threads`, `kura_search`, `kura_diff_traces`, `kura_get_trace`, `kura_get_thread`, `kura_annotate`, `kura_duckdb_view_sql`) when connected. Otherwise call Kura's HTTP API (`KURA_URL`, default `http://127.0.0.1:18095`), passing `-H "Authorization: Bearer $KURA_READ_TOKEN"` (or an admin token) whenever the server has tokens configured or listens off loopback; writing annotations needs an admin token.
 
 Call `kura_stats` (or `GET /v1/stats`) first to confirm data exists and record `total_rows`, `live_runs`, and `generation`.
 
@@ -34,6 +34,7 @@ Agent bugs frequently hide behind `ok` root spans or retry storms. Pick the narr
 - **Stuck growing-token agents or runaway spend:** `kura_query_traces` with `stuck_agent: {"min_growing_steps": 4, "require_no_final_ok": true}` or `min_total_cost_usd`.
 - **In-flight or stalled runs:** `kura_query_traces` with `open: {"idle_for_ms": 600000}`.
 - **Missing safety step:** `kura_query_traces` with `ordering: {"first": ..., "second": ..., "must_precede": false}`.
+- **Ordered behaviour (failed then retried, N identical calls in a row, a step that never happened before/after another):** `kura_query_traces` with `step_pattern` (see `references/query-cheatsheet.md`); hits return the matched `step_index` positions in `step_match`.
 - **Frustrated multi-turn sessions:** `kura_query_threads` with `min_repeated_prompts: 2` or `ended_after_error: true`.
 - **Known error text, refusal phrases, JSON attrs, or scores:** `kura_search` with `"return": "traces"` (use `"count": "bound"` when sampling large stores quickly). Remember boolean operators `AND`, `OR`, `NOT` must be uppercase.
 
@@ -41,7 +42,7 @@ Agent bugs frequently hide behind `ok` root spans or retry storms. Pick the narr
 
 ## 4. Diff first, then read full spans
 
-When you have a passing trace and a failing trace, call `kura_diff_traces` (`POST /v1/traces/diff`) before reading full payloads. It returns `first_divergence_step`, `divergence_reason`, `tools_added`, `tools_removed`, and latency/token/cost deltas without dumping megabytes of text into context.
+When you have a passing trace and a failing trace, call `kura_diff_traces` (`POST /v1/traces/diff`) with `"align": true` before reading full payloads. `alignment.first_divergence` gives the step in each run and the kind of difference (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`). It returns `first_divergence_step`, `divergence_reason`, `tools_added`, `tools_removed`, and latency/token/cost deltas without dumping megabytes of text into context.
 
 Then call `kura_get_trace` (or `kura_get_thread` if the bug spans turns) on the targeted failing ID and inspect the prompt, completion, `tool_io_text`, and `attributes_json` around the failing step. Note that MCP caps returned spans at 500 (`truncated: true`); for larger traces, stream via `GET /v1/traces/{id}?detail=true`.
 
