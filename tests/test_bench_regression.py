@@ -44,3 +44,13 @@ def test_flatten_and_render() -> None:
     assert m["storage_bytes/phase1"] == 1024 * 1024 and m["ms/phase1/top20/rare"] == 4.0
     rows = br.compare(m, {**m, "ms/bench_v2/top20/q": 20.0}, 5.0, 15.0, 2.0)
     assert "REGRESSION" in br.render(rows)
+
+
+def test_phase1_parity_catches_count_and_id_mismatches() -> None:
+    base = br.phase1_answers({"queries": [{"keyword": "rare", "matches": 94, "newest_hit_ids": ["a", "b"]}]})
+    same = br.phase1_answers({"queries": [{"keyword": "rare", "matches": 94, "newest_hit_ids": ["a", "b"]}]})
+    diff_cnt = br.phase1_answers({"queries": [{"keyword": "rare", "matches": 93, "newest_hit_ids": ["a", "b"]}]})
+    diff_ids = br.phase1_answers({"queries": [{"keyword": "rare", "matches": 94, "newest_hit_ids": ["b", "a"]}]})
+    assert br.check_phase1_parity(base, same) == []
+    assert br.check_phase1_parity(base, diff_cnt)
+    assert br.check_phase1_parity(base, diff_ids)

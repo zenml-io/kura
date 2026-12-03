@@ -19,23 +19,72 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SUBPROCESS_TIMEOUT_SECS = 600
 
 
-def run_once(bin_path: Path, dataset_dir: Path, spans: int, out_dir: Path) -> dict[str, float]:
-    """Run both benchmarks with one binary; return `{metric name: value}`."""
-    v2, p1 = out_dir / "v2.json", out_dir / "p1.json"
+def bench_env() -> dict[str, str]:
+    """Keep logging symmetric across pre- and post-#28 binaries (`kura::access=off`)."""
+    env = dict(os.environ)
+    env.setdefault("RUST_LOG", "warn,kura::access=off")
+    return env
+
+
+def run_once(
+    bin_path: Path,
+    dataset_dir: Path,
+    spans: int,
+    out_dir: Path,
+    tag: str = "run",
+) -> tuple[dict[str, float], dict[str, tuple[int, list[str]]]]:
+    """Run both benchmarks with one binary; return `(metrics, phase1_parity)`."""
+    v2, p1 = out_dir / f"v2_{tag}.json", out_dir / f"p1_{tag}.json"
+    env = bench_env()
     for cmd in (
         ["scripts/bench_complex_search.py", "--spans", str(spans), "--bin", str(bin_path), "--results", str(v2)],
         ["scripts/bench_phase1_local.py", "--dataset-dir", str(dataset_dir), "--bin", str(bin_path), "--results", str(p1)],
     ):
-        subprocess.run(["uv", "run", *cmd], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    return flatten(json.loads(v2.read_text()), json.loads(p1.read_text()))
+        res = subprocess.run(
+            ["uv", "run", *cmd],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+        if res.returncode != 0:
+            sys.stderr.write(res.stdout[-4000:])
+            sys.stderr.write(res.stderr[-4000:])
+            raise subprocess.CalledProcessError(res.returncode, res.args)
+    v2_data, p1_data = json.loads(v2.read_text()), json.loads(p1.read_text())
+    return flatten(v2_data, p1_data), phase1_answers(p1_data)
+
+
+def phase1_answers(p1: dict) -> dict[str, tuple[int, list[str]]]:
+    """Extract `{keyword: (matches, newest_hit_ids)}` so base and new binaries must agree."""
+    return {
+        str(q["keyword"]): (int(q["matches"]), list(q["newest_hit_ids"]))
+        for q in p1["queries"]
+    }
+
+
+def check_phase1_parity(
+    base: dict[str, tuple[int, list[str]]],
+    new: dict[str, tuple[int, list[str]]],
+) -> list[str]:
+    """Return human-readable mismatch descriptions (empty list means exact parity)."""
+    mismatches: list[str] = []
+    for kw in sorted(set(base) | set(new)):
+        b, n = base.get(kw), new.get(kw)
+        if b != n:
+            mismatches.append(f"phase1/{kw}: base={b!r} vs new={n!r}")
+    return mismatches
 
 
 def flatten(v2: dict, p1: dict) -> dict[str, float]:
@@ -105,24 +154,41 @@ def main() -> int:
     ap.add_argument("--latency-floor-ms", type=float, default=2.0)
     ap.add_argument("--summary", type=Path, default=None, help="Append the Markdown table to this file")
     args = ap.parse_args()
+    if args.rounds < 1:
+        ap.error("--rounds must be >= 1")
 
     runs: dict[str, list[dict[str, float]]] = {"base": [], "new": []}
+    parity: dict[str, dict[str, tuple[int, list[str]]]] = {}
+    parity_errors: list[str] = []
     bins = {"base": args.base_bin.resolve(), "new": args.new_bin.resolve()}
     with tempfile.TemporaryDirectory(prefix="kura-regress-") as tmp:
         for i in range(args.rounds):
             for side in ("base", "new"):
                 print(f"round {i + 1}/{args.rounds}: {side}", flush=True)
-                runs[side].append(run_once(bins[side], args.dataset_dir.resolve(), args.spans, Path(tmp)))
+                metrics, answers = run_once(
+                    bins[side], args.dataset_dir.resolve(), args.spans, Path(tmp), tag=f"r{i + 1}_{side}"
+                )
+                runs[side].append(metrics)
+                if side not in parity:
+                    parity[side] = answers
+                else:
+                    parity_errors.extend(check_phase1_parity(parity[side], answers))
+    parity_errors.extend(check_phase1_parity(parity["base"], parity["new"]))
 
     rows = compare(best(runs["base"]), best(runs["new"]), args.max_storage_pct, args.max_latency_pct, args.latency_floor_ms)
     table = render(rows)
     failed = [r["metric"] for r in rows if r["regressed"]]
-    verdict = f"FAILED: {len(failed)} regression(s): {', '.join(failed)}" if failed else "OK: no regression"
+    reasons: list[str] = []
+    if failed:
+        reasons.append(f"{len(failed)} regression(s): {', '.join(failed)}")
+    if parity_errors:
+        reasons.append(f"{len(parity_errors)} Phase 1 parity mismatch(es): {'; '.join(parity_errors)}")
+    verdict = f"FAILED: {' | '.join(reasons)}" if reasons else "OK: no regression"
     print(table + "\n\n" + verdict)
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as f:
             f.write(f"## Kura benchmark regression gate\n\n{table}\n\n{verdict}\n")
-    return 1 if failed else 0
+    return 1 if reasons else 0
 
 
 if __name__ == "__main__":
