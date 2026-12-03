@@ -272,11 +272,23 @@ You can choose how DuckDB reads the Parquet files via the `source` query paramet
   CREATE OR REPLACE SECRET kura_http_auth (
       TYPE http,
       EXTRA_HTTP_HEADERS MAP {'Authorization': 'Bearer <KURA_READ_TOKEN>'},
-      SCOPE 'http://127.0.0.1:18095'
+      SCOPE 'http://127.0.0.1:18095/'
   );
   ```
 
-  Kura never puts your real token in the SQL. Replace `<KURA_READ_TOKEN>` before running it, for example `curl -s -H "Authorization: Bearer $KURA_READ_TOKEN" "$KURA_URL/v1/duckdb/view.sql" | sed "s/<KURA_READ_TOKEN>/$KURA_READ_TOKEN/" | duckdb`. If you leave the placeholder in, DuckDB fails with `HTTP 401 Unauthorized`.
+  `SCOPE` ends in `/`, so DuckDB sends the header only to URLs under this server's base URL (for a proxy path such as `https://proxy.example.com/kura/`, never to `https://proxy.example.com/kura-other/`).
+
+  Kura never puts your real token in the SQL. Replace `<KURA_READ_TOKEN>` before running it. Avoid `sed "s/<KURA_READ_TOKEN>/$KURA_READ_TOKEN/"`: a token containing `/`, `&` or `\` breaks or changes the `sed` replacement, and one containing `'` ends the SQL string early. This version escapes `'` for SQL and treats every other character literally (export `KURA_READ_TOKEN` first so Python can read it):
+
+  ```bash
+  curl -s -H "Authorization: Bearer $KURA_READ_TOKEN" "$KURA_URL/v1/duckdb/view.sql" \
+    | python3 -c 'import os, sys; sql = sys.stdin.read(); tok = os.environ["KURA_READ_TOKEN"].replace(chr(39), chr(39) * 2); sys.stdout.write(sql.replace("<KURA_READ_TOKEN>", tok))' \
+    | duckdb
+  ```
+
+  If you leave the placeholder in, DuckDB fails with `HTTP 401 Unauthorized`.
+
+  **Behind a TLS-terminating reverse proxy**, Kura itself only sees plain HTTP, so by default it builds `http://<Host header>` URLs. DuckDB would then send your bearer token unencrypted. Pass the public HTTPS address explicitly: `GET /v1/duckdb/view.sql?source=http&base_url=https://kura.example.com`. The generated `read_parquet` URLs and the secret's `SCOPE` then both use `https://`.
 - `?source=local` points directly at local `.krun` paths when Kura runs with `--data-dir`.
 - `?source=s3` points directly at `s3://<bucket>/<prefix>/runs/<id>.krun` URIs when Kura runs against S3.
 

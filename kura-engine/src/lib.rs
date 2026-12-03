@@ -26,6 +26,8 @@ mod wire;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
+mod auth_runtime_tests;
+#[cfg(test)]
 mod dst;
 #[cfg(test)]
 mod dst_conform;

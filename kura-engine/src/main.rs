@@ -70,13 +70,13 @@ struct Cli {
     #[arg(long, env = "KURA_QUERY_TIMEOUT_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
     query_timeout_secs: u64,
     /// Bearer token with every permission: ingest, read, and admin routes (logged as "admin").
-    #[arg(long, env = "KURA_ADMIN_TOKEN")]
+    #[arg(long, env = "KURA_ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
     /// Bearer token that may read, search, export, tail, and use MCP read tools (logged as "read").
-    #[arg(long, env = "KURA_READ_TOKEN")]
+    #[arg(long, env = "KURA_READ_TOKEN", hide_env_values = true)]
     read_token: Option<String>,
     /// Bearer token that may only write spans: POST /v1/traces and /v1/ingest (logged as "ingest").
-    #[arg(long, env = "KURA_INGEST_TOKEN")]
+    #[arg(long, env = "KURA_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
     /// JSON file of named tokens ({"tokens": [{"name", "role", "token"}]}), re-read when it changes.
     #[arg(long, env = "KURA_TOKENS_FILE")]
@@ -88,7 +88,8 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always write logs to stderr so `--mcp-stdio` JSON-RPC output on stdout is never corrupted.
-    // The `kura::access` access log is on by default; silence it with `RUST_LOG=kura::access=off`.
+    // The `kura::access` access log is on by default; silence it with
+    // `RUST_LOG=warn,kura::access=off` (setting `RUST_LOG` replaces the whole default filter).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -137,6 +138,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_token: cli.admin_token,
     };
 
+    // Check token flags before `Kura::open`: opening writes a new fencing nonce to `CURRENT`,
+    // so a typo in `--tokens-file` must abort before it fences out a healthy writer.
+    if !cli.mcp_stdio {
+        kura_engine::auth::Authenticator::validate(&auth_cfg)?;
+    }
     let engine = Arc::new(Kura::open(cfg).await?);
     if cli.mcp_stdio {
         kura_engine::mcp::serve_stdio(engine).await?;
@@ -144,4 +150,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         kura_engine::server::serve(engine, &cli.listen, auth_cfg).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    /// `kura --help` prints `[env: NAME=value]` for env-backed flags unless the value is hidden;
+    /// a token set in the environment must never show up there.
+    #[test]
+    fn token_flags_hide_env_values_in_help() {
+        let cmd = Cli::command();
+        for id in ["admin_token", "read_token", "ingest_token"] {
+            let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
+            assert!(arg.is_hide_env_values_set(), "--{id} must set hide_env_values");
+        }
+    }
 }

@@ -100,7 +100,7 @@ Each token has exactly one role:
 | `read` | Every read route: search, trace and thread fetches, pattern queries, aggregate, export, `/v1/tail`, annotation reads, `/v1/runs`, DuckDB views, `/v1/stats`, `/metrics`, and MCP read tools. Cannot write. | Dashboards, DuckDB users, coding agents over MCP |
 | `admin` | Everything `ingest` and `read` can do, plus compaction, GC, retention, deletes, and annotation writes (`POST /v1/annotations`, MCP `kura_annotate`). | Operators, evaluation jobs that write scores |
 
-Only three routes never need a token, because none of them returns or accepts trace content: `GET /v1/healthz`, `GET /v1/readyz` (for load balancers), and `GET /` (the static UI page). The UI page's own API calls do need a token, so off loopback the UI currently only works behind something that adds the header. See [`reference.md`](reference.md#http-endpoints) for the role each route needs.
+Only three routes never need a token, because none of them returns or accepts trace content: `GET /v1/healthz`, `GET /v1/readyz` (for load balancers), and `GET /` (the static UI page). The UI page's own API calls do need a token, and the built-in UI cannot send one. So whenever tokens are enforced (off loopback, or on loopback once any token is configured) the UI's data panels get `401` unless something in front of Kura, such as a reverse proxy, adds the header. See [`reference.md`](reference.md#http-endpoints) for the role each route needs.
 
 A token with the wrong role gets `403 Forbidden`. A missing or unknown token gets `401 Unauthorized`.
 
@@ -139,13 +139,13 @@ Rules Kura checks when it loads the file:
 - `role` is `ingest`, `read`, or `admin`.
 - `token` is printable ASCII with no spaces, and no two tokens share a secret.
 
-Kura refuses to start if the file is missing or invalid. While running, Kura checks the file's modification time and size at most once per second and reloads it when either changes. To rotate a token:
+Kura refuses to start if the file is missing, invalid, or larger than 1 MiB, and it checks this before it opens storage, so a typo never fences out a running writer. While running, Kura re-reads the file at most once per second and reloads it when its contents change (it compares a hash of the bytes, not the modification time, so a same-length edit that keeps the old timestamp is still picked up). To rotate a token:
 
 1. Add the new token under a new name and save the file. Kura accepts both tokens within a second.
 2. Move your clients to the new token.
-3. Delete the old entry and save again. Kura rejects the old token within a second.
+3. Delete the old entry and save again. Kura rejects the old token within a second, and any open `/v1/tail` stream that the old token opened closes within a second too.
 
-If a reload fails (bad JSON, a duplicate name, a missing file), Kura logs an error and keeps using the last valid token set, so a half-written file never locks every client out. Write the file atomically (write a temporary file, then `mv` it into place) so Kura never reads a partial file. An empty `"tokens": []` list is valid and revokes every file token.
+If a reload fails (bad JSON, a duplicate name, a missing file), Kura logs an error once and keeps using the last valid token set, so a half-written file never locks every client out. It keeps checking every second, so fixing the file is enough to recover. Error messages give the line and column of a problem, never the values, so a secret pasted into the wrong field does not end up in the log. Write the file atomically (write a temporary file, then `mv` it into place) so Kura never reads a partial file. An empty `"tokens": []` list is valid and revokes every file token.
 
 You can use `--tokens-file` together with the flag tokens.
 

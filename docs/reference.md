@@ -101,9 +101,9 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 | Status | Meaning |
 | :--- | :--- |
 | `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, or field length violation. |
-| `401 Unauthorized` | Missing or unknown bearer token (or off loopback with no tokens configured). |
+| `401 Unauthorized` | Missing or unknown bearer token, more than one `Authorization` header, or off loopback with no tokens configured. |
 | `403 Forbidden` | Valid token whose role does not cover the route (for example an `ingest` token on `POST /v1/search`). |
-| `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica. |
+| `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica, or a method the route does not support (for example `GET /v1/search`). |
 | `409 Conflict` | Manifest CAS conflict on a non-ingest operation. |
 | `412 Precondition Failed` | `If-Match` ETag mismatch on `/v1/annotations.parquet` (retry read). |
 | `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |

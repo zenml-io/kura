@@ -14,13 +14,13 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Extension, Json, Router};
-use futures::stream;
+use futures::{stream, StreamExt as _};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message;
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable};
+use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable, TokenGrant};
 use crate::engine::{Kura, TailItem, TailSubscription};
 use crate::mcp::{handle_rpc_value_with_access, McpAccess};
 use crate::model::{
@@ -35,6 +35,8 @@ use crate::wire::{
 
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CONCURRENT_TAIL_SUBSCRIBERS: usize = 64;
+/// How often an idle `/v1/tail` stream re-checks that its token is still valid.
+const TAIL_TOKEN_RECHECK: Duration = Duration::from_secs(1);
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
@@ -206,7 +208,7 @@ async fn shutdown_signal() {
 
 pub async fn serve(engine: Arc<Kura>, listen_addr: &str, auth_cfg: AuthConfig) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
-    let is_loopback = listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let is_loopback = listener.local_addr().is_ok_and(|a| crate::auth::listener_is_loopback(&a));
     let auth = Authenticator::new(&auth_cfg, is_loopback)?;
     crate::auth::log_startup(&auth, listen_addr, engine.is_read_only(), is_loopback);
     let eng_for_sig = engine.clone();
@@ -871,6 +873,7 @@ struct TailStreamState {
 
 async fn handle_tail_sse(
     State(state): State<ServerState>,
+    Extension(grant): Extension<TokenGrant>,
     Query(params): Query<TailParams>,
 ) -> std::result::Result<Response, Response> {
     // The auth middleware has already checked the read token before we take one of the 64 slots.
@@ -888,58 +891,74 @@ async fn handle_tail_sse(
         pending_gap: None,
         _permit: permit,
     };
-    let event_stream = stream::unfold(init, |mut st| async move {
-        loop {
-            // Check shutdown BEFORE popping queued events so SIGTERM closes streams immediately.
-            if st.sub.is_shutting_down() {
-                return None;
-            }
-            if let Some(sp) = st.pending.pop_front() {
-                // Never emit queued events whose source run was revoked by GDPR delete mid-stream!
-                if st.sub.is_run_revoked(&sp.run_id) {
-                    let revoked_id = sp.run_id.clone();
-                    st.pending.retain(|e| e.run_id != revoked_id);
-                    let gap = TailGapEvent {
-                        reason: format!("run '{revoked_id}' was revoked during tail stream; omitted"),
-                        skipped_batches: Some(1),
-                        generation: Some(sp.generation),
-                    };
-                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+    // Two checks close the stream once its token is revoked (removed from `--tokens-file`):
+    // one before every event, and a timer for idle streams. The timer ends the stream with
+    // `take_until`, which drops the inner stream instead of cancelling `next_item` mid-poll.
+    let event_grant = grant.clone();
+    let event_stream = stream::unfold(init, move |mut st| {
+        let grant = event_grant.clone();
+        async move {
+            loop {
+                // Check shutdown BEFORE popping queued events so SIGTERM closes streams immediately.
+                if st.sub.is_shutting_down() || !grant.still_authorized() {
+                    return None;
                 }
-                let evt_id = format!("{}:{}", sp.generation, sp.run_id);
-                if let Ok(data) = serde_json::to_string(&sp) {
-                    return Some((
-                        Ok::<Event, Infallible>(Event::default().id(evt_id).event("span").data(data)),
-                        st,
-                    ));
-                }
-                continue;
-            }
-            if let Some(gap) = st.pending_gap.take() {
-                let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
-            }
-            match st.sub.next_item().await {
-                None => return None,
-                Some(TailItem::Gap(gap)) => {
-                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
-                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
-                }
-                Some(TailItem::Spans { spans, truncated }) => {
-                    st.pending.extend(spans);
-                    if truncated {
-                        st.pending_gap = Some(TailGapEvent {
-                            reason: "batch exceeded per-batch tail cap (500 spans); backfill via POST /v1/spans/filter"
-                                .into(),
+                if let Some(sp) = st.pending.pop_front() {
+                    // Never emit queued events whose source run was revoked by GDPR delete mid-stream!
+                    if st.sub.is_run_revoked(&sp.run_id) {
+                        let revoked_id = sp.run_id.clone();
+                        st.pending.retain(|e| e.run_id != revoked_id);
+                        let gap = TailGapEvent {
+                            reason: format!("run '{revoked_id}' was revoked during tail stream; omitted"),
                             skipped_batches: Some(1),
-                            generation: None,
-                        });
+                            generation: Some(sp.generation),
+                        };
+                        let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                        return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                    }
+                    let evt_id = format!("{}:{}", sp.generation, sp.run_id);
+                    if let Ok(data) = serde_json::to_string(&sp) {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().id(evt_id).event("span").data(data)),
+                            st,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(gap) = st.pending_gap.take() {
+                    let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                    return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                }
+                match st.sub.next_item().await {
+                    None => return None,
+                    Some(TailItem::Gap(gap)) => {
+                        let data = serde_json::to_string(&gap).unwrap_or_else(|_| "{}".into());
+                        return Some((Ok::<Event, Infallible>(Event::default().event("gap").data(data)), st));
+                    }
+                    Some(TailItem::Spans { spans, truncated }) => {
+                        st.pending.extend(spans);
+                        if truncated {
+                            st.pending_gap = Some(TailGapEvent {
+                                reason: "batch exceeded per-batch tail cap (500 spans); backfill via POST /v1/spans/filter"
+                                    .into(),
+                                skipped_batches: Some(1),
+                                generation: None,
+                            });
+                        }
                     }
                 }
             }
         }
     });
+    let revoked = async move {
+        loop {
+            tokio::time::sleep(TAIL_TOKEN_RECHECK).await;
+            if !grant.still_authorized() {
+                return;
+            }
+        }
+    };
+    let event_stream = event_stream.take_until(revoked);
     let sse = Sse::new(event_stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

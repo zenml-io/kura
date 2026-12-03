@@ -1,9 +1,10 @@
-//! Tests for role-based bearer tokens, the route-by-role matrix, the tokens file, DuckDB auth
-//! SQL, MCP roles, and the access log.
+//! Tests for role-based bearer tokens, the route-by-role matrix, HTTP edge cases (405, implicit
+//! `HEAD`, duplicate `Authorization`, listener classification), DuckDB auth SQL, and MCP roles.
+//! Tokens-file reloads, `/v1/tail` revocation and the access log live in `auth_runtime_tests`.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{header, HeaderMap, HeaderValue, Method};
@@ -11,14 +12,14 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
-use crate::auth::{route_access, AuthConfig, Authenticator, Denial, Role, ROUTE_POLICY};
+use crate::auth::{listener_is_loopback, route_access, AuthConfig, Authenticator, Denial, Role, ROUTE_POLICY};
 use crate::engine::{Config, Kura};
 
-const INGEST: &str = "ingest-secret-0001";
-const READ: &str = "read-secret-0002";
-const ADMIN: &str = "admin-secret-0003";
+pub(crate) const INGEST: &str = "ingest-secret-0001";
+pub(crate) const READ: &str = "read-secret-0002";
+pub(crate) const ADMIN: &str = "admin-secret-0003";
 
-/// One cell: `A` the request gets past auth (any status except 401/403), `U` 401, `F` 403.
+/// One cell: `A` the request is allowed and returns the row's success status, `U` 401, `F` 403.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cell {
     A,
@@ -27,46 +28,47 @@ enum Cell {
 }
 use Cell::{A, F, U};
 
-/// Expected result per route for callers with: no token, ingest token, read token, admin token.
-/// This is the spec the router is checked against; `every_router_route_is_classified` fails if
-/// the router gains a route that has no row here (or in `auth::ROUTE_POLICY`).
-const MATRIX: &[(&str, &str, [Cell; 4])] = &[
-    ("GET", "/", [A, A, A, A]),
-    ("GET", "/v1/healthz", [A, A, A, A]),
-    ("GET", "/v1/readyz", [A, A, A, A]),
-    ("GET", "/metrics", [U, F, A, A]),
-    ("GET", "/v1/stats", [U, F, A, A]),
-    ("POST", "/v1/traces", [U, A, F, A]),
-    ("POST", "/v1/ingest", [U, A, F, A]),
-    ("POST", "/v1/compact", [U, F, F, A]),
-    ("POST", "/v1/admin/gc", [U, F, F, A]),
-    ("POST", "/v1/admin/retention", [U, F, F, A]),
-    ("POST", "/v1/admin/delete", [U, F, F, A]),
-    ("GET", "/v1/threads", [U, F, A, A]),
-    ("POST", "/v1/threads/query", [U, F, A, A]),
-    ("POST", "/v1/traces/query", [U, F, A, A]),
-    ("POST", "/v1/traces/diff", [U, F, A, A]),
-    ("GET", "/v1/annotations", [U, F, A, A]),
-    ("POST", "/v1/annotations", [U, F, F, A]),
-    ("GET", "/v1/annotations.parquet", [U, F, A, A]),
-    ("HEAD", "/v1/annotations.parquet", [U, F, A, A]),
-    ("POST", "/v1/aggregate", [U, F, A, A]),
-    ("POST", "/v1/export", [U, F, A, A]),
-    ("POST", "/mcp", [U, F, A, A]),
-    ("GET", "/v1/runs", [U, F, A, A]),
-    ("GET", "/v1/runs/{run_file}", [U, F, A, A]),
-    ("HEAD", "/v1/runs/{run_file}", [U, F, A, A]),
-    ("GET", "/v1/duckdb/view.sql", [U, F, A, A]),
-    ("GET", "/v1/traces/{trace_id}", [U, F, A, A]),
-    ("GET", "/v1/threads/{thread_id}", [U, F, A, A]),
-    ("POST", "/v1/spans/filter", [U, F, A, A]),
-    ("POST", "/v1/search", [U, F, A, A]),
-    ("GET", "/v1/tail", [U, F, A, A]),
-    ("GET", "/v1/search/count-by-agent", [U, F, A, A]),
-    ("GET", "/v1/search/spans", [U, F, A, A]),
+/// Expected result per route for callers with: no token, ingest token, read token, admin token,
+/// plus the exact status an allowed call returns against the seeded fixture (see
+/// [`matrix_body`]). `every_router_route_is_classified` fails if the router gains a route that
+/// has no row here (or in `auth::ROUTE_POLICY`).
+const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
+    ("GET", "/", 200, [A, A, A, A]),
+    ("GET", "/v1/healthz", 200, [A, A, A, A]),
+    ("GET", "/v1/readyz", 200, [A, A, A, A]),
+    ("GET", "/metrics", 200, [U, F, A, A]),
+    ("GET", "/v1/stats", 200, [U, F, A, A]),
+    ("POST", "/v1/traces", 200, [U, A, F, A]),
+    ("POST", "/v1/ingest", 200, [U, A, F, A]),
+    ("POST", "/v1/compact", 200, [U, F, F, A]),
+    ("POST", "/v1/admin/gc", 200, [U, F, F, A]),
+    ("POST", "/v1/admin/retention", 200, [U, F, F, A]),
+    ("POST", "/v1/admin/delete", 200, [U, F, F, A]),
+    ("GET", "/v1/threads", 200, [U, F, A, A]),
+    ("POST", "/v1/threads/query", 200, [U, F, A, A]),
+    ("POST", "/v1/traces/query", 200, [U, F, A, A]),
+    ("POST", "/v1/traces/diff", 200, [U, F, A, A]),
+    ("GET", "/v1/annotations", 200, [U, F, A, A]),
+    ("POST", "/v1/annotations", 200, [U, F, F, A]),
+    ("GET", "/v1/annotations.parquet", 200, [U, F, A, A]),
+    ("HEAD", "/v1/annotations.parquet", 200, [U, F, A, A]),
+    ("POST", "/v1/aggregate", 200, [U, F, A, A]),
+    ("POST", "/v1/export", 200, [U, F, A, A]),
+    ("POST", "/mcp", 200, [U, F, A, A]),
+    ("GET", "/v1/runs", 200, [U, F, A, A]),
+    ("GET", "/v1/runs/{run_file}", 200, [U, F, A, A]),
+    ("HEAD", "/v1/runs/{run_file}", 200, [U, F, A, A]),
+    ("GET", "/v1/duckdb/view.sql", 200, [U, F, A, A]),
+    ("GET", "/v1/traces/{trace_id}", 200, [U, F, A, A]),
+    ("GET", "/v1/threads/{thread_id}", 200, [U, F, A, A]),
+    ("POST", "/v1/spans/filter", 200, [U, F, A, A]),
+    ("POST", "/v1/search", 200, [U, F, A, A]),
+    ("GET", "/v1/tail", 200, [U, F, A, A]),
+    ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A]),
+    ("GET", "/v1/search/spans", 200, [U, F, A, A]),
 ];
 
-fn cli_tokens() -> AuthConfig {
+pub(crate) fn cli_tokens() -> AuthConfig {
     AuthConfig {
         admin_token: Some(ADMIN.into()),
         read_token: Some(READ.into()),
@@ -75,12 +77,12 @@ fn cli_tokens() -> AuthConfig {
     }
 }
 
-fn write_tokens_file(path: &std::path::Path, body: &Value) {
+pub(crate) fn write_tokens_file(path: &std::path::Path, body: &Value) {
     let mut f = std::fs::File::create(path).unwrap();
     f.write_all(body.to_string().as_bytes()).unwrap();
 }
 
-fn file_tokens(dir: &tempfile::TempDir) -> AuthConfig {
+pub(crate) fn file_tokens(dir: &tempfile::TempDir) -> AuthConfig {
     let path = dir.path().join("tokens.json");
     write_tokens_file(
         &path,
@@ -93,42 +95,36 @@ fn file_tokens(dir: &tempfile::TempDir) -> AuthConfig {
     AuthConfig { tokens_file: Some(path), ..AuthConfig::default() }
 }
 
-fn bearer(token: &str) -> HeaderMap {
+pub(crate) fn bearer(token: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
     h
 }
 
-async fn engine() -> Arc<Kura> {
+pub(crate) async fn engine() -> Arc<Kura> {
     let mut cfg = Config::default();
     cfg.auto_compact_wal_runs = 0;
     Arc::new(Kura::open_in_memory(cfg).await.unwrap())
 }
 
-async fn spawn(engine: Arc<Kura>, auth: Arc<Authenticator>) -> (SocketAddr, JoinHandle<()>) {
+pub(crate) async fn spawn(engine: Arc<Kura>, auth: Arc<Authenticator>) -> (SocketAddr, JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = crate::server::router_with_auth(engine, auth);
     (addr, tokio::spawn(async move { let _ = axum::serve(listener, app).await; }))
 }
 
-async fn stop(engine: Arc<Kura>, srv: JoinHandle<()>) {
+pub(crate) async fn stop(engine: Arc<Kura>, srv: JoinHandle<()>) {
     srv.abort();
     engine.begin_shutdown();
     engine.shutdown().await;
 }
 
-/// Send one HTTP/1.1 request. Returns the status and, when `full` is set, the raw response
-/// (headers + body); otherwise stops after the headers so SSE streams never block the test.
-async fn send(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<&str>, full: bool) -> (u16, String) {
+/// Write a raw HTTP/1.1 request and read the reply. With `full` unset, stop after the headers so
+/// SSE streams never block the test.
+pub(crate) async fn send_raw(addr: SocketAddr, request: &str, full: bool) -> (u16, String) {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    let body = body.unwrap_or("");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -146,32 +142,104 @@ async fn send(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, b
     (status, text)
 }
 
-fn concrete_path(route: &str) -> String {
-    route
-        .replace("{trace_id}", "01JEZ0000000000000000000AA")
-        .replace("{thread_id}", "th-matrix")
-        .replace("{run_file}", "no-such-run.parquet")
+/// Send one request with an optional bearer token and JSON body.
+pub(crate) async fn send(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<&str>, full: bool) -> (u16, String) {
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let body = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    send_raw(addr, &req, full).await
 }
 
-fn check(cell: Cell, status: u16, ctx: &str) {
+/// One JSON span (`/v1/ingest` format) with the given ids, timestamped now so retention keeps it.
+pub(crate) fn span_json(trace_id: &str, thread_id: &str, agent: &str) -> Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    json!({
+        "trace_id": trace_id, "span_id": ulid::Ulid::new().to_string(), "thread_id": thread_id,
+        "agent": agent, "name": "llm.chat", "start_time_ms": now, "end_time_ms": now + 100,
+    })
+}
+
+/// Data the matrix requests point at, so allowed calls return `200` instead of `404`.
+struct Fixture {
+    trace_id: String,
+    thread_id: &'static str,
+}
+
+async fn seed(addr: SocketAddr) -> Fixture {
+    let fx = Fixture { trace_id: ulid::Ulid::new().to_string(), thread_id: "th-matrix" };
+    let batch = json!({"spans": [span_json(&fx.trace_id, fx.thread_id, "matrixbot")]});
+    let (status, resp) = send(addr, "POST", "/v1/ingest", Some(ADMIN), Some(&batch.to_string()), true).await;
+    assert_eq!(status, 200, "seed ingest: {resp}");
+    fx
+}
+
+/// File name of a live run. Looked up per request because `/v1/compact` replaces runs.
+async fn live_run_file(addr: SocketAddr) -> String {
+    let (status, resp) = send(addr, "GET", "/v1/runs", Some(ADMIN), None, true).await;
+    assert_eq!(status, 200, "{resp}");
+    let body = resp.split_once("\r\n\r\n").unwrap().1;
+    let runs: Value = serde_json::from_str(body).unwrap();
+    format!("{}.parquet", runs["runs"][0]["id"].as_str().expect("at least one live run"))
+}
+
+/// A request body that the route accepts with `200`.
+fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
+    if method != "POST" {
+        return None;
+    }
+    let t = &fx.trace_id;
+    let body = match route {
+        "/v1/traces" => json!({"resourceSpans": []}),
+        "/v1/ingest" => json!({"spans": [span_json(&ulid::Ulid::new().to_string(), fx.thread_id, "matrixbot")]}),
+        "/v1/admin/retention" => json!({"retention_days": 36500}),
+        "/v1/admin/delete" => json!({"trace_id": ulid::Ulid::new().to_string()}),
+        "/v1/traces/diff" => json!({"trace_a": t, "trace_b": t}),
+        "/v1/annotations" => json!({"trace_id": t, "key": "matrix", "label": "ok"}),
+        "/v1/export" => json!({"trace_ids": [t]}),
+        "/mcp" => json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        "/v1/spans/filter" => json!({"agent": "matrixbot", "status": "ok", "window_start_ms": 0, "window_end_ms": i64::MAX, "top_k": 10}),
+        "/v1/search" => json!({"q": "agent:matrixbot"}),
+        _ => json!({}),
+    };
+    Some(body.to_string())
+}
+
+async fn matrix_path(addr: SocketAddr, route: &str, fx: &Fixture) -> String {
+    let mut path = route.replace("{trace_id}", &fx.trace_id).replace("{thread_id}", fx.thread_id);
+    if path.contains("{run_file}") {
+        path = path.replace("{run_file}", &live_run_file(addr).await);
+    }
+    match route {
+        "/v1/search/count-by-agent" | "/v1/search/spans" => format!("{path}?q=agent:matrixbot"),
+        _ => path,
+    }
+}
+
+fn check(cell: Cell, ok: u16, status: u16, ctx: &str) {
     match cell {
-        A => assert!(status != 401 && status != 403 && status != 0, "{ctx}: expected to pass auth, got {status}"),
+        A => assert_eq!(status, ok, "{ctx}: expected the allowed status"),
         U => assert_eq!(status, 401, "{ctx}"),
         F => assert_eq!(status, 403, "{ctx}"),
     }
 }
 
 async fn run_matrix(addr: SocketAddr, mode: &str) {
-    for (method, route, cells) in MATRIX {
-        let path = concrete_path(route);
-        let body = (*method == "POST").then_some("{}");
+    let fx = seed(addr).await;
+    for (method, route, ok, cells) in MATRIX {
         for (cell, token) in cells.iter().zip([None, Some(INGEST), Some(READ), Some(ADMIN)]) {
-            let (status, _) = send(addr, method, &path, token, body, false).await;
-            check(*cell, status, &format!("{mode}: {method} {route} token={token:?}"));
+            let path = matrix_path(addr, route, &fx).await;
+            let body = matrix_body(method, route, &fx);
+            let (status, resp) = send(addr, method, &path, token, body.as_deref(), false).await;
+            check(*cell, *ok, status, &format!("{mode}: {method} {path} token={token:?}\n{resp}"));
         }
         // An unknown token never gets past a protected route.
-        let (status, _) = send(addr, method, &path, Some("not-a-real-token"), body, false).await;
-        check(if cells[0] == A { A } else { U }, status, &format!("{mode}: {method} {route} bad token"));
+        let path = matrix_path(addr, route, &fx).await;
+        let body = matrix_body(method, route, &fx);
+        let (status, _) = send(addr, method, &path, Some("not-a-real-token"), body.as_deref(), false).await;
+        check(if cells[0] == A { A } else { U }, *ok, status, &format!("{mode}: {method} {route} bad token"));
     }
 }
 
@@ -185,11 +253,11 @@ fn every_router_route_is_classified() {
         let m = Method::from_bytes(method.as_bytes()).unwrap();
         assert!(route_access(&m, path).is_some(), "{method} {path} has no entry in auth::ROUTE_POLICY");
         assert!(
-            MATRIX.iter().any(|(mm, pp, _)| mm == method && pp == path),
+            MATRIX.iter().any(|(mm, pp, _, _)| mm == method && pp == path),
             "{method} {path} has no row in the auth_tests MATRIX"
         );
     }
-    for (method, path, _) in MATRIX.iter() {
+    for (method, path, _, _) in MATRIX.iter() {
         assert!(inventory.iter().any(|(m, p)| m == method && p == path), "MATRIX row {method} {path} is not a router route");
     }
     for (method, path, _) in ROUTE_POLICY {
@@ -217,20 +285,93 @@ async fn route_by_role_matrix_with_tokens_file_off_loopback() {
 #[tokio::test]
 async fn off_loopback_without_tokens_fails_closed_and_loopback_stays_open() {
     let eng = engine().await;
-    let (off, off_srv) = spawn(eng.clone(), Authenticator::new(&AuthConfig::default(), false).unwrap()).await;
-    for (method, route, cells) in MATRIX {
-        let body = (*method == "POST").then_some("{}");
-        let (status, _) = send(off, method, &concrete_path(route), Some(ADMIN), body, false).await;
-        check(if cells[0] == A { A } else { U }, status, &format!("off-loopback no tokens: {method} {route}"));
-    }
     let (lo, lo_srv) = spawn(eng.clone(), Authenticator::new(&AuthConfig::default(), true).unwrap()).await;
-    for (method, route, _) in MATRIX {
-        let body = (*method == "POST").then_some("{}");
-        let (status, _) = send(lo, method, &concrete_path(route), None, body, false).await;
-        check(A, status, &format!("loopback no tokens: {method} {route}"));
+    let fx = seed(lo).await;
+    let (off, off_srv) = spawn(eng.clone(), Authenticator::new(&AuthConfig::default(), false).unwrap()).await;
+    for (method, route, ok, cells) in MATRIX {
+        let path = matrix_path(lo, route, &fx).await;
+        let body = matrix_body(method, route, &fx);
+        let (status, _) = send(off, method, &path, Some(ADMIN), body.as_deref(), false).await;
+        check(if cells[0] == A { A } else { U }, *ok, status, &format!("off-loopback no tokens: {method} {route}"));
+    }
+    for (method, route, ok, _) in MATRIX {
+        let path = matrix_path(lo, route, &fx).await;
+        let body = matrix_body(method, route, &fx);
+        let (status, resp) = send(lo, method, &path, None, body.as_deref(), false).await;
+        check(A, *ok, status, &format!("loopback no tokens: {method} {route}\n{resp}"));
     }
     off_srv.abort();
     stop(eng, lo_srv).await;
+}
+
+#[tokio::test]
+async fn listener_loopback_classification_uses_the_bound_address() {
+    for (addr, want) in [
+        ("127.0.0.1:9", true),
+        ("127.0.0.2:9", true),
+        ("[::1]:9", true),
+        ("[::ffff:127.0.0.1]:9", true),
+        ("0.0.0.0:9", false),
+        ("[::]:9", false),
+        ("192.168.1.10:9", false),
+        ("10.0.0.1:9", false),
+    ] {
+        assert_eq!(listener_is_loopback(&addr.parse().unwrap()), want, "{addr}");
+    }
+    // A real listener on every interface is not loopback, so the server enforces tokens.
+    for (bind, want) in [("127.0.0.1:0", true), ("0.0.0.0:0", false)] {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+        let is_loopback = listener_is_loopback(&listener.local_addr().unwrap());
+        assert_eq!(is_loopback, want, "{bind}");
+        let auth = Authenticator::new(&AuthConfig::default(), is_loopback).unwrap();
+        assert_eq!(auth.enforcing(), !want, "{bind}: enforcement");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_methods_get_405_and_head_follows_get() {
+    let eng = engine().await;
+    let (addr, srv) = spawn(eng.clone(), Authenticator::new(&cli_tokens(), false).unwrap()).await;
+    for (method, path) in [("GET", "/v1/search"), ("POST", "/v1/stats"), ("DELETE", "/v1/annotations"), ("PUT", "/mcp")] {
+        for token in [None, Some(READ), Some(ADMIN)] {
+            let (status, resp) = send(addr, method, path, token, None, true).await;
+            assert_eq!(status, 405, "{method} {path} token={token:?}: {resp}");
+        }
+    }
+    assert_eq!(send(addr, "GET", "/v1/no-such-route", Some(ADMIN), None, true).await.0, 404);
+    // axum answers HEAD on a GET route with the GET handler; the policy treats it as that GET.
+    assert_eq!(send(addr, "HEAD", "/v1/stats", Some(READ), None, false).await.0, 200);
+    assert_eq!(send(addr, "HEAD", "/v1/stats", Some(INGEST), None, false).await.0, 403);
+    assert_eq!(send(addr, "HEAD", "/v1/stats", None, None, false).await.0, 401);
+    assert_eq!(send(addr, "HEAD", "/v1/healthz", None, None, false).await.0, 200);
+    stop(eng, srv).await;
+
+    // The middleware backstop gives the same answer if axum ever lets such a request through.
+    let resp = crate::auth::method_not_allowed("/v1/stats").unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers()[header::ALLOW], "GET,HEAD");
+    assert!(crate::auth::method_not_allowed("/v1/never-registered").is_none());
+}
+
+#[tokio::test]
+async fn duplicate_authorization_headers_are_rejected() {
+    let mut two = bearer(READ);
+    two.append(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {ADMIN}")).unwrap());
+    let auth = Authenticator::new(&cli_tokens(), true).unwrap();
+    assert_eq!(auth.identify(&two).unwrap_err(), Denial::DuplicateAuthorization);
+    assert!(crate::auth::bearer_token(&two).is_none());
+
+    let eng = engine().await;
+    let (addr, srv) = spawn(eng.clone(), auth).await;
+    for (first, second) in [(READ, READ), (READ, ADMIN), ("bogus", ADMIN)] {
+        let req = format!(
+            "GET /v1/stats HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {first}\r\nAuthorization: Bearer {second}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, resp) = send_raw(addr, &req, true).await;
+        assert_eq!(status, 401, "{resp}");
+        assert!(resp.contains("exactly one Authorization header"), "{resp}");
+    }
+    stop(eng, srv).await;
 }
 
 #[test]
@@ -262,10 +403,12 @@ fn identify_rules_and_denials() {
 fn invalid_token_configs_are_rejected_at_startup() {
     let empty = AuthConfig { read_token: Some(String::new()), ..AuthConfig::default() };
     assert!(Authenticator::new(&empty, true).is_err());
+    assert!(Authenticator::validate(&empty).is_err(), "main checks this before opening the engine");
     let spaced = AuthConfig { read_token: Some("has space".into()), ..AuthConfig::default() };
     assert!(Authenticator::new(&spaced, true).is_err());
     let same = AuthConfig { read_token: Some(READ.into()), admin_token: Some(READ.into()), ..AuthConfig::default() };
     assert!(Authenticator::new(&same, true).is_err(), "one secret cannot hold two roles");
+    assert!(Authenticator::validate(&cli_tokens()).is_ok());
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.json");
@@ -283,36 +426,38 @@ fn invalid_token_configs_are_rejected_at_startup() {
         write_tokens_file(&path, &bad);
         let cfg = AuthConfig { read_token: Some(READ.into()), tokens_file: Some(path.clone()), ..AuthConfig::default() };
         assert!(Authenticator::new(&cfg, true).is_err(), "should reject {bad}");
+        assert!(Authenticator::validate(&cfg).is_err(), "validate should reject {bad}");
     }
     let missing = AuthConfig { tokens_file: Some(dir.path().join("absent.json")), ..AuthConfig::default() };
     assert!(Authenticator::new(&missing, true).is_err());
+    assert!(Authenticator::validate(&missing).is_err());
 }
 
 #[test]
-fn tokens_file_reloads_on_change_and_keeps_last_good_set_on_errors() {
+fn tokens_file_errors_never_echo_values() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tokens.json");
-    write_tokens_file(&path, &json!({"tokens": [{"name": "old-reader", "role": "read", "token": "old-token-1"}]}));
+    let path = dir.path().join("t.json");
+    let leaky = [
+        // A secret pasted into `role` (serde would quote it as an unknown variant).
+        r#"{"tokens": [{"name": "a", "role": "LEAKED-SECRET-1", "token": "x1"}]}"#,
+        // A secret pasted into `name` with characters names may not contain.
+        r#"{"tokens": [{"name": "LEAKED SECRET 2", "role": "read", "token": "x1"}]}"#,
+        // A secret used as an unknown field name.
+        r#"{"tokens": [{"name": "a", "role": "read", "token": "x1", "LEAKED-SECRET-3": 1}]}"#,
+        // Syntax error right after a secret value.
+        r#"{"tokens": [{"name": "a", "role": "read", "token": "LEAKED-SECRET-4" "#,
+    ];
+    for body in leaky {
+        std::fs::write(&path, body).unwrap();
+        let cfg = AuthConfig { tokens_file: Some(path.clone()), ..AuthConfig::default() };
+        let msg = Authenticator::new(&cfg, true).err().expect("must be rejected").to_string();
+        assert!(!msg.contains("LEAKED"), "error echoed a value: {msg}");
+        assert!(msg.contains("line") || msg.contains("tokens[0].name"), "error should say where: {msg}");
+    }
+    std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
     let cfg = AuthConfig { tokens_file: Some(path.clone()), ..AuthConfig::default() };
-    let auth = Authenticator::with_check_interval(&cfg, false, Duration::ZERO).unwrap();
-    assert_eq!(&*auth.identify(&bearer("old-token-1")).unwrap().name, "old-reader");
-
-    // Rotate: add the new token (different length, so the fingerprint changes) and drop the old.
-    write_tokens_file(&path, &json!({"tokens": [{"name": "new-reader", "role": "read", "token": "new-token-22"}]}));
-    assert_eq!(&*auth.identify(&bearer("new-token-22")).unwrap().name, "new-reader");
-    assert_eq!(auth.identify(&bearer("old-token-1")).unwrap_err(), Denial::InvalidToken);
-
-    // A half-written file is rejected; the last valid set keeps working.
-    std::fs::write(&path, b"{\"tokens\": [ {\"name\": ").unwrap();
-    assert_eq!(&*auth.identify(&bearer("new-token-22")).unwrap().name, "new-reader");
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(&*auth.identify(&bearer("new-token-22")).unwrap().name, "new-reader");
-
-    // An empty token list is valid and revokes everything (still enforcing, never open).
-    write_tokens_file(&path, &json!({"tokens": []}));
-    assert_eq!(auth.identify(&bearer("new-token-22")).unwrap_err(), Denial::InvalidToken);
-    assert_eq!(auth.identify(&HeaderMap::new()).unwrap_err(), Denial::MissingToken);
-    assert!(auth.token_names().is_empty());
+    let msg = Authenticator::new(&cfg, true).err().expect("oversized file").to_string();
+    assert!(msg.contains("larger than"), "{msg}");
 }
 
 #[tokio::test]
@@ -323,8 +468,12 @@ async fn duckdb_http_sql_carries_auth_placeholder_only_when_enforced() {
     assert_eq!(status, 200, "{resp}");
     assert!(resp.contains("CREATE OR REPLACE SECRET kura_http_auth"), "{resp}");
     assert!(resp.contains("'Authorization': 'Bearer <KURA_READ_TOKEN>'"), "{resp}");
-    assert!(resp.contains(&format!("SCOPE 'http://{addr}'")), "{resp}");
+    assert!(resp.contains(&format!("SCOPE 'http://{addr}/'")), "{resp}");
     assert!(!resp.contains(READ), "never echo the caller's real token");
+    // A sub-path proxy keeps the trailing `/`, so `/kura/` never prefix-matches `/kura-other/`.
+    let proxied = "/v1/duckdb/view.sql?source=http&base_url=https://proxy.example.com/kura";
+    let (_, resp) = send(addr, "GET", proxied, Some(READ), None, true).await;
+    assert!(resp.contains("SCOPE 'https://proxy.example.com/kura/'"), "{resp}");
     let (_, local) = send(addr, "GET", "/v1/duckdb/view.sql?source=local", Some(READ), None, true).await;
     assert!(!local.contains("CREATE OR REPLACE SECRET"));
     let mcp = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kura_duckdb_view_sql", "arguments": {"source": "http"}}});
@@ -371,99 +520,19 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
     stop(eng, srv).await;
 }
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn access_lines(raw: &str) -> Vec<Value> {
-    raw.lines()
-        .filter_map(|l| l.split_once("kura::access: ").map(|(_, j)| serde_json::from_str(j).unwrap()))
-        .collect()
-}
-
-/// Runs on the current-thread runtime so the scoped tracing subscriber sees server tasks.
 #[tokio::test]
-async fn access_log_records_who_and_what_but_never_payload_text() {
-    let cap = Capture::default();
-    let writer = cap.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let _guard = tracing::subscriber::set_default(sub);
-
-    let dir = tempfile::tempdir().unwrap();
+async fn mcp_json_rpc_batch_arrays_are_rejected_without_running_any_call() {
     let eng = engine().await;
-    let (addr, srv) = spawn(eng.clone(), Authenticator::new(&file_tokens(&dir), false).unwrap()).await;
-    let tid = ulid::Ulid::new().to_string();
-    let batch = json!({"spans": [{
-        "trace_id": tid, "span_id": ulid::Ulid::new().to_string(), "thread_id": "th-audit",
-        "agent": "auditbot", "name": "llm.chat", "start_time_ms": 1_000, "end_time_ms": 1_100,
-        "prompt": "PAYLOAD-PROMPT-SENTINEL", "completion": "PAYLOAD-COMPLETION-SENTINEL",
-        "tool_io_text": "PAYLOAD-TOOL-SENTINEL", "attributes_json": "{\"secret\":\"PAYLOAD-ATTR-SENTINEL\"}"
-    }]});
-    assert_eq!(send(addr, "POST", "/v1/ingest", Some(INGEST), Some(&batch.to_string()), true).await.0, 200);
-    let (status, trace) = send(addr, "GET", &format!("/v1/traces/{tid}?detail=true"), Some(READ), None, true).await;
-    assert_eq!(status, 200);
-    assert!(trace.contains("PAYLOAD-PROMPT-SENTINEL"), "the response itself does carry the payload");
-    send(addr, "GET", "/v1/threads/th-audit?detail=true", Some(READ), None, true).await;
-    let (status, _) = send(addr, "POST", "/v1/search", Some(READ), Some(r#"{"q":"agent:auditbot"}"#), true).await;
-    assert_eq!(status, 200);
-    send(addr, "POST", "/v1/export", Some(READ), Some(&json!({"trace_ids": [tid]}).to_string()), true).await;
-    let mcp = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kura_get_trace", "arguments": {"trace_id": tid}}});
-    let (_, mcp_resp) = send(addr, "POST", "/mcp", Some(READ), Some(&mcp.to_string()), true).await;
-    assert!(mcp_resp.contains("PAYLOAD-COMPLETION-SENTINEL"));
-    let ann = json!({"trace_id": tid, "key": "triage", "comment": "PAYLOAD-COMMENT-SENTINEL"});
-    assert_eq!(send(addr, "POST", "/v1/annotations", Some(ADMIN), Some(&ann.to_string()), true).await.0, 200);
-    assert_eq!(send(addr, "POST", "/v1/search", Some(INGEST), Some(r#"{"q":"x"}"#), true).await.0, 403);
+    let (addr, srv) = spawn(eng.clone(), Authenticator::new(&cli_tokens(), true).unwrap()).await;
+    let annotate = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kura_annotate", "arguments": {"thread_id": "th-batch", "key": "batch", "label": "x"}}});
+    let batch = json!([annotate, {"jsonrpc": "2.0", "id": 2, "method": "ping"}]).to_string();
+    for token in [READ, ADMIN] {
+        let (status, resp) = send(addr, "POST", "/mcp", Some(token), Some(&batch), true).await;
+        assert_eq!(status, 200, "{resp}");
+        assert!(resp.contains("-32600"), "batch must get Invalid Request: {resp}");
+        assert!(!resp.contains("isError"), "no tool may run from a batch: {resp}");
+    }
+    let (_, listed) = send(addr, "GET", "/v1/annotations?thread_id=th-batch", Some(READ), None, true).await;
+    assert!(!listed.contains("\"key\":\"batch\""), "a batched annotate must not be written: {listed}");
     stop(eng, srv).await;
-
-    let raw = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    assert!(!raw.contains("PAYLOAD-"), "access log leaked payload text:\n{raw}");
-    let lines = access_lines(&raw);
-    let find = |route: &str, method: &str| {
-        lines.iter().find(|l| l["route"] == route && l["method"] == method).unwrap_or_else(|| panic!("no line for {method} {route}:\n{raw}"))
-    };
-    let ingest = find("/v1/ingest", "POST");
-    assert_eq!((ingest["token"].as_str(), ingest["role"].as_str(), ingest["status"].as_u64()), (Some("otel-collector"), Some("ingest"), Some(200)));
-    let get = find("/v1/traces/{trace_id}", "GET");
-    assert_eq!(get["token"], "dashboards");
-    assert_eq!(get["trace_ids"], json!([tid]));
-    assert!(get["ts"].as_str().is_some_and(|t| t.ends_with('Z')));
-    assert_eq!(find("/v1/threads/{thread_id}", "GET")["thread_id"], "th-audit");
-    let search = lines.iter().find(|l| l["route"] == "/v1/search" && l["outcome"] == "allowed").unwrap();
-    assert_eq!(search["query"], "agent:auditbot");
-    assert_eq!(find("/v1/export", "POST")["trace_ids"], json!([tid]));
-    let mcp_line = find("/mcp", "POST");
-    assert_eq!((mcp_line["mcp_tool"].as_str(), mcp_line["trace_ids"].clone()), (Some("kura_get_trace"), json!([tid])));
-    assert_eq!(find("/v1/annotations", "POST")["token"], "ops");
-    let denied = lines.iter().find(|l| l["outcome"] == "denied").unwrap();
-    assert_eq!((denied["status"].as_u64(), denied["token"].as_str()), (Some(403), Some("otel-collector")));
-}
-
-#[tokio::test]
-async fn loopback_without_tokens_logs_unauthenticated_caller_name() {
-    let cap = Capture::default();
-    let writer = cap.clone();
-    let sub = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
-    let _guard = tracing::subscriber::set_default(sub);
-    let eng = engine().await;
-    let (addr, srv) = spawn(eng.clone(), Authenticator::new(&AuthConfig::default(), true).unwrap()).await;
-    send(addr, "GET", "/v1/threads", None, None, true).await;
-    send(addr, "GET", "/v1/healthz", None, None, true).await;
-    stop(eng, srv).await;
-    let raw = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    let lines = access_lines(&raw);
-    assert_eq!(lines.len(), 1, "public probes are not access-logged:\n{raw}");
-    assert_eq!(lines[0]["token"], crate::auth::LOOPBACK_CALLER_NAME);
 }

@@ -10,9 +10,11 @@
 //! enforcement on, every route except the public probes needs a valid token whose role covers
 //! the route; with no tokens configured off loopback that means every such route returns `401`.
 
+use std::io::Read as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::extract::{MatchedPath, Request, State};
@@ -30,6 +32,8 @@ use crate::access_log;
 pub const LOOPBACK_CALLER_NAME: &str = "loopback-unauthenticated";
 /// How often (at most) a request checks whether `--tokens-file` changed on disk.
 const TOKENS_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// A tokens file larger than this is refused (it holds a few names and secrets, not data).
+const MAX_TOKENS_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TOKEN_NAME_LEN: usize = 64;
 
 /// What a token is allowed to do. `Admin` covers every other role.
@@ -172,19 +176,37 @@ fn validate_secret(name: &str, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+/// Check a tokens-file entry name. An invalid name is reported by its position, never echoed,
+/// in case a secret was pasted into the `name` field by mistake.
+fn validate_name(name: &str, index: usize) -> Result<(), String> {
     let ok_chars = name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
     if name.is_empty() || name.len() > MAX_TOKEN_NAME_LEN || !ok_chars {
         return Err(format!(
-            "token name '{name}' must be 1-{MAX_TOKEN_NAME_LEN} characters of [A-Za-z0-9._-]"
+            "tokens[{index}].name must be 1-{MAX_TOKEN_NAME_LEN} characters of [A-Za-z0-9._-]"
         ));
     }
     if name == LOOPBACK_CALLER_NAME {
         return Err(format!("token name '{name}' is reserved"));
     }
     Ok(())
+}
+
+/// Describe a JSON error by position and kind only. `serde_json`'s own messages quote the
+/// offending value (`unknown variant `...``), which could print a secret pasted into the wrong
+/// field to the server log.
+fn json_error_summary(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let reason = match e.classify() {
+        Category::Io => "read error",
+        Category::Syntax => "malformed JSON",
+        Category::Eof => "unexpected end of file",
+        Category::Data => {
+            "wrong shape: expected {\"tokens\": [{\"name\", \"role\", \"token\"}]} with role one of ingest, read, admin and no other fields"
+        }
+    };
+    format!("invalid tokens file at line {} column {}: {reason}", e.line(), e.column())
 }
 
 fn entry(name: &str, role: Role, token: &str) -> TokenEntry {
@@ -210,12 +232,11 @@ fn cli_entries(cfg: &AuthConfig) -> Result<Vec<TokenEntry>, String> {
 
 /// Parse a tokens file body. `cli` is passed so file names and secrets cannot collide with the
 /// CLI tokens (the access log would otherwise be ambiguous).
-fn parse_tokens_file(body: &str, cli: &[TokenEntry]) -> Result<Vec<TokenEntry>, String> {
-    let doc: TokensFileDoc =
-        serde_json::from_str(body).map_err(|e| format!("invalid tokens file JSON: {e}"))?;
+fn parse_tokens_file(body: &[u8], cli: &[TokenEntry]) -> Result<Vec<TokenEntry>, String> {
+    let doc: TokensFileDoc = serde_json::from_slice(body).map_err(|e| json_error_summary(&e))?;
     let mut out = Vec::with_capacity(doc.tokens.len());
-    for t in &doc.tokens {
-        validate_name(&t.name)?;
+    for (i, t) in doc.tokens.iter().enumerate() {
+        validate_name(&t.name, i)?;
         validate_secret(&t.name, &t.token)?;
         out.push(entry(&t.name, t.role, &t.token));
     }
@@ -242,16 +263,32 @@ fn reject_duplicates(entries: &[TokenEntry]) -> Result<(), String> {
     Ok(())
 }
 
-type Fingerprint = Option<(SystemTime, u64)>;
+/// Read the whole tokens file, refusing anything over [`MAX_TOKENS_FILE_BYTES`].
+fn read_tokens_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_TOKENS_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TOKENS_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("tokens file is larger than {MAX_TOKENS_FILE_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
 
-fn fingerprint(path: &Path) -> Fingerprint {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+/// Why the last reload attempt failed, so a file that stays broken is logged once rather than
+/// on every check.
+#[derive(PartialEq)]
+enum ReloadFailure {
+    Io(std::io::ErrorKind),
+    Parse(blake3::Hash),
 }
 
 struct FileWatch {
-    last_check: Option<Instant>,
-    fingerprint: Fingerprint,
+    last_check: Instant,
+    /// Hash of the exact bytes the current token set was built from.
+    loaded_hash: blake3::Hash,
+    last_failure: Option<ReloadFailure>,
 }
 
 struct TokensFile {
@@ -275,6 +312,8 @@ pub enum Denial {
     /// Off loopback with no tokens configured at all: nothing can authenticate.
     NoTokensConfigured,
     MissingToken,
+    /// More than one `Authorization` header: refused rather than guessing which one counts.
+    DuplicateAuthorization,
     InvalidToken,
     Forbidden { name: Arc<str>, role: Role, needed: Role },
 }
@@ -298,6 +337,7 @@ impl Denial {
         match self {
             Denial::NoTokensConfigured => "bearer token required: this server listens off loopback and no tokens are configured (set --read-token, --ingest-token, --admin-token or --tokens-file)".into(),
             Denial::MissingToken => "missing bearer token (send Authorization: Bearer <token>)".into(),
+            Denial::DuplicateAuthorization => "send exactly one Authorization header".into(),
             Denial::InvalidToken => "invalid bearer token".into(),
             Denial::Forbidden { name, role, needed } => format!(
                 "token '{name}' has role '{}' but this route needs '{}' (or 'admin')",
@@ -320,11 +360,23 @@ impl IntoResponse for Denial {
 }
 
 /// Extract the token from `Authorization: Bearer <token>` (scheme is case-insensitive).
+/// Returns `None` when the header is missing, malformed, or sent more than once.
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let raw = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = raw.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// True when a listener bound to `addr` only accepts local connections. `0.0.0.0` / `::`
+/// (every interface) is not loopback, so a server bound there enforces tokens.
+pub fn listener_is_loopback(addr: &SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
 }
 
 /// Checks bearer tokens against the configured CLI tokens and the (re-readable) tokens file.
@@ -333,38 +385,77 @@ pub struct Authenticator {
     cli: Vec<TokenEntry>,
     file: Option<TokensFile>,
     check_interval: Duration,
+    /// Test hook: when set, every access-log line is also appended here.
+    access_sink: Option<access_log::AccessSink>,
 }
 
 impl Authenticator {
     /// Build an authenticator. Fails (so the server refuses to start) on an invalid CLI token
     /// or a missing/invalid tokens file.
     pub fn new(cfg: &AuthConfig, is_loopback: bool) -> std::io::Result<Arc<Self>> {
-        Self::with_check_interval(cfg, is_loopback, TOKENS_FILE_CHECK_INTERVAL)
+        Self::build(cfg, is_loopback, TOKENS_FILE_CHECK_INTERVAL, None)
     }
 
+    /// Check the token flags and tokens file without starting anything. `main` calls this
+    /// before opening the engine, because opening the engine writes a new fencing nonce to
+    /// `CURRENT`: a typo in a token flag must abort before it fences out a healthy writer.
+    pub fn validate(cfg: &AuthConfig) -> std::io::Result<()> {
+        Self::new(cfg, true).map(drop)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_check_interval(
         cfg: &AuthConfig,
         is_loopback: bool,
         check_interval: Duration,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::build(cfg, is_loopback, check_interval, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_access_sink(
+        cfg: &AuthConfig,
+        is_loopback: bool,
+        check_interval: Duration,
+        sink: access_log::AccessSink,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::build(cfg, is_loopback, check_interval, Some(sink))
+    }
+
+    fn build(
+        cfg: &AuthConfig,
+        is_loopback: bool,
+        check_interval: Duration,
+        access_sink: Option<access_log::AccessSink>,
     ) -> std::io::Result<Arc<Self>> {
         let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
         let cli = cli_entries(cfg).map_err(invalid)?;
         let file = match &cfg.tokens_file {
             None => None,
             Some(path) => {
-                let body = std::fs::read_to_string(path).map_err(|e| {
+                // Build the initial set and its hash from the same bytes, so a write that lands
+                // between "read" and "remember what we read" can never be missed.
+                let bytes = read_tokens_file(path).map_err(|e| {
                     invalid(format!("cannot read tokens file {}: {e}", path.display()))
                 })?;
-                let entries = parse_tokens_file(&body, &cli)
+                let entries = parse_tokens_file(&bytes, &cli)
                     .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
                 Some(TokensFile {
                     path: path.clone(),
                     current: ArcSwap::from_pointee(entries),
-                    watch: Mutex::new(FileWatch { last_check: Some(Instant::now()), fingerprint: fingerprint(path) }),
+                    watch: Mutex::new(FileWatch {
+                        last_check: Instant::now(),
+                        loaded_hash: blake3::hash(&bytes),
+                        last_failure: None,
+                    }),
                 })
             }
         };
-        Ok(Arc::new(Self { is_loopback, cli, file, check_interval }))
+        Ok(Arc::new(Self { is_loopback, cli, file, check_interval, access_sink }))
+    }
+
+    pub(crate) fn access_sink(&self) -> Option<&access_log::AccessSink> {
+        self.access_sink.as_ref()
     }
 
     /// True when requests to non-public routes need a valid token.
@@ -379,35 +470,72 @@ impl Authenticator {
         self.cli.iter().chain(file.iter()).map(|e| (e.name.to_string(), e.role)).collect()
     }
 
-    /// Re-read the tokens file if it changed since the last check (at most once per interval).
+    /// Re-read the tokens file (at most once per `check_interval`) and swap in the new token
+    /// set when its bytes changed. The file is compared by content hash, not by mtime and size,
+    /// so a same-length rotation that keeps the old mtime is still picked up.
+    ///
     /// On a read or parse error Kura keeps the last valid token set and logs an error, so a
-    /// half-written file never locks every client out or opens the server.
+    /// half-written file never locks every client out or opens the server. The error is logged
+    /// once per distinct failure; the next check retries, so fixing the file always recovers.
     fn maybe_reload(&self) {
         let Some(file) = &self.file else { return };
         let Ok(mut watch) = file.watch.try_lock() else { return };
-        if watch.last_check.is_some_and(|t| t.elapsed() < self.check_interval) {
+        if watch.last_check.elapsed() < self.check_interval {
             return;
         }
-        watch.last_check = Some(Instant::now());
-        let fp = fingerprint(&file.path);
-        if fp == watch.fingerprint {
+        watch.last_check = Instant::now();
+        let bytes = match read_tokens_file(&file.path) {
+            Ok(b) => b,
+            Err(e) => {
+                let failure = ReloadFailure::Io(e.kind());
+                if watch.last_failure.as_ref() != Some(&failure) {
+                    tracing::error!(path = %file.path.display(), error = %e, "cannot read tokens file; keeping the previous token set");
+                    watch.last_failure = Some(failure);
+                }
+                return;
+            }
+        };
+        let hash = blake3::hash(&bytes);
+        if hash == watch.loaded_hash {
+            watch.last_failure = None;
             return;
         }
-        watch.fingerprint = fp;
-        let parsed = std::fs::read_to_string(&file.path)
-            .map_err(|e| format!("cannot read tokens file: {e}"))
-            .and_then(|body| parse_tokens_file(&body, &self.cli));
-        match parsed {
+        if watch.last_failure == Some(ReloadFailure::Parse(hash)) {
+            return;
+        }
+        match parse_tokens_file(&bytes, &self.cli) {
             Ok(entries) => {
                 tracing::info!(path = %file.path.display(), tokens = entries.len(), "reloaded tokens file");
                 file.current.store(Arc::new(entries));
+                watch.loaded_hash = hash;
+                watch.last_failure = None;
             }
-            Err(e) => tracing::error!(
-                path = %file.path.display(),
-                error = %e,
-                "tokens file change rejected; keeping the previous token set"
-            ),
+            Err(e) => {
+                tracing::error!(
+                    path = %file.path.display(),
+                    error = %e,
+                    "tokens file change rejected; keeping the previous token set"
+                );
+                watch.last_failure = Some(ReloadFailure::Parse(hash));
+            }
         }
+    }
+
+    /// True when the token with this digest is still configured and still covers `needed`.
+    /// Long-lived responses (the `/v1/tail` stream) call this so a token removed from the
+    /// tokens file stops receiving data, not just new requests.
+    fn digest_still_authorized(&self, digest: Option<&blake3::Hash>, needed: Role) -> bool {
+        if !self.enforcing() {
+            return true;
+        }
+        let Some(digest) = digest else { return false };
+        self.maybe_reload();
+        let file = self.file.as_ref().map(|f| f.current.load_full()).unwrap_or_default();
+        let mut ok = false;
+        for e in self.cli.iter().chain(file.iter()) {
+            ok |= e.digest == *digest && e.role.covers(needed);
+        }
+        ok
     }
 
     /// Identify the caller from request headers.
@@ -419,6 +547,9 @@ impl Authenticator {
         let file = self.file.as_ref().map(|f| f.current.load_full()).unwrap_or_default();
         if self.cli.is_empty() && file.is_empty() && self.file.is_none() {
             return Err(Denial::NoTokensConfigured);
+        }
+        if headers.get_all(header::AUTHORIZATION).iter().nth(1).is_some() {
+            return Err(Denial::DuplicateAuthorization);
         }
         let candidate = bearer_token(headers).ok_or(Denial::MissingToken)?;
         let found = find_token(self.cli.iter().chain(file.iter()), candidate).ok_or(Denial::InvalidToken)?;
@@ -454,32 +585,73 @@ fn find_token<'a>(
     found
 }
 
+/// Lets a long-lived handler re-check, mid-response, that the token that opened it is still
+/// valid. The middleware inserts one into every request to a protected route. It holds the
+/// token's hash, never the token itself.
+#[derive(Clone)]
+pub struct TokenGrant {
+    auth: Arc<Authenticator>,
+    digest: Option<blake3::Hash>,
+    needed: Role,
+}
+
+impl TokenGrant {
+    /// True while the token is still configured with a role that covers the route.
+    pub fn still_authorized(&self) -> bool {
+        self.auth.digest_still_authorized(self.digest.as_ref(), self.needed)
+    }
+}
+
+/// `405` for a known route called with a method it does not support. axum's own method
+/// fallback normally answers these before the middleware runs; this is the backstop, so such
+/// requests never reach the "unclassified route" error path.
+pub(crate) fn method_not_allowed(route: &str) -> Option<Response> {
+    let mut methods: Vec<&str> =
+        ROUTE_POLICY.iter().filter(|(_, pr, _)| *pr == route).map(|(m, _, _)| *m).collect();
+    if methods.is_empty() {
+        return None;
+    }
+    if methods.contains(&"GET") && !methods.contains(&"HEAD") {
+        methods.push("HEAD");
+    }
+    let allow = HeaderValue::from_str(&methods.join(",")).ok()?;
+    Some((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)]).into_response())
+}
+
 /// Axum middleware applied with `route_layer`: classifies the matched route, checks the token,
-/// inserts [`Caller`] into the request, and writes one access-log line for non-public routes.
+/// inserts [`Caller`] and [`TokenGrant`] into the request, and writes one access-log line for
+/// non-public routes.
 async fn enforce(State(auth): State<Arc<Authenticator>>, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_owned()).unwrap_or_default();
     let Some(access) = route_access(&method, &route) else {
+        if let Some(resp) = method_not_allowed(&route) {
+            return resp;
+        }
         tracing::error!(%method, %route, "route has no access classification in auth::ROUTE_POLICY; denying");
         return (StatusCode::FORBIDDEN, "route has no access classification").into_response();
     };
     let Some(needed) = access.required_role() else {
         return next.run(req).await;
     };
+    let sink = auth.access_sink().cloned();
     let caller = match auth.authorize(req.headers(), needed) {
         Ok(c) => c,
         Err(denial) => {
-            access_log::emit_denied(&method, &route, &denial);
+            access_log::emit_denied(sink.as_ref(), &method, &route, &denial);
             return denial.into_response();
         }
     };
+    let digest = bearer_token(req.headers()).map(|t| blake3::hash(t.as_bytes()));
+    let grant = TokenGrant { auth, digest, needed };
     let (mut req, details) = match access_log::collect_details(req, &route, needed).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     req.extensions_mut().insert(caller.clone());
+    req.extensions_mut().insert(grant);
     let resp = next.run(req).await;
-    access_log::emit_allowed(&caller, &method, &route, resp.status(), details);
+    access_log::emit_allowed(sink.as_ref(), &caller, &method, &route, resp.status(), details);
     resp
 }
 
@@ -535,7 +707,9 @@ pub fn with_duckdb_auth(sql: String, source: &str, base_url: &str, auth_enforced
     if !auth_enforced || source != "http" {
         return sql;
     }
-    let scope = base_url.trim_end_matches('/').replace('\'', "''");
+    // The trailing `/` stops a prefix match leaking the header to a sibling path: SCOPE
+    // `https://proxy/kura/` matches `https://proxy/kura/v1/...` but not `https://proxy/kura-other/`.
+    let scope = format!("{}/", base_url.trim_end_matches('/')).replace('\'', "''");
     format!(
         "-- This Kura server requires a bearer token. Replace {DUCKDB_TOKEN_PLACEHOLDER} with a read or\n\
          -- admin token before running. SCOPE sends the header to this server only.\n\
