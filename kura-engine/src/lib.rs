@@ -23,6 +23,7 @@ pub mod mcp;
 mod metrics;
 mod model;
 mod pagesize;
+mod par_decode;
 mod query;
 mod run;
 mod search;

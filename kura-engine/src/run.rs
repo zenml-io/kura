@@ -1544,7 +1544,7 @@ async fn read_row_groups_trace_spans_impl(
         let decoded = tokio::task::spawn_blocking(move || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
-                batch_out.extend(decode_row_group_trace_spans(
+                batch_out.extend(crate::par_decode::decode_row_group_trace_spans(
                     parquet_len,
                     footer_offset,
                     footer_bytes.clone(),
@@ -1558,50 +1558,6 @@ async fn read_row_groups_trace_spans_impl(
         .await
         .map_err(|e| KuraError::Internal(format!("parquet decode join: {e}")))??;
         out.extend(decoded);
-    }
-    Ok(out)
-}
-
-fn decode_row_group_trace_spans(
-    parquet_len: u64,
-    footer_offset: u64,
-    footer_bytes: Bytes,
-    rg: &RowGroupRange,
-    rg_bytes: Bytes,
-    row_intervals: &[(u32, u32)],
-) -> Result<Vec<TraceSpan>> {
-    let reader = SingleRowGroupReader {
-        parquet_len,
-        rg_offset: rg.byte_offset,
-        rg_bytes,
-        footer_offset,
-        footer_bytes,
-    };
-    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
-        .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
-    if rg.rg_index >= builder.metadata().num_row_groups() {
-        return Err(KuraError::CorruptData(format!(
-            "routes rg_index {} >= parquet num_row_groups {}",
-            rg.rg_index,
-            builder.metadata().num_row_groups()
-        )));
-    }
-    let mask = ProjectionMask::roots(builder.parquet_schema(), QUERY_COL_INDICES);
-    let mut builder = builder.with_projection(mask);
-    if let Some(sel) = build_row_selection(rg, row_intervals) {
-        builder = builder.with_row_selection(sel);
-    }
-    let batch_reader = builder
-        .with_row_groups(vec![rg.rg_index])
-        .with_batch_size(2048)
-        .build()
-        .map_err(|e| KuraError::CorruptData(format!("parquet build reader: {e}")))?;
-
-    let mut out = Vec::new();
-    for batch_res in batch_reader {
-        let batch =
-            batch_res.map_err(|e| KuraError::CorruptData(format!("parquet read batch: {e}")))?;
-        out.extend(record_batch_to_trace_spans(&batch)?);
     }
     Ok(out)
 }
