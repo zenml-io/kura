@@ -14,6 +14,9 @@ The same sessions are then loaded into three separate local `kura --data-dir` st
 
 * ``full``  - what OTel GenAI instrumentation sends today: one span per LLM call whose `prompt`
               is the whole history as JSON, plus one span per tool call.
+* ``full+split`` - exactly the same input as ``full``, sent to a Kura started with
+              ``--split-items``: the server stores each message once per session and rebuilds
+              prompts on read. This is the engine feature; the layouts below are client-side.
 * ``delta`` - same spans, but each LLM span's `prompt` holds only the items that were not in the
               previous call's input (cannot represent compaction or edits exactly).
 * ``items`` - each distinct item is one span, stored once per session; each LLM call is a small
@@ -37,6 +40,7 @@ import hashlib
 import json
 import random
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -54,7 +58,7 @@ BASE_MS = 1_780_000_000_000
 CONTEXT_CAP = 400_000  # bytes of history before the agent compacts it into a summary
 NEEDLE_ERR = "provideroverloadederror"  # rare error string in some tool results
 MAX_BATCH_BYTES = 24 * 1024 * 1024
-LAYOUTS = ("full", "delta", "items", "items-global")
+LAYOUTS = ("full", "full+split", "delta", "items", "items-global")
 
 
 def item_hash(item: dict[str, Any]) -> str:
@@ -186,12 +190,22 @@ def med(fn: Any, n: int = 5) -> tuple[float, Any]:
     return statistics.median(times), res
 
 
+def start_kura(bin_path: Path, data_dir: Path, port: int, log: Path, split: bool) -> subprocess.Popen[bytes]:
+    args = [str(bin_path), "--data-dir", str(data_dir), "--listen", f"127.0.0.1:{port}", "--auto-compact-wal-runs", "0"]
+    with log.open("ab") as log_file:
+        proc = subprocess.Popen(args + (["--split-items"] if split else []), stdout=subprocess.DEVNULL, stderr=log_file)
+    b2.wait_ready(port, proc, log)
+    return proc
+
+
 def run_layout(layout: str, sessions: list[dict[str, Any]], bin_path: Path, queries: list[tuple[str, str]], big_thread: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"kura-traj-{layout}-") as tmp:
         data_dir, log = Path(tmp) / "data", Path(tmp) / "kura.log"
         port = br.free_port()
         base = f"http://127.0.0.1:{port}"
-        proc = br.start_kura(bin_path, data_dir, port, log)
+        split = layout.endswith("+split")
+        payload_layout = layout.removesuffix("+split")
+        proc = start_kura(bin_path, data_dir, port, log, split)
         try:
             sent = n_spans = batch_no = seq = 0
             batch: list[dict[str, Any]] = []
@@ -206,7 +220,7 @@ def run_layout(layout: str, sessions: list[dict[str, Any]], bin_path: Path, quer
 
             global_seen: set[str] = set()
             for num, sess in enumerate(sessions):
-                spans = to_spans(layout, sess, num, seq, global_seen)
+                spans = to_spans(payload_layout, sess, num, seq, global_seen)
                 seq += len(spans) + 1
                 for s in spans:
                     raw = payload_bytes(s)
@@ -218,6 +232,7 @@ def run_layout(layout: str, sessions: list[dict[str, Any]], bin_path: Path, quer
                     n_spans += 1
             flush()
             ingest_s = time.perf_counter() - t0
+            wal_bytes = b2.http_json(f"{base}/v1/stats")["total_object_bytes"]
             t0 = time.perf_counter()
             br.post_json(f"{base}/v1/compact", timeout=1800.0)
             compact_s = time.perf_counter() - t0
@@ -225,7 +240,7 @@ def run_layout(layout: str, sessions: list[dict[str, Any]], bin_path: Path, quer
             stored = stats["total_object_bytes"]  # live runs only (retired WAL runs await GC on disk)
             proc.terminate()
             proc.wait(timeout=30)
-            proc = br.start_kura(bin_path, data_dir, port, log)
+            proc = start_kura(bin_path, data_dir, port, log, split)
             res: dict[str, Any] = {"layout": layout, "spans": n_spans, "sent_bytes": sent, "stored_bytes": stored, "parquet_bytes": stats["parquet_bytes"], "fts_bytes": stats["fts_bytes"], "ingest_s": round(ingest_s, 1), "compact_s": round(compact_s, 1), "queries": []}
             for label, q in queries:
                 cold_t = time.perf_counter()
@@ -246,6 +261,7 @@ def run_layout(layout: str, sessions: list[dict[str, Any]], bin_path: Path, quer
                     return len(r.read())
 
             th_ms, th_bytes = med(thread, 3)
+            res["wal_bytes_before_compaction"] = wal_bytes
             res["thread_load"] = {"thread_id": big_thread, "ms": round(th_ms, 1), "response_bytes": th_bytes}
             return res
         finally:
@@ -305,7 +321,7 @@ def main() -> int:
         r = run_layout(layout, sessions, args.bin, queries, big["thread_id"])
         out["layouts"].append(r)
         print(f"\n[{layout}] spans={r['spans']} sent={r['sent_bytes'] / 1e6:.1f} MB stored={r['stored_bytes'] / 1e6:.2f} MB "
-              f"(parquet {r['parquet_bytes'] / 1e6:.2f} + search index {r['fts_bytes'] / 1e6:.2f}; x{r['stored_bytes'] / zstd_floor:.2f} of floor) ingest={r['ingest_s']}s compact={r['compact_s']}s")
+              f"(parquet {r['parquet_bytes'] / 1e6:.2f} + search index {r['fts_bytes'] / 1e6:.2f}; x{r['stored_bytes'] / zstd_floor:.2f} of floor) wal={r['wal_bytes_before_compaction'] / 1e6:.1f} MB ingest={r['ingest_s']}s compact={r['compact_s']}s")
         for q in r["queries"]:
             print(f"  {q['label']:<58} matches={q['matches']:>6} first={q['first_count_ms']:>8.2f}ms count={q['count_ms']:>7.2f}ms top20={q['top20_ms']:>8.2f}ms top20_bytes={q['top20_response_bytes']:>10}")
         print(f"  load longest session: {r['thread_load']['ms']} ms, {r['thread_load']['response_bytes'] / 1e6:.2f} MB returned")

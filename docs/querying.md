@@ -281,6 +281,14 @@ List recent threads without reading Parquet payloads:
 curl -s "http://127.0.0.1:18095/v1/threads?limit=25&agent=code-reviewer"
 ```
 
+### Resent chat history (`--split-items`)
+
+With `--split-items`, Kura stores each chat message once per thread and rebuilds prompts when you
+fetch a trace or thread, so these two endpoints return what you sent. Search returns a message
+once, as a `span_type: kura.item` row; search for that row's `span_id` to list the calls that
+were given it (`prompt:<span_id> AND span_type:llm`). Details, measurements and current limits:
+[`TRAJECTORY_DEDUP.md`](TRAJECTORY_DEDUP.md).
+
 ## Watch live spans with SSE tailing
 
 Subscribe to `GET /v1/tail` with any `POST /v1/search` query expression to stream matching spans as they commit:

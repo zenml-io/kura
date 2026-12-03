@@ -20,6 +20,7 @@ pub mod fuzz_api;
 mod hits;
 mod http_util;
 mod index;
+pub mod items;
 mod infix;
 mod local_store;
 pub mod mcp;
@@ -66,6 +67,8 @@ mod dst_workloads;
 mod fuzz_tests;
 #[cfg(test)]
 mod gdpr_delete_tests;
+#[cfg(test)]
+mod items_tests;
 #[cfg(test)]
 mod grace_timer_tests;
 #[cfg(test)]

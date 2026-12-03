@@ -32,6 +32,9 @@ struct Cli {
     disk_cache_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 2048)]
     disk_cache_mb: u64,
+    /// Store each chat message once: split JSON message-array prompts into item rows at ingest.
+    #[arg(long, env = "KURA_SPLIT_ITEMS")]
+    split_items: bool,
     #[arg(long, default_value_t = 3)]
     wal_zstd_level: i32,
     #[arg(long, default_value_t = 6)]
@@ -119,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cache_max_bytes: cli.cache_mb * 1024 * 1024,
         disk_cache_dir: cli.disk_cache_dir,
         disk_cache_max_bytes: cli.disk_cache_mb * 1024 * 1024,
+        split_items: cli.split_items,
         wal_zstd_level: cli.wal_zstd_level,
         compact_zstd_level: cli.compact_zstd_level,
         compact_batch_max_rows: cli.compact_batch_max_rows,

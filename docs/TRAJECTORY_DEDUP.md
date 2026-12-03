@@ -1,7 +1,9 @@
 # Resent chat history: what it costs Kura today, and what to do about it
 
-Status: **measurement and options. Nothing here changes the engine.** A native format would be
-an on-disk change and needs its own design doc first.
+Status: the first step has shipped as an opt-in flag, `--split-items` (see
+[What `--split-items` does today](#what---split-items-does-today)). It needs no on-disk format
+change. Global (cross-session) dedup and a native item table are still open; a native format
+would be an on-disk change and needs its own design doc first.
 
 ## The problem in one paragraph
 
@@ -48,6 +50,68 @@ deterministic for the seed. Times are from one run on a shared machine: indicati
 | Exact count latency (warm) | 0.7–0.9 ms | 0.8 ms | 0.7–0.8 ms | 0.8–0.9 ms |
 | Count + newest 20 hits | 34–99 ms | 50–89 ms | 20–27 ms | 5–9 ms |
 | Load the longest session | 298 ms, 77.9 MB | 90 ms, 16.6 MB | 49 ms, 6.6 MB | 7 ms, 1.75 MB (incomplete, see below) |
+
+## What `--split-items` does today
+
+Start Kura with `--split-items` (or `KURA_SPLIT_ITEMS=true`) and send exactly what you send now.
+When a span's `prompt` is a JSON array of message objects (the OTel `gen_ai.input.messages`
+shape), Kura:
+
+1. stores each message once per thread as an **item row** (`span_type: kura.item`, `name` = the
+   message's role). Its `span_id` is a hash of the message text, so a message resent by a later
+   call is the same row, and the existing repeated-span handling keeps one copy;
+2. replaces the span's `prompt` with the ordered list of item ids;
+3. on `GET /v1/traces/{id}` and `GET /v1/threads/{id}` (and the MCP tools built on them), hides
+   item rows and rebuilds every prompt, so readers see the same JSON array they sent. Each
+   message is byte-for-byte identical; only whitespace between messages is not kept.
+
+Same benchmark, same plain input as `full`, measured on the build in this PR:
+
+| | `full` | `full` + `--split-items` | `items` (client reshaped, ideal per session) |
+| --- | ---: | ---: | ---: |
+| Bytes sent to Kura | 1,775 MB | 1,775 MB | 189 MB |
+| **Stored** | **210.3 MB** | **102.7 MB** | 69.2 MB |
+| of which Parquet | 98.0 MB | 58.5 MB | 42.7 MB |
+| of which search index | 112.0 MB | 43.1 MB | 25.9 MB |
+| Stored before compaction (WAL) | 336.5 MB | 180.7 MB | 99.5 MB |
+| Ingest + compaction time | 150 s | 64 s | 31 s |
+| Matches for one user message (truth: 1) | 10 | 1 | 1 |
+| Matches for an ordinary word (truth: about 112 items) | 3,294 | 930 | 458 |
+| Count + newest 20 hits | 34–93 ms | 18–34 ms | 21–22 ms |
+
+Half the storage and less than half the ingest work, with no client change. The remaining gap
+to `items` is tool output and assistant replies, which are still stored twice: once on their own
+span and once as a message in the next call's history (the ordinary-word count of 930 shows the
+same thing).
+
+How to use it in search:
+
+- A text search now returns the message once, as an item row. `prompt:`, `completion:` and
+  `tool:` scopes follow the message's role (`user`/`system`, `assistant`, `tool`).
+- To list the calls that were given a message, search for the item's `span_id`:
+  `prompt:<item span_id> AND span_type:llm`.
+- To leave items out of a query, add `NOT span_type:kura.item`.
+
+Known limits of this first step (it is opt-in for these reasons):
+
+- **Counts include item rows.** `/v1/aggregate`, thread summaries, thread-level pattern queries
+  and `spans_accepted` in ingest receipts count item rows unless you filter them out. Each
+  thread also gets one extra synthetic trace that holds its items.
+- **Deleting one trace does not delete the thread's shared messages.** Delete by `thread_id` or
+  by attribute removes them (items carry the attributes of the first call that sent them).
+  Delete by `trace_id` removes the calls but leaves messages other traces of the thread may use.
+- **Retention is not item-aware.** If an item expires while a later call still refers to it,
+  that message is shown as a placeholder (`[kura: item ... is no longer stored]`).
+- **DuckDB and Parquet exports show the stored form**: item rows and reference lists, not
+  rebuilt prompts.
+- **Thread and trace loads return rebuilt prompts**, so a long session is as large over the
+  wire as before. A compact "items once + references" response is not exposed yet.
+- Dedup is per thread (per trace when a span has no `thread_id`). Nothing is shared across
+  sessions. Only prompts that are a JSON array of objects are split.
+
+Found while testing, not caused by this change: a word that directly follows a line break
+inside a JSON-encoded prompt is indexed with a leading `n` (from the `\n` escape), so searching
+for that word misses it. This affects any JSON-encoded prompt today and deserves its own fix.
 
 ## What the numbers say
 
@@ -101,8 +165,10 @@ run are removed too. This is a new on-disk layout.
 
 ## Recommendation
 
-Do C, in two steps. First B behind a flag, because it needs no format change and tells us what
-real senders' message arrays look like (roles, tool call shapes, images, edits). Then a design
+Do C, in two steps. First B behind a flag (**done: `--split-items`**), because it needs no format
+change and tells us what real senders' message arrays look like (roles, tool call shapes,
+images, edits). Next: make counts and deletes item-aware, stop storing tool output and replies
+twice, and add a compact session response. Then a design
 doc for C that covers the run layout, the read-side reconstruction, DuckDB visibility, GDPR
 delete of a single item, and backward compatibility with existing runs.
 

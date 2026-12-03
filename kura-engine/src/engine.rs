@@ -60,6 +60,9 @@ pub struct Config {
     pub disk_cache_dir: Option<PathBuf>,
     /// Byte ceiling for the local NVMe disk cache when enabled (default 2 GiB).
     pub disk_cache_max_bytes: u64,
+    /// Store each chat message once (`--split-items`, see `items.rs`). Default off.
+    #[serde(default)]
+    pub split_items: bool,
     /// Zstd compression level for WAL runs (default 3 — fast ingest freshness).
     pub wal_zstd_level: i32,
     /// Zstd compression level for compacted runs (default 6 — tight S3 footprint).
@@ -118,6 +121,7 @@ impl Default for Config {
             cache_max_bytes: 512 * 1024 * 1024,
             disk_cache_dir: None,
             disk_cache_max_bytes: 2 * 1024 * 1024 * 1024,
+            split_items: false,
             wal_zstd_level: 3,
             compact_zstd_level: 6,
             compact_batch_max_rows: 55_000,
@@ -470,6 +474,7 @@ pub struct Kura {
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
     compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
+    items: Arc<crate::items::ItemSplitter>,
     query_sem: Arc<Semaphore>,
     tail_eval_sem: Arc<Semaphore>,
     ann_parquet_cache: Arc<Mutex<Option<(Vec<String>, bytes::Bytes, String)>>>,
@@ -719,6 +724,7 @@ impl Kura {
             bg_tasks: Mutex::new(bg_tasks),
             compact_lock,
             compact_notify,
+            items: Arc::new(crate::items::ItemSplitter::new(cfg.split_items)),
             query_sem: Arc::new(Semaphore::new(max_q)),
             tail_eval_sem: Arc::new(Semaphore::new(4)),
             ann_parquet_cache: Arc::new(Mutex::new(None)),
@@ -937,6 +943,7 @@ impl Kura {
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
+        let items = self.items.clone();
         let spans = batch.spans;
         let explicit_batch_id = batch.batch_id;
 
@@ -961,13 +968,16 @@ impl Kura {
             }
 
             let io_for_key = io.clone();
-            let built = tokio::task::spawn_blocking(move || {
+            let splitter = items.clone();
+            let (built, new_items) = tokio::task::spawn_blocking(move || {
+                let (spans, new_items) = splitter.split(spans);
                 build_run(
                     dedup_batch(spans),
                     RunKind::Wal,
                     |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                     wal_level,
                 )
+                .map(|built| (built, new_items))
             })
             .await
             .map_err(|e| KuraError::Internal(format!("wal build join: {e}")))??;
@@ -997,6 +1007,7 @@ impl Kura {
                     receipt,
                     used_uploaded_run,
                 }) => {
+                    items.mark_committed(new_items);
                     if used_uploaded_run {
                         metrics.ingest_batches.fetch_add(1, Ordering::Relaxed);
                         metrics
@@ -1617,6 +1628,7 @@ impl Kura {
                 "read-only replica cannot delete data".into(),
             ));
         }
+        self.items.forget_all();
         let target_tid = match req.trace_id {
             Some(ref s) if !s.trim().is_empty() => Some(TraceId::parse(s)?),
             _ => None,

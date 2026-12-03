@@ -101,6 +101,18 @@ Ten `POST /v1/search` queries (token, prefix, scoped phrase, infix, boolean + me
 
 Read it honestly: Parquet compresses the repeated context about 9–10×, but on this dataset the full-text index is about twice the size of the Parquet data it indexes, so index size is the first thing this dataset says to work on. Latency numbers for this dataset are not published yet.
 
+### 6. Resent chat history: store each message once (`--split-items`, opt-in)
+
+Agents resend their whole chat history on every LLM call, so 97% of the bytes in a realistic agent workload are repeats. With `--split-items`, Kura stores each message once per thread and rebuilds prompts on read. Same plain OTel-style input, 150 sessions, 7,419 LLM calls (`uv run scripts/bench_trajectory_dedup.py`):
+
+| | Default | `--split-items` |
+| :--- | ---: | ---: |
+| Stored | 210 MB | **103 MB** |
+| Ingest + compaction | 150 s | **64 s** |
+| Search hits for one user message | 10 (one per call that resent it) | **1** |
+
+It is opt-in while counts and trace-level deletes are made item-aware. Details and limits: [docs/TRAJECTORY_DEDUP.md](docs/TRAJECTORY_DEDUP.md).
+
 ### Scorecard
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |

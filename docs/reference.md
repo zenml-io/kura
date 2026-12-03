@@ -27,6 +27,7 @@ Run `kura --help` to inspect the installed binary's options.
 | `--read-token <TOKEN>` | `KURA_READ_TOKEN` | unset | Bearer token with the `read` role (read, search, export, tail, MCP read tools). Logged as `read`. |
 | `--ingest-token <TOKEN>` | `KURA_INGEST_TOKEN` | unset | Bearer token with the `ingest` role (`POST /v1/traces`, `POST /v1/ingest` only). Logged as `ingest`. |
 | `--tokens-file <PATH>` | `KURA_TOKENS_FILE` | unset | JSON file of named tokens (`{"tokens": [{"name", "role", "token"}]}`), reloaded within a second of a change. See [operations.md](operations.md#named-tokens-from-a-file-rotation-without-downtime). |
+| `--split-items` | `KURA_SPLIT_ITEMS` | `false` | Store each chat message once per thread: split JSON message-array prompts into item rows at ingest and rebuild them on trace/thread reads. Opt-in; see [`TRAJECTORY_DEDUP.md`](TRAJECTORY_DEDUP.md) for limits. |
 | `--wal-zstd-level <N>` | — | `3` | Zstd compression level for ingested WAL `.krun` files. |
 | `--compact-zstd-level <N>` | — | `6` | Zstd compression level for compacted `.krun` files. |
 | `--compact-batch-max-rows <N>` | — | `55000` | Maximum rows merged per background compaction step. |

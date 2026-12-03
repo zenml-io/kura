@@ -12,6 +12,7 @@ use roaring::RoaringBitmap;
 
 use crate::catalog::Manifest;
 use crate::dedup::{has_repeats, live_intervals, superseded, Superseded};
+use crate::items::{rehydrate, separate, ItemHost, ITEM_SPAN_TYPE};
 use crate::model::{Result, Span, ThreadId, TraceId, TraceSpan};
 use crate::query::select_overlapping_row_groups;
 use crate::run::{
@@ -136,7 +137,7 @@ async fn gather_full_spans(
 }
 
 /// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
-pub(crate) async fn execute_trace_query(
+async fn execute_trace_query_raw(
     io: &RunIo,
     manifest: &Manifest,
     trace_id: TraceId,
@@ -152,7 +153,7 @@ pub(crate) async fn execute_trace_query(
 
 /// Query (d): reconstruct full multi-turn thread across all traces sharing `thread_id`,
 /// ordered `(turn_index, start_time_ms, span_id)`.
-pub(crate) async fn execute_thread_query(
+async fn execute_thread_query_raw(
     io: &RunIo,
     manifest: &Manifest,
     thread_id: &ThreadId,
@@ -162,7 +163,7 @@ pub(crate) async fn execute_thread_query(
 }
 
 /// Full 22-column trace read for the UI detail inspector (`?detail=1`).
-pub(crate) async fn execute_trace_detail_query(
+async fn execute_trace_detail_query_raw(
     io: &RunIo,
     manifest: &Manifest,
     trace_id: TraceId,
@@ -177,11 +178,49 @@ pub(crate) async fn execute_trace_detail_query(
 }
 
 /// Full 22-column thread read for the UI detail inspector (`?detail=1`).
-pub(crate) async fn execute_thread_detail_query(
+async fn execute_thread_detail_query_raw(
     io: &RunIo,
     manifest: &Manifest,
     thread_id: &ThreadId,
 ) -> Result<Vec<Span>> {
     let dd = superseded(io, manifest).await?;
     gather_full_spans(io, manifest, Target::Thread(thread_id), Some(&dd)).await
+}
+
+/// Hide item rows and rebuild every `prompt` that is a reference list (`items.rs`). Thread loads
+/// already hold the thread's item rows; trace loads fetch the item trace of each thread involved.
+/// Items are content-addressed, so repeated copies of one item are interchangeable and item
+/// traces are read without the repeated-span masks.
+async fn with_items<T: ItemHost>(io: &RunIo, manifest: &Manifest, rows: Vec<T>) -> Result<Vec<T>> {
+    let mut split = separate(rows);
+    for scope in std::mem::take(&mut split.missing_scopes) {
+        for mut item in gather_trace_spans(io, manifest, Target::Trace(scope), None).await? {
+            if item.span_type == ITEM_SPAN_TYPE {
+                if let Some(text) = item.take_item_text() {
+                    split.items.insert((scope.0, item.span_id.0), text);
+                }
+            }
+        }
+    }
+    Ok(rehydrate(split.spans, &split.items))
+}
+
+/// Query (a): load full trace tree + full payloads for `trace_id`, ordered `(start_time_ms, span_id)`.
+pub(crate) async fn execute_trace_query(io: &RunIo, manifest: &Manifest, trace_id: TraceId) -> Result<Vec<TraceSpan>> {
+    with_items(io, manifest, execute_trace_query_raw(io, manifest, trace_id).await?).await
+}
+
+/// Query (d): reconstruct the multi-turn thread, ordered `(turn_index, start_time_ms, span_id)`.
+pub(crate) async fn execute_thread_query(io: &RunIo, manifest: &Manifest, thread_id: &ThreadId) -> Result<Vec<TraceSpan>> {
+    with_items(io, manifest, execute_thread_query_raw(io, manifest, thread_id).await?).await
+}
+
+/// Full 22-column trace read for the UI detail inspector (`?detail=1`).
+pub(crate) async fn execute_trace_detail_query(io: &RunIo, manifest: &Manifest, trace_id: TraceId) -> Result<Vec<Span>> {
+    with_items(io, manifest, execute_trace_detail_query_raw(io, manifest, trace_id).await?).await
+}
+
+/// Full 22-column thread read for the UI detail inspector (`?detail=1`).
+pub(crate) async fn execute_thread_detail_query(io: &RunIo, manifest: &Manifest, thread_id: &ThreadId) -> Result<Vec<Span>> {
+    with_items(io, manifest, execute_thread_detail_query_raw(io, manifest, thread_id).await?).await
 }
