@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use crate::model::{AgentCount, KuraError, Result, Span};
 use crate::run::RunRef;
+use crate::sidecar_guard::{decode_sidecar_zstd, open_verified_fst};
 use crate::store::RunIo;
 
 const MAX_WINDOW_BYTES: usize = 128;
@@ -417,8 +418,7 @@ pub(crate) fn build_fts_v3(spans: &[Span], zstd_level: i32) -> Result<BuiltFts> 
 
 /// Decode the compressed FTS v3 dictionary slice (`[0..dict_len]`) without downloading postings.
 pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
-    let raw = zstd::stream::decode_all(dict_compressed)
-        .map_err(|e| KuraError::CorruptData(format!("fts v3 dict zstd decode: {e}")))?;
+    let raw = decode_sidecar_zstd(dict_compressed, "fts v3 dict")?;
     let body = raw
         .strip_prefix(FTS_V3_MAGIC)
         .ok_or_else(|| KuraError::CorruptData("fts v3 dict missing KRFT v3 magic".into()))?;
@@ -439,8 +439,7 @@ pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
             )));
         }
     }
-    let terms = Map::new(wire.fst_bytes)
-        .map_err(|e| KuraError::CorruptData(format!("fst v3 open: {e}")))?;
+    let terms = open_verified_fst(wire.fst_bytes, "fst v3")?;
     Ok(FtsIndex {
         terms,
         field_prefixed: true,
@@ -454,8 +453,7 @@ pub(crate) fn decode_fts_v3_dict(dict_compressed: &[u8]) -> Result<FtsIndex> {
 
 /// Decode a full legacy v1/v2 FTS blob (or a full v3 blob in unit tests).
 pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
-    let raw = zstd::stream::decode_all(compressed)
-        .map_err(|e| KuraError::CorruptData(format!("fts zstd decode: {e}")))?;
+    let raw = decode_sidecar_zstd(compressed, "fts")?;
     let (fst_bytes, postings, agent_dict, row_agents, row_start_ms) =
         if let Some(body) = raw.strip_prefix(FTS_V2_MAGIC) {
             let wire: FtsWireV2 = bincode::deserialize(body)
@@ -493,8 +491,7 @@ pub(crate) fn decode_fts_bytes(compressed: &[u8]) -> Result<FtsIndex> {
             )));
         }
     }
-    let terms = Map::new(fst_bytes)
-        .map_err(|e| KuraError::CorruptData(format!("fst open: {e}")))?;
+    let terms = open_verified_fst(fst_bytes, "fst")?;
     Ok(FtsIndex {
         terms,
         field_prefixed: false,

@@ -537,7 +537,7 @@ impl Kura {
     }
 
     /// Test constructor injecting a shared `ObjectStore` (e.g. `FaultyCasStore`) and deterministic `Clock`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) async fn open_with_store_and_clock(
         cfg: Config,
         store: Arc<dyn object_store::ObjectStore>,

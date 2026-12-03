@@ -1,0 +1,6 @@
+# Build output, working corpora, and raw crash artifacts stay local.
+# Checked in: seeds/ (tiny hand-picked inputs) and regressions/ (minimised crash inputs).
+target/
+corpus/
+artifacts/
+coverage/

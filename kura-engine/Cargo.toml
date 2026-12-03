@@ -41,6 +41,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
 zstd = "0.13"
 
+[features]
+# Exposes `kura_engine::fuzz_api` (thin, `#[doc(hidden)]` entry points over private parsers and
+# decoders) for the cargo-fuzz targets in `fuzz/`. Never enabled in normal builds.
+fuzzing = []
+
 [dev-dependencies]
 tempfile = "3"
 

@@ -1,0 +1,1 @@
+1{"agent":"support-triage","root":{"span_type":"llm"},"any_child":{"status":"error"},"no_node":{"tool_name":"x"},"tool_count":{"tool_name":"search","min_count":1},"min_depth":1,"sequence":[{"span_type":"llm"},{"span_type":"tool"}],"min_repeat_tool_loop":2,"score_filter":{"key":"correctness","cmp":"lt","value":0.5},"limit":5}
