@@ -38,10 +38,10 @@ WARM_MS = [
 
 # Storage (MiB) and cold trace-load bytes (decimal MB) / GETs from the same runs.
 STORAGE_MB = [
-    ("kura", "Kura (Parquet+idx)", 35.6, "35.6 MB (18.7 Parquet + idx)"),
-    ("parquet", "DuckDB Parquet", 21.3, "21.3 MB (no FTS)"),
-    ("vortex", "DuckDB Vortex", 175.2, "175.2 MB"),
-    ("zenith", "Zenith (PAX)", 621.7, "621.7 MB (17×)"),
+    ("kura", "Kura (Parquet+idx)", 35.6, "35.6 MiB (18.7 Parquet + idx)"),
+    ("parquet", "DuckDB Parquet", 21.3, "21.3 MiB (no FTS)"),
+    ("vortex", "DuckDB Vortex", 175.2, "175.2 MiB"),
+    ("zenith", "Zenith (PAX)", 621.7, "621.7 MiB (17×)"),
 ]
 
 COLD_READ_MB = [
