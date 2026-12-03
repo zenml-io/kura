@@ -37,6 +37,11 @@ mod metrics;
 mod model;
 mod paged_search;
 mod pagesize;
+mod attr_cmp;
+mod attr_metrics;
+mod promoted_view;
+mod promoted_attrs;
+mod span_parquet;
 mod par_decode;
 mod parquet_guard;
 mod query;
@@ -98,6 +103,10 @@ mod paging_feed_tests;
 #[cfg(test)]
 mod paging_tests;
 #[cfg(test)]
+mod promoted_attrs_tests;
+#[cfg(test)]
+mod promoted_engine_tests;
+#[cfg(test)]
 mod ref_model;
 #[cfg(test)]
 mod rules_diff_tests;
@@ -129,7 +138,7 @@ pub use engine::{
     TailSubscription,
 };
 pub use model::{
-    AgentCount, AggregateBucketRow, AggregateGrain, AggregateRequest, AggregateResponse,
+    AgentCount, AggregateBucketRow, AttrMetricStats, AggregateGrain, AggregateRequest, AggregateResponse,
     Annotation, AnnotationInput, AnnotationReceipt, CommitReceipt, DeleteReport, DeleteRequest,
     ExportFormat, ExportRequest, GcReport, GroupCount, KuraError, MetadataFilter, MetadataRow,
     OpenTraceRule, OrderingRule, Result, RetentionReport, RetentionRequest, ScoreCmp, ScoreFilter,
@@ -141,6 +150,7 @@ pub use model::{
 };
 pub use export::ExportPage;
 pub use paged_search::{PagedSearchRequest, PagedSearchResponse};
+pub use promoted_attrs::{PromotedAttr, PromotedAttrs, PromotedType};
 pub use rules::{MatchMeans, RuleSpec, SavedRule, DEFAULT_SETTLED_FOR_MS, VERDICT_SOURCE};
 pub use rules_eval::{RuleBackfillRequest, RuleBackfillResponse, RuleDryRunRequest, RuleDryRunResponse, RuleVerdict};
 pub use rules_watch::{RuleWatcher, RuleWatcherConfig};

@@ -514,14 +514,24 @@ pub(crate) fn has_repeats(keys: impl Iterator<Item = SpanKey>) -> bool {
 /// `(trace_id, span_id)` with the engine's winner order: `uris` must be listed oldest-committed
 /// first so `list_position` reproduces the cross-run tie-break, and `file_row_number` (the row
 /// ordinal inside one run) the in-run tie-break.
-pub(crate) fn duckdb_spans_select(uris: &[String], repeats: bool) -> String {
+///
+/// `exclude` drops columns and `extra` appends select expressions, with `union_by_name` set to
+/// `union` (promoted attribute columns, see `promoted_view.rs`; all empty/false = plain view).
+pub(crate) fn duckdb_spans_select_with(uris: &[String], repeats: bool, union: bool, exclude: &[String], extra: &[String]) -> String {
     let list = uris.join(",\n");
+    let mut excl: Vec<&str> = if repeats { vec!["filename", "file_row_number"] } else { Vec::new() };
+    excl.extend(exclude.iter().map(String::as_str));
+    let mut cols = if excl.is_empty() { "*".to_string() } else { format!("* EXCLUDE ({})", excl.join(", ")) };
+    for e in extra {
+        cols.push_str(", ");
+        cols.push_str(e);
+    }
     if !repeats {
-        return format!("SELECT * FROM read_parquet([\n{list}\n], union_by_name = false);");
+        return format!("SELECT {cols} FROM read_parquet([\n{list}\n], union_by_name = {union});");
     }
     format!(
-        "SELECT * EXCLUDE (filename, file_row_number) FROM read_parquet([\n{list}\n], \
-         union_by_name = false, filename = true, file_row_number = true)\n\
+        "SELECT {cols} FROM read_parquet([\n{list}\n], \
+         union_by_name = {union}, filename = true, file_row_number = true)\n\
          QUALIFY row_number() OVER (\n  PARTITION BY trace_id, span_id\n  \
          ORDER BY arrival_time_ms DESC, end_time_ms DESC, list_position([\n{list}\n], filename) DESC, \
          file_row_number DESC\n) = 1;"

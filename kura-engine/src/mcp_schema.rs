@@ -97,7 +97,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "kura_search",
-            "description": "Run a complex text + metadata + JSON + score search over AI agent spans. Supports quoted phrases (completion:\"I cannot help with that\"), exact identifiers (tool:rate_limit_exceeded), wildcards (rate_limit*, *watchdog*), boolean AND/OR/NOT, metadata ranges (duration:>30s, cost:>0.05, start:>now-24h), JSON paths (attr.customer.tier:enterprise), and evaluator scores (score.correctness:<0.5, label:flagged, label.cluster:tool-timeout).",
+            "description": "Run a complex text + metadata + JSON + score search over AI agent spans. Supports quoted phrases (completion:\"I cannot help with that\"), exact identifiers (tool:rate_limit_exceeded), wildcards (rate_limit*, *watchdog*), boolean AND/OR/NOT, metadata ranges (duration:>30s, cost:>0.05, start:>now-24h), JSON paths (attr.customer.tier:enterprise), numeric JSON comparisons (attr.retrieval.latency_ms:>500), and evaluator scores (score.correctness:<0.5, label:flagged, label.cluster:tool-timeout).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,7 +120,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "kura_aggregate",
-            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads directly from Kura sidecars without reading Parquet. For traces and threads grains, `q` and window bounds select complete entities (all spans of each matching trace/thread are rolled up, invariant to compaction) and bucket assignment uses each entity's earliest start timestamp.",
+            "description": "Compute time-bucketed and grouped aggregate analytics (counts, error rates, latency p50/p95/p99, token/cost sums, and per-key annotation score averages) across spans, traces, or threads from Kura sidecars (Parquet is read only to verify a quoted phrase in q, and for numeric attr.<path> comparisons in q or attr_metrics paths that a run did not promote, which parse attributes_json). For traces and threads grains, `q` and window bounds select complete entities (all spans of each matching trace/thread are rolled up, invariant to compaction) and bucket assignment uses each entity's earliest start timestamp.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -139,6 +139,11 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Up to 8 annotation score keys to average per bucket."
+                    },
+                    "attr_metrics": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Up to 8 numeric attribute paths (e.g. retrieval.latency_ms) summarised per bucket as count/sum/avg/min/max/p50/p95/p99 (grain=spans only)."
                     },
                     "sort_by": {
                         "type": "string",

@@ -4,7 +4,8 @@
 //! error rates, token/cost sums & averages, and annotation score averages across
 //! `spans`, `traces`, or `threads` using ONLY `ColsSidecar` (`KRCL2`), `RoutesSidecar`,
 //! `FtsIndex` (`fts_v3`), and `.kannot` annotations — zero Parquet reads unless `q`
-//! contains a quoted phrase producing `maybe` rows.
+//! contains a quoted phrase producing `maybe` rows, or `q` / `attr_metrics` read an attribute
+//! that a run did not promote (`attr_cmp.rs` then reads its `attributes_json`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,7 @@ use roaring::RoaringBitmap;
 use crate::aggregate_util::{
     build_ordinal_threads, build_ordinal_traces, dict_val, dict_val_u32, percentile_sorted,
 };
+use crate::attr_metrics::{AttrMetricsAccum, AttrMetricsPlan};
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
 use crate::dedup::{superseded, Superseded};
 use crate::index::fetch_postings_batch;
@@ -558,6 +560,7 @@ impl GroupAccum {
             sum_cost_usd: usd(self.sum_cost_pico),
             avg_cost_usd: metrics.avg_cost_usd,
             avg_scores,
+            attr_metrics: BTreeMap::new(),
         }
     }
 }
@@ -757,6 +760,8 @@ pub(crate) async fn execute_aggregate_query(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let attr_plan = AttrMetricsPlan::parse(&req.attr_metrics, req.grain)?;
+    let mut attr_acc = AttrMetricsAccum::default();
 
     let expr = match req.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
@@ -862,6 +867,9 @@ pub(crate) async fn execute_aggregate_query(
                 };
                 let attr_maps =
                     build_attr_dim_lookups(io, run, &matched, &attr_paths, cancelled).await?;
+                let attr_vals = attr_plan
+                    .load_run(io, run, &cols, &routes, &matched, cancelled)
+                    .await?;
 
                 let mut score_buf = vec![None; score_keys_lower.len()];
                 for ord in matched.iter() {
@@ -929,6 +937,7 @@ pub(crate) async fn execute_aggregate_query(
                             "aggregate exceeded {MAX_AGGREGATE_GROUPS}-group cardinality limit; remove high-cardinality group_by dimensions or narrow window"
                         )));
                     }
+                    attr_acc.record(&attr_plan, &gkey, &attr_vals, ord, sh);
                     let acc = groups
                         .entry(gkey)
                         .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));
@@ -1625,7 +1634,10 @@ pub(crate) async fn execute_aggregate_query(
 
     let rows: Vec<AggregateBucketRow> = ranked
         .into_iter()
-        .map(|(bkt, vals, acc, m)| acc.into_row(m, bkt, &dim_names, vals, &score_keys_clean))
+        .map(|(bkt, vals, acc, m)| {
+            let attr_metrics = attr_acc.finish(&attr_plan, &(bkt, vals.clone()));
+            AggregateBucketRow { attr_metrics, ..acc.into_row(m, bkt, &dim_names, vals, &score_keys_clean) }
+        })
         .collect();
 
     Ok(AggregateResponse {
