@@ -68,3 +68,5 @@ over S3). `--retention-days` bounds this in practice; very high-volume tenants s
 
 Options 1 and 2 touch the `CURRENT` CAS, retirement and GC paths, so they would need the
 TLA+ model in `formal/` updated and re-checked (see `.agents/skills/verify-kura-manifest-protocol`).
+
+A concrete proposal for options 1 and 2 is in [`design/MANIFEST_V3.md`](design/MANIFEST_V3.md) (design only, not implemented).
