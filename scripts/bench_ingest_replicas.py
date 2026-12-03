@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import random
 import statistics
 import subprocess
@@ -84,7 +85,9 @@ class Node:
         ]  # fmt: skip
         if read_only:
             cmd += ["--read-only", "--replica-poll-ms", str(poll_ms)]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        env = dict(os.environ)
+        env.setdefault("RUST_LOG", "warn,kura::access=off")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         deadline = time.perf_counter() + 60
         while True:
             if self.proc.poll() is not None:
