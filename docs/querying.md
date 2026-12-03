@@ -594,6 +594,53 @@ done
 
 For bulk analytics, query the Parquet files directly through DuckDB.
 
+## Run SQL inside Kura with `POST /v1/sql`
+
+Builds compiled with `--features sql` run one read-only SQL `SELECT` inside Kura, over the same four tables the DuckDB view creates. Use it when a question needs a join, a window function, `HAVING` or a computed column, and you cannot run DuckDB next to Kura (for example, an agent that only has Kura's MCP connection, through `kura_sql`). The typed endpoints above stay faster for the questions they cover.
+
+```bash
+cd kura-engine && cargo build --release --features sql   # the default build answers 501
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:18095/v1/sql \
+  -H "Authorization: Bearer $KURA_READ_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"sql": "SELECT s.agent, count(*) AS flagged FROM kura_spans s JOIN kura_annotations a ON a.trace_id = s.trace_id WHERE a.label = '"'"'bad'"'"' GROUP BY s.agent ORDER BY flagged DESC", "limit": 50}'
+# => {"columns": [{"name": "agent", "data_type": "Utf8"}, {"name": "flagged", "data_type": "Int64"}],
+#     "rows": [["planner", 12], ["writer", 3]], "row_count": 2, "has_more": false, "truncated": false,
+#     "row_offset": 0, "manifest_generation": 41, "elapsed_ms": 9}
+```
+
+Tables:
+
+- `kura_spans`: one row per `(trace_id, span_id)`, the same copy Kura's own reads return, with the 22 span columns and one typed `attr.<path>` column per promoted attribute (quote it: `"attr.retrieval.latency_ms"`).
+- `kura_traces`, `kura_threads`: the same rollup columns as the DuckDB views.
+- `kura_annotations`: the effective (latest-wins) scores and labels, with the columns of `/v1/annotations.parquet`.
+
+Every table of one query reads the same snapshot (`manifest_generation` in the answer). Rows removed by `POST /v1/admin/delete` never appear, even while the old run files wait for deletion. If a delete commits while a query runs and touches what the query read, the query answers `503` instead of returning erased rows; send it again.
+
+Rules and limits:
+
+- **One read-only `SELECT`.** `INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `COPY`, `SET`, `SHOW`, `EXPLAIN`, `SELECT ... INTO`, a bare `VALUES (...)` or `TABLE t`, file paths (`FROM '/path'`), `read_parquet(...)` and a second `;`-separated statement are rejected with `400`. `WITH ... SELECT` and `UNION` / `INTERSECT` / `EXCEPT` of `SELECT`s are fine. `generate_series`, `range` and `unnest` are the only table functions.
+- **Size.** At most 64 KiB and 4,096 tokens of SQL, at most 256 operators chained into one another (`a + b + c` is 2; use `IN (...)` instead of a long `OR` chain), and at most 128 `SELECT`s in one `UNION` chain.
+- **Value-building functions.** `repeat`, `lpad`, `rpad`, `array_repeat`, `array_resize` and the list-returning `range(...)` / `generate_series(...)` in a `SELECT` list may build at most 1 MiB (lists: 10,000 elements) per value, at most `--sql-memory-limit-mb / 16` bytes per batch of rows, and a query may call them at most 16 times, because the memory limit cannot see what they build. The `generate_series(...)` table function in `FROM` streams rows and has no such cap.
+- **Pages.** `limit` is 1 to 1000 rows (default 100). When more rows exist, the answer has `"has_more": true` and a `next_cursor`; send the same `sql` with `"cursor": "<next_cursor>"` for the next page. Each page runs the query again on the newest snapshot, so add an `ORDER BY` that sorts every row uniquely if pages must not overlap. Cursors stop after 100,000 rows: a page whose next offset would pass that has `"has_more": true`, no `next_cursor`, and a `notice` (add a `WHERE` on the `ORDER BY` key to read further). A page also ends early (with `"truncated": true`) when the whole answer would pass 8 MiB of JSON; a single row larger than that is a `400` (select `substr(prompt, 1, 2000)` instead of `prompt`).
+- **Values.** Numbers and booleans are JSON numbers and booleans, text is a string, NULL is `null`, non-finite floats are `"NaN"`, `"inf"`, `"-inf"`, and other types (timestamps, decimals, lists) are their text form.
+- **Guards.** The usual `--max-concurrent-queries` (`429`) and `--query-timeout-secs` (`504`) apply; a timed-out query stops running. Each query may use `--sql-memory-limit-mb` of memory (default 256); a query that needs more fails with `400` and a hint instead of growing the process. SQL runs on its own pool of at most 8 threads.
+
+**Dialect.** Kura uses Apache DataFusion with its DuckDB dialect, close to but not the same as DuckDB:
+
+| DuckDB | In `POST /v1/sql` |
+|---|---|
+| `arg_min(agent, (start_time_ms, span_id))`, `any_value(x)` | `first_value(agent ORDER BY start_time_ms, span_id)` |
+| `... QUALIFY row_number() OVER (...) = 1` | filter the window function in a subquery: `SELECT * FROM (SELECT ..., row_number() OVER (...) AS rn FROM kura_spans) WHERE rn = 1` |
+| `json_extract_string(attributes_json, '$.customer.tier')` | `kura_attr_str(attributes_json, 'customer.tier')` (also `kura_attr_f64`, `kura_attr_i64`, `kura_attr_bool`; same key rules as `attr.<path>` search) |
+| `epoch_ms(start_time_ms)` | `to_timestamp_millis(start_time_ms)` |
+| `regexp_matches(s, re)` | `regexp_like(s, re)` |
+| `read_parquet(...)`, `'file.parquet'` | not available: only the four tables |
+
+`count(*) FILTER (WHERE ...)`, `ILIKE`, `NULLS FIRST`, CTEs, window functions, `HAVING` and `CASE` work as in DuckDB.
+
 ## Query live runs directly with DuckDB, PyArrow, or Polars
 
 Every `.krun` object places the standard Parquet footer at the end of the file, so analytical tools read live Kura runs with zero ETL.

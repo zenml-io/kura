@@ -21,6 +21,7 @@ pub(crate) fn example(tool: &str) -> &'static str {
         "kura_annotate" => r#"{"trace_id": "01JEZ0000000000000000000AA", "step": 3, "key": "triage", "label": "tool-timeout"}"#,
         "kura_changes" => r#"{"after": "<next_position from the previous call>", "limit": 100}"#,
         "kura_duckdb_view_sql" => r#"{"source": "local"}"#,
+        "kura_sql" => r#"{"sql": "SELECT agent, count(*) AS errors FROM kura_spans WHERE status = 'error' GROUP BY agent ORDER BY errors DESC", "limit": 50, "format": "compact"}"#,
         _ => "{}",
     }
 }

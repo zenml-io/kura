@@ -69,6 +69,7 @@ const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
     ("GET", "/v1/changes", 200, [U, F, A, A]),
     ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A]),
     ("GET", "/v1/search/spans", 200, [U, F, A, A]),
+    ("POST", "/v1/sql", SQL_OK, [U, F, A, A]),
     ("GET", "/v1/rules", 200, [U, F, A, A]),
     ("POST", "/v1/rules", 201, [U, F, F, A]),
     ("POST", "/v1/rules/dry-run", 200, [U, F, A, A]),
@@ -202,6 +203,10 @@ fn fresh_rule_name() -> String {
     format!("m-{}", ulid::Ulid::new().to_string().to_ascii_lowercase())
 }
 
+/// `POST /v1/sql` answers `200` with `--features sql` and `501 Not Implemented` without it; the
+/// role checks are the same in both builds.
+const SQL_OK: u16 = if cfg!(feature = "sql") { 200 } else { 501 };
+
 /// File name of a live run. Looked up per request because `/v1/compact` replaces runs.
 async fn live_run_file(addr: SocketAddr) -> String {
     let (status, resp) = send(addr, "GET", "/v1/runs", Some(ADMIN), None, true).await;
@@ -234,6 +239,7 @@ fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
         "/v1/search" => json!({"q": "agent:matrixbot"}),
         "/v1/rules" => matrix_rule(&fresh_rule_name()),
         "/v1/rules/dry-run" => json!({"rule": matrix_rule("draft")}),
+        "/v1/sql" => json!({"sql": "SELECT count(*) AS n FROM kura_spans"}),
         _ => json!({}),
     };
     Some(body.to_string())
@@ -537,7 +543,7 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
     let eng = engine().await;
     let (addr, srv) = spawn(eng.clone(), Authenticator::new(&cli_tokens(), true).unwrap()).await;
     let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
-    let read_tools = [
+    let mut read_tools = vec![
         ("kura_stats", json!({})),
         ("kura_search", json!({"q": "agent:x"})),
         ("kura_aggregate", json!({})),
@@ -551,6 +557,9 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
         ("kura_list_rules", json!({})),
         ("kura_dry_run_rule", json!({"rule": matrix_rule("draft")})),
     ];
+    if cfg!(feature = "sql") {
+        read_tools.push(("kura_sql", json!({"sql": "SELECT count(*) FROM kura_spans"})));
+    }
     for (tool, args) in &read_tools {
         let body = call(tool, args.clone());
         assert_eq!(send(addr, "POST", "/mcp", None, Some(&body), false).await.0, 401, "{tool}");

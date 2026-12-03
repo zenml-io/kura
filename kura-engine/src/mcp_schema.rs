@@ -351,6 +351,8 @@ pub(crate) fn tool_definitions() -> Value {
         let at = list.iter().position(|t| t["name"] == "kura_annotate").unwrap_or(list.len());
         list.insert(at, trace_variants_tool());
         list.extend(crate::rules_mcp::tool_definitions());
+        #[cfg(feature = "sql")]
+        list.push(crate::sql_mcp::tool_definition());
     }
     add_budget_args(&mut tools);
     tools
@@ -387,7 +389,7 @@ fn add_budget_args(tools: &mut Value) {
 pub(crate) fn budget_shape(tool: &str) -> (usize, bool, bool) {
     match tool {
         "kura_get_trace" | "kura_get_thread" | "kura_changes" => (DEFAULT_MAX_BYTES, true, true),
-        "kura_search" | "kura_query_traces" | "kura_query_threads" | "kura_aggregate" => (DEFAULT_MAX_BYTES, true, false),
+        "kura_search" | "kura_query_traces" | "kura_query_threads" | "kura_aggregate" | "kura_sql" => (DEFAULT_MAX_BYTES, true, false),
         "kura_diff_traces" | "kura_get_span_field" | "kura_trace_variants" | "kura_list_rules" | "kura_dry_run_rule" => (DEFAULT_MAX_BYTES, false, false),
         // Writes (`kura_annotate`, `kura_save_rule`, `kura_delete_rule`, `kura_backfill_rule`) and
         // small fixed answers: a cut write result would hide what was written.

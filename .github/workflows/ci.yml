@@ -52,6 +52,40 @@ jobs:
           everystate conform -config formal/KuraManifestProtocol.conform_pin_gc.cfg -hidden 4 \
             -trace "$RUNNER_TEMP/kura_dst_trace_pin_gc.jsonl" formal/KuraManifestProtocol.tla
 
+  # Embedded SQL (`--features sql`, issue #14): its unit tests, the dependency check that keeps a
+  # single copy of arrow/parquet/object_store, and the parity test against stock DuckDB.
+  rust-sql:
+    name: Rust embedded SQL (`--features sql`) + DuckDB parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kura-engine
+          key: sql
+      - name: Check the `sql` build has one copy of arrow, parquet and object_store
+        working-directory: kura-engine
+        run: |
+          dupes=$(cargo tree -d --locked --features sql --depth 0 | grep -E '^(arrow|parquet|object_store)' || true)
+          if [ -n "$dupes" ]; then echo "duplicate crates in the sql build:"; echo "$dupes"; exit 1; fi
+      - name: Run unit tests with `--features sql`
+        working-directory: kura-engine
+        run: cargo test --locked --features sql
+      - name: Build the `--features sql` binary
+        working-directory: kura-engine
+        run: cargo build --locked --features sql
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --extra dev --frozen
+      - name: Check `POST /v1/sql` answers match DuckDB 2.0.1 on the same live runs
+        env:
+          KURA_SQL_BIN: kura-engine/target/debug/kura
+        run: uv run pytest tests/test_sql_duckdb_parity.py -v
+
   formal-model:
     name: TLA+ model check (`KuraManifestProtocol${{ matrix.config }}.cfg`)
     runs-on: ubuntu-latest

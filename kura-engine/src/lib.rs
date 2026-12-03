@@ -56,6 +56,21 @@ mod sidecar_guard;
 mod span_field;
 mod span_render;
 mod span_wire;
+#[cfg(feature = "sql")]
+mod sql;
+#[cfg(feature = "sql")]
+mod sql_cancel;
+#[cfg(feature = "sql")]
+mod sql_guard;
+mod sql_http;
+#[cfg(feature = "sql")]
+mod sql_limits;
+#[cfg(feature = "sql")]
+mod sql_mcp;
+#[cfg(feature = "sql")]
+mod sql_store;
+#[cfg(feature = "sql")]
+mod sql_views;
 mod step_order;
 mod step_pattern;
 pub mod server;
@@ -68,6 +83,10 @@ mod variants;
 mod wire;
 #[cfg(test)]
 mod auth_tests;
+#[cfg(all(test, feature = "sql"))]
+mod sql_tests;
+#[cfg(all(test, feature = "sql"))]
+mod sql_limits_tests;
 #[cfg(test)]
 mod auth_runtime_tests;
 #[cfg(test)]

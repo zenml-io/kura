@@ -122,6 +122,8 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     ("GET", "/v1/changes", Access::Read),
     ("GET", "/v1/search/count-by-agent", Access::Read),
     ("GET", "/v1/search/spans", Access::Read),
+    // `501` in builds without `--features sql`, so this table is the same in every build.
+    ("POST", "/v1/sql", Access::Read),
     ("GET", "/v1/rules", Access::Read),
     ("POST", "/v1/rules", Access::Admin),
     ("POST", "/v1/rules/dry-run", Access::Read),

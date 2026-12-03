@@ -167,6 +167,7 @@ pub(crate) fn route_table() -> RouteTable<ServerState> {
         .get("/v1/changes", handle_changes)
         .get("/v1/search/count-by-agent", handle_fts_count)
         .get("/v1/search/spans", handle_fts_search_spans)
+        .post("/v1/sql", crate::sql_http::handle_sql)
 }
 
 async fn handle_ui() -> Html<&'static str> {
