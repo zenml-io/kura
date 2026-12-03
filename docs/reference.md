@@ -16,7 +16,7 @@ Run `kura --help` to inspect the installed binary's options.
 | `--s3-access-key <KEY>` | `KURA_S3_ACCESS_KEY` | `kuraadmin` | S3 access key ID. |
 | `--s3-secret-key <SECRET>` | `KURA_S3_SECRET_KEY` | `kurabenchpassword` | S3 secret access key. |
 | `--s3-prefix <PREFIX>` | `KURA_S3_PREFIX` | `kura` | Key prefix inside the bucket (`<prefix>/CURRENT`, `<prefix>/runs/`, `<prefix>/annotations/`). |
-| `--s3-max-retries <N>` | — | `2` | S3 retry attempts on transient errors. |
+| `--s3-max-retries <N>` | — | `2` | S3 retry attempts on transient errors. object_store also retries `409 Conflict` on `If-Match` this many times, inside each of Kura's 4 attempts (3 Kura retries), so a persistent `409` costs `4 * (1 + N)` requests: 12 at the default, failing after roughly 1.5 to 2.7 s. See [storage answers](operations.md#how-kura-handles-each-storage-answer). |
 | `--cache-mb <MB>` | — | `512` | In-memory byte-range and sidecar cache budget in MiB. |
 | `--disk-cache-dir <PATH>` | `KURA_DISK_CACHE_DIR` | unset | Optional NVMe persistent cache directory (S3 mode only). |
 | `--disk-cache-mb <MB>` | — | `2048` | Maximum NVMe cache size in MiB. |
@@ -44,6 +44,19 @@ Run `kura --help` to inspect the installed binary's options.
 | `--rules-settled-ms <MS>` | `KURA_RULES_SETTLED_MS` | `30000` | How long a trace must receive no new spans before saved rules judge it, for rules without their own `settled_for_ms`. |
 | `--sql-memory-limit-mb <MB>` | `KURA_SQL_MEMORY_LIMIT_MB` | `256` | Memory one `POST /v1/sql` / `kura_sql` query may use (`16..=65536`); a query that needs more fails with `400`. Only used by `--features sql` builds. |
 | `--promote-attr <PATH:TYPE,...>` | `KURA_PROMOTE_ATTRS` | unset | Attributes written as typed `attr.<path>` Parquet columns plus `cols` sidecar numbers in new runs (`f64`, `i64`, `bool`, `string`; up to 32; repeatable). See [Promote attributes](instrumentation.md#promote-attributes-to-typed-columns). |
+
+### `kura check-store`
+
+`kura check-store` checks an object store (or a `--data-dir`) for what Kura's `CURRENT` protocol needs, then exits: `0` if every check passes (including `cleanup`, which needs `DeleteObject`), `1` if any fails, `2` if it could not run or a server flag was typed before `check-store`. Without a subcommand `kura` runs the server as above. See [Verify your object store](operations.md#verify-your-object-store-kura-check-store).
+
+| Flag | Environment variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--s3-endpoint`, `--s3-bucket`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `KURA_S3_*` | as for the server | The bucket and prefix to check. Probe objects go under `<prefix>/_kura_check_store/<ulid>/`; exactly those keys are deleted afterwards. A `user:password@` in the endpoint is printed as `***@`. |
+| `--s3-max-retries <N>` | — | `0` | Retries object_store makes on its own (5xx, timeouts, `409` on `If-Match`) before Kura's own `409` retries; `0` shows every raw `409`. |
+| `--data-dir <PATH>` | `KURA_DATA_DIR` | unset | Check a local data directory instead (takes its writer lock). |
+| `--concurrency <N>` | — | `16` | Concurrent `If-Match` writers per race round (`2..=256`). |
+| `--rounds <N>` | — | `5` | Race rounds (`1..=100`). |
+| `--json` | — | `false` | Print the report as JSON (`checks`, `race` counts of `412` / `409` answers and stale-ETag refusals, `cleanup` with `removed`, `leftover` and `errors`). |
 
 ## HTTP endpoints
 
@@ -132,7 +145,7 @@ See [Check every new trace with saved rules](querying.md#check-every-new-trace-w
 | `409 Conflict` | Manifest CAS conflict on a non-ingest operation, a rule name that already exists (`POST /v1/rules`), or `rules/CURRENT` changing under repeated concurrent edits. |
 | `412 Precondition Failed` | `If-Match` ETag mismatch on `/v1/annotations.parquet` (retry read). |
 | `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |
-| `503 Service Unavailable` | Storage unavailable, fenced out (`/v1/readyz`), ingest failover retry, or `/v1/tail` subscriber cap reached. |
+| `503 Service Unavailable` | Storage unavailable (including a store that answered `409 Conflict` to every one of Kura's retries, e.g. a locked bucket), fenced out (`/v1/readyz`), ingest failover retry, or `/v1/tail` subscriber cap reached. |
 | `504 Gateway Timeout` | Query exceeded `--query-timeout-secs`. |
 | `501 Not Implemented` | `POST /v1/sql` on a build without `--features sql`. |
 

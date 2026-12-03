@@ -12,6 +12,7 @@ pub mod auth;
 mod bloom;
 mod catalog;
 mod changes;
+pub mod check_store;
 mod cursor;
 mod dedup;
 mod disk_cache;
@@ -83,6 +84,12 @@ mod variants;
 mod wire;
 #[cfg(test)]
 mod auth_tests;
+#[cfg(test)]
+mod cas_conflict_tests;
+#[cfg(test)]
+mod check_store_tests;
+#[cfg(test)]
+mod s3_mock;
 #[cfg(all(test, feature = "sql"))]
 mod sql_tests;
 #[cfg(all(test, feature = "sql"))]

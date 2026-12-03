@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kura_engine::auth::AuthConfig;
 use kura_engine::{Config, Kura, PromotedAttrs, RuleWatcher, RuleWatcherConfig, S3Config};
 use tracing_subscriber::EnvFilter;
@@ -9,6 +11,9 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser, Debug)]
 #[command(name = "kura", about = "Kura S3-backed AI agent trace storage engine")]
 struct Cli {
+    /// Optional subcommand. Without one, `kura` runs the server with the flags below.
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, default_value = "127.0.0.1:18095")]
     listen: String,
     #[arg(long, env = "KURA_S3_ENDPOINT", default_value = "http://127.0.0.1:19000")]
@@ -19,7 +24,7 @@ struct Cli {
     s3_region: String,
     #[arg(long, env = "KURA_S3_ACCESS_KEY", default_value = "kuraadmin")]
     s3_access_key: String,
-    #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword")]
+    #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword", hide_env_values = true)]
     s3_secret_key: String,
     #[arg(long, env = "KURA_S3_PREFIX", default_value = "kura")]
     s3_prefix: String,
@@ -101,6 +106,58 @@ struct Cli {
     sql_memory_limit_mb: u64,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Check that an object store (or a --data-dir) supports what Kura needs: create-only PUTs,
+    /// one winner per conditional-write race, read-after-write and list-after-write. Exits 0 only
+    /// if every check passes.
+    CheckStore(kura_engine::check_store::CheckStoreArgs),
+}
+
+/// Parse the command line. A server flag typed BEFORE a subcommand (`kura --data-dir /x
+/// check-store`) is a usage error (exit 2): the subcommand has its own flags, so the server flag
+/// would be silently dropped and `check-store` would probe the default endpoint instead. Only
+/// flags typed on the command line count; `KURA_*` environment variables set for the server stay
+/// allowed (which is why this is not clap's `args_conflicts_with_subcommands`).
+fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut cmd = Cli::command();
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    if let Some(sub) = matches.subcommand_name() {
+        let typed: Vec<String> = cmd
+            .get_arguments()
+            .filter(|a| matches.value_source(a.get_id().as_str()) == Some(ValueSource::CommandLine))
+            .map(|a| format!("--{}", a.get_long().unwrap_or(a.get_id().as_str())))
+            .collect();
+        if !typed.is_empty() {
+            let msg = format!("{} must come after `{sub}`, not before it (e.g. `kura {sub} {}`)", typed.join(", "), typed[0]);
+            return Err(cmd.error(ErrorKind::ArgumentConflict, msg));
+        }
+    }
+    Cli::from_arg_matches(&matches)
+}
+
+/// `kura check-store`: print the report and exit 0 (all pass), 1 (a check failed) or 2 (could not run).
+async fn check_store(args: kura_engine::check_store::CheckStoreArgs) -> ! {
+    match kura_engine::check_store::run(&args).await {
+        Ok(report) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report).expect("report serializes"));
+            } else {
+                print!("{}", report.render_table());
+            }
+            std::process::exit(if report.passed() { 0 } else { 1 });
+        }
+        Err(e) => {
+            eprintln!("kura check-store could not run: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always write logs to stderr so `--mcp-stdio` JSON-RPC output on stdout is never corrupted.
@@ -113,7 +170,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    if let Some(Command::CheckStore(args)) = cli.command {
+        check_store(args).await;
+    }
     let auth_cfg = AuthConfig {
         admin_token: cli.admin_token.clone(),
         read_token: cli.read_token,
@@ -193,16 +253,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use clap::CommandFactory;
 
-    use super::Cli;
+    use super::{parse_cli, Cli, Command};
+
+    /// Server flags keep working without a subcommand; `check-store` takes its own flags.
+    #[test]
+    fn server_flags_and_check_store_subcommand_both_parse() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["kura", "--listen", "0.0.0.0:1", "--data-dir", "/tmp/x"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.listen, "0.0.0.0:1");
+        let cli = Cli::try_parse_from(["kura", "check-store", "--s3-bucket", "b", "--rounds", "2"]).unwrap();
+        let Some(super::Command::CheckStore(args)) = cli.command else { panic!("subcommand") };
+        assert_eq!((args.s3_bucket.as_str(), args.rounds, args.concurrency), ("b", 2, 16));
+    }
 
     /// `kura --help` prints `[env: NAME=value]` for env-backed flags unless the value is hidden;
     /// a token set in the environment must never show up there.
     #[test]
     fn token_flags_hide_env_values_in_help() {
         let cmd = Cli::command();
-        for id in ["admin_token", "read_token", "ingest_token"] {
+        for id in ["admin_token", "read_token", "ingest_token", "s3_secret_key"] {
             let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
             assert!(arg.is_hide_env_values_set(), "--{id} must set hide_env_values");
         }
+    }
+
+    /// A server flag before `check-store` would be dropped and the default endpoint probed
+    /// instead, so it is refused; the same flag after the subcommand, or set through `KURA_*`
+    /// environment variables, works.
+    #[test]
+    fn server_flags_before_a_subcommand_are_refused_but_env_vars_are_not() {
+        for argv in [&["kura", "--s3-bucket", "b", "check-store"][..], &["kura", "--data-dir", "/tmp/x", "check-store"]] {
+            let err = parse_cli(argv).unwrap_err();
+            assert_eq!((err.kind(), err.exit_code()), (clap::error::ErrorKind::ArgumentConflict, 2), "{argv:?}");
+            assert!(err.to_string().contains("must come after `check-store`"), "{err}");
+        }
+        let cli = parse_cli(["kura", "check-store", "--data-dir", "/tmp/x"]).unwrap();
+        let Some(Command::CheckStore(args)) = cli.command else { panic!("subcommand") };
+        assert_eq!(args.data_dir.as_deref(), Some(std::path::Path::new("/tmp/x")));
+        // The only test in this binary that touches the environment; the others pass every
+        // KURA_S3_BUCKET-backed flag they assert on explicitly.
+        unsafe { std::env::set_var("KURA_S3_BUCKET", "b") };
+        let cli = parse_cli(["kura", "check-store"]);
+        unsafe { std::env::remove_var("KURA_S3_BUCKET") };
+        let Some(Command::CheckStore(args)) = cli.unwrap().command else { panic!("subcommand") };
+        assert_eq!(args.s3_bucket, "b");
     }
 }

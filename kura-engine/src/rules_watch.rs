@@ -55,7 +55,7 @@ use crate::model::{KuraError, Result, TraceId};
 use crate::rules::{SavedRule, DEFAULT_SETTLED_FOR_MS};
 use crate::rules_eval::{RuleVerdict, Scope};
 use crate::run::load_routes;
-use crate::store::PutOutcome;
+use crate::store::CasOutcome;
 
 pub(crate) const STATE_KEY: &str = "rules/STATE";
 const STATE_SAVE_EVERY_MS: i64 = 2_000;
@@ -198,7 +198,7 @@ impl WatchState {
                 None => kura.io.put_if_absent(&key, bytes.clone()).await?,
             };
             match put {
-                PutOutcome::Stored { etag } => {
+                CasOutcome::Stored { etag } => {
                     self.state_etag = Some(etag);
                     self.saved = Some(resume);
                     self.last_save_ms = now;
@@ -206,7 +206,7 @@ impl WatchState {
                 }
                 // Another writer saved first. A fenced-out writer stops here; otherwise keep the
                 // stored position when it is not behind ours, or write ours over it.
-                PutOutcome::PreconditionFailed => {
+                CasOutcome::PreconditionFailed => {
                     if kura.is_fenced_out() {
                         return Err(KuraError::ManifestConflict(format!("rule watcher was fenced out; {STATE_KEY} is left to the new writer")));
                     }

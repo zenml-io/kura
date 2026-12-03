@@ -326,6 +326,11 @@ async fn dst_export_conform_trace() {
     assert!(replica.refresh_replica().await.unwrap());
     rec!(Some("ReplicaRefresh"), None);
 
+    // Its WAL upload and its CURRENT CAS each first get 409 Conflict. RunIo re-sends the same
+    // conditional PUT in place (store.rs `retry_conflicts`); a refused request changes no spec
+    // variable, so the spec sees one plain WalUpload + WalPutSuccess.
+    store.force_conflicts("dst/runs/", 1);
+    store.force_next_current_fault(FaultAction::Conflict409);
     writer_a
         .ingest(SpanBatch {
             batch_id: Some("conform-b2".into()),
@@ -333,6 +338,7 @@ async fn dst_export_conform_trace() {
         })
         .await
         .unwrap();
+    assert_eq!(store.conflicts_injected(), 2, "the WAL upload and the CURRENT CAS each got one 409");
     g.acked_payloads.insert("w2");
     g.uploads += 1;
     rec!(None, None);

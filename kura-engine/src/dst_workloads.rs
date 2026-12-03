@@ -280,6 +280,11 @@ async fn assert_workload_invariants(
 }
 
 async fn run_workload(seed: u64) {
+    run_workload_with(seed, 0).await;
+}
+
+/// The workload; `conflict_permille > 0` also answers that share of conditional PUTs with 409.
+pub(crate) async fn run_workload_with(seed: u64, conflict_permille: u16) {
     let mut rng = DetRng::new(seed ^ 0x5eed_0a77);
     let store = FaultyCasStore::new(seed ^ 0x0bad_cafe);
     let base_ms = SystemTime::now()
@@ -303,6 +308,7 @@ async fn run_workload(seed: u64) {
     next_trace += 1;
     let mut next_batch: u64 = 0;
     store.set_fault_rates(180, 120, 100, 80);
+    store.set_conflict_permille(conflict_permille);
 
     for step in 0..50usize {
         let op = rng.u8_below(100);

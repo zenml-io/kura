@@ -2,6 +2,7 @@
 \* Formal TLA+ model of Kura's S3 / LocalCasStore manifest coordination protocol:
 \*   - Single-writer fencing via `CURRENT` ETag CAS (`If-Match` / `If-None-Match`)
 \*   - Lost-response and delayed-PUT reconciliation (`reconcile_current`)
+\*   - `409 Conflict` ("conflict, retry") answers to conditional PUTs (issue #22)
 \*   - Bounded-RAM compaction & retention retirement persisted in `CURRENT.retired_runs`
 \*   - Late annotation batches (`annotations/{ulid}.kannot`, `CURRENT.annotation_runs`) with
 \*     `idempotency_key` dedup via `CURRENT.recent_ops`, and annotation compaction
@@ -11,8 +12,8 @@
 \*   - Multi-generation reader pins (`Weak<Manifest>`) & read-only replica polling lag
 \*   - Safe non-recursive orphan GC over `runs/` AND `annotations/` with pre-delete fencing CAS
 \*
-\* Synced to commit: b9af73978e47b212fd869ce27ba6daa14761e7e5
-\* Covered-files digest (SHA-256): 4d28639abba350751ef20c6ad5f8e63c1f86ea46a939ea00c4611d5a59a41e92
+\* Synced to commit: 65464b805da684cbc951394b51480dbd4e78b02a
+\* Covered-files digest (SHA-256): b123f0448163b4ef004ac56749ca9d7e6fb278af317e5b980b0eeee24e9cbef0
 \*   (kura-engine/src/{catalog.rs, engine.rs, local_store.rs, store.rs}; machine-checked by
 \*   `uv run scripts/check_manifest_sync.py`, which recomputes the digest and must match SKILL.md)
 \* Model checker: everystate 0.4.2 (`everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla`)
@@ -66,6 +67,25 @@
 \*   - reclaim_revoked_immediately deletes EVERY locally retired key whose local readers drained,
 \*     not only the revoked runs (catalog.rs:1736-1745, 1757-1770), and skips deletion grace. See
 \*     GdprReclaim for the exact scope checked by FencedWriterNeverMutatesOrDeletesLive.
+\*   - A conditional PUT has a THIRD answer besides stored and 412: `409 Conflict`, meaning the
+\*     store refused the request without writing it (S3 ConditionalRequestConflict, R2 locked
+\*     bucket). RunIo::put_if_match / put_if_absent (store.rs:325-341) re-send the SAME request
+\*     (same body, same If-Match ETag) up to CONFLICT_ATTEMPTS times (store.rs:71, 351-371) while
+\*     still holding publish_gate. A 409 that a later attempt gets past is a stutter: a refused
+\*     request changes no variable, and re-sending the same conditional PUT later is exactly a
+\*     CAS step taken later, which every *PutSuccess / *Put412 step already covers (if CURRENT
+\*     moved meanwhile, the re-sent request gets 412 and the caller reconciles as usual). When
+\*     every attempt gets 409, settle (store.rs:602-611) returns an error, so the caller takes its
+\*     ambiguous Err(orig_err) arm and reconciles: WalPutConflict, CompactPutFailed,
+\*     RwPutConflict, ZmPutConflict and GcPutConflict. Unlike a lost response nothing reached S3
+\*     and nothing is left in flight. All but GcPutConflict share the MaxLostResp budget with lost
+\*     responses, delayed PUTs and failed PUTs (one budget of ambiguous outcomes per behaviour)
+\*     and are switched on by ConflictAnswers (every config except .spans, which keeps its
+\*     pre-#22 state space to stay inside the CI memory budget; the main config covers spans too).
+\*     Paths with no ambiguous-outcome step in the model stay that way: a takeover PUT in
+\*     open_with_clock that gets 409 every time fails the open (catalog.rs:324-341; B stays
+\*     unstarted, a stutter); ExpireRun models only the CAS that lands; finish_feed returns on any
+\*     error (catalog.rs:1259) and is out of scope (data only).
 
 EXTENDS Integers, FiniteSets, Sequences
 
@@ -81,8 +101,9 @@ CONSTANTS
     RetainPayloads, \* Model checking: {"w2"} (payloads content-aware retention keeps)
     MaxEtag,        \* Model checking: 6
     MaxGen,         \* Model checking: 5
-    MaxLostResp,    \* Model checking: 1
-    MaxUploads      \* Model checking: 2 (client WAL + annotation uploads per behaviour)
+    MaxLostResp,    \* Model checking: 1 (ambiguous CAS outcomes: lost response, delayed PUT, failed PUT, 409 x CONFLICT_ATTEMPTS)
+    MaxUploads,     \* Model checking: 2 (client WAL + annotation uploads per behaviour)
+    ConflictAnswers \* Model checking: TRUE (conditional PUTs may answer 409 on every attempt; FALSE in .spans for its memory budget)
 
 None == "none"
 Pii == "pii"
@@ -146,7 +167,7 @@ VARIABLES
     gdpr_removed,       \* SUBSET (Payloads \cup AnnOps): removed from CURRENT by a GDPR CAS that landed
     gdpr_acked,         \* SUBSET (Payloads \cup AnnOps): removals acknowledged to the delete caller
     gdpr_licensed,      \* SUBSET AllObjs: objects the GDPR immediate reclaim deleted (grace skipped)
-    lost_resp_count,    \* 0..MaxLostResp
+    lost_resp_count,    \* 0..MaxLostResp (lost responses + delayed / failed PUTs + exhausted 409s)
     fenced_mutated_cur, \* BOOLEAN: true if a non-owner ever mutated s3_current
     fenced_deleted_obj  \* BOOLEAN: true if a fenced writer ever deleted a live/pinned/in-grace object
 
@@ -274,7 +295,7 @@ AdoptView(w) ==
     /\ w_ops' = [w_ops EXCEPT ![w] = s3_current.ops \cap AnnOps]
     /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
 
-\* Best-effort deletes of objects this operation uploaded itself (delete_best_effort, store.rs:556)
+\* Best-effort deletes of objects this operation uploaded itself (delete_best_effort, store.rs:585)
 CleanupUploads(w, objs) ==
     /\ s3_runs' = s3_runs \ objs
     /\ s3_anns' = s3_anns \ objs
@@ -467,6 +488,24 @@ WalPut412(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
+\* publish_wal's put_if_match got 409 Conflict on every one of its CONFLICT_ATTEMPTS requests
+\* (store.rs:351-371) and returned an error (store.rs:602-611), so publish_wal takes its ambiguous
+\* Err(orig_err) arm (catalog.rs:1168-1216). Nothing reached S3 and no request is in flight.
+WalPutConflict(w) ==
+    /\ ConflictAnswers
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "wal_uploaded"
+    /\ ~CompHoldsGate(w)
+    /\ lost_resp_count < MaxLostResp
+    /\ w_pc' = [w_pc EXCEPT ![w] = "wal_put_ambig"]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
 \* reconcile_current inside publish_wal (catalog.rs:985-1026, 1118-1216)
 \* Always checks fence_nonce FIRST (catalog.rs:1002-1011). On FencedOut, returns Uncertain
 \* so a fenced writer never issues S3 DELETEs (catalog.rs:1151-1159, 1204-1208; engine.rs:1039-1042).
@@ -522,7 +561,7 @@ WalReconcileTransientFail(w) ==
        >>
 
 \* ---------------------------------------------------------------------------
-\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (RunIo::put_if_match, store.rs:339-377)
+\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (RunIo::put_if_match, store.rs:332-341, 389-404)
 \* ---------------------------------------------------------------------------
 DeliverDelayedPut(p) ==
     /\ p \in delayed_puts
@@ -657,8 +696,9 @@ CompactPutLostResponse(w) ==
         acked_payloads, expired_payloads, new_ghosts, fenced_deleted_obj
        >>
 
-\* publish_compaction If-Match PUT fails with a transport error and never reaches S3 (the
-\* Err(orig_err) arm, catalog.rs:1388). The PUT is not modelled as landing later.
+\* publish_compaction If-Match PUT fails with a transport error and never reaches S3, or gets
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:351-371, 602-611): the Err(orig_err)
+\* arm, catalog.rs:1388. The PUT is not modelled as landing later.
 CompactPutFailed(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "compact_uploaded"
@@ -1086,6 +1126,24 @@ RwPut412(w, s) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:351-371, 602-611): the ambiguous
+\* Err(orig_err) arm (catalog.rs:1502, 1694). Nothing reached S3 and no request is in flight.
+RwPutConflict(w, s) ==
+    /\ ConflictAnswers
+    /\ w_state[w] = "active"
+    /\ PcOf(w, s) = "rw_uploaded"
+    /\ GateFree(w, s)
+    /\ RwPrecheckOK(w, s)
+    /\ lost_resp_count < MaxLostResp
+    /\ SetPc(w, s, "rw_put_ambig")
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ UNCHANGED <<
+        s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, slot_rw_vars,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
 \* change_present closures: annotation op_id OR batch id (catalog.rs:1463-1466); unique
 \* rewrite op_id (catalog.rs:1655-1657).
 RwPresent(w, s) ==
@@ -1297,6 +1355,23 @@ ZmPut412(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:351-371, 602-611): fencing_cas's
+\* ambiguous Err(orig_err) arm (catalog.rs:787-792). Nothing reached S3 and nothing is in flight.
+ZmPutConflict(w) ==
+    /\ ConflictAnswers
+    /\ ZmAttempt(w)
+    /\ ZmBudget(w)
+    /\ lost_resp_count < MaxLostResp
+    /\ w_pc' = [w_pc EXCEPT ![w] = "zm_ambig"]
+    /\ w_rw' = [w_rw EXCEPT ![w] = ZmDesc(w)]
+    /\ lost_resp_count' = lost_resp_count + 1
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight,
+        w_gc_candidates, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
 \* change_present for the zero-match fence (catalog.rs:765-768): generation reached the target AND
 \* CURRENT lists exactly the runs and annotation batches we scanned. Without the second clause,
 \* any same-owner commit that reached the target generation (for example a delayed WAL PUT that
@@ -1435,6 +1510,26 @@ GcConfirmCas(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
+\* GC's fencing PUT got 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:351-371,
+\* 602-611), so fencing_cas reconciles in its Err(orig_err) arm (catalog.rs:789-792). A changed
+\* CURRENT is handled exactly like the 412 branches of GcConfirmCas above. If CURRENT still holds
+\* our ETag (or the reconcile GET fails), fencing_cas returns the error and run_gc_and_retention
+\* stops before deleting anything (engine.rs:2864): GC gives up. Not budgeted (a locked bucket
+\* makes every GC give up, and giving up changes no stored state), so a 409 on GC's fence combines
+\* with a lost response or delayed PUT elsewhere in the same behaviour even when MaxLostResp = 1.
+GcPutConflict(w) ==
+    /\ ConflictAnswers
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "gc_listed"
+    /\ ~CompHoldsGate(w)
+    /\ w_pc' = [w_pc EXCEPT ![w] = "idle"]
+    /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = {}]
+    /\ UNCHANGED <<
+        comp_vars, s3_runs, s3_anns, s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_inflight, w_rw, reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
+       >>
+
 \* One io.delete_object of the delete loop (engine.rs:2841-2853). The loop runs no ownership check,
 \* so another writer may take over, and delayed PUTs, rewrites and replica polls may interleave,
 \* between the fence and any delete. The fence advanced the ETag, so no delayed PUT can publish a
@@ -1548,6 +1643,7 @@ Next ==
         \/ WalPutLostResponse(w)
         \/ WalPutDelayedTimeout(w)
         \/ WalPut412(w)
+        \/ WalPutConflict(w)
         \/ WalReconcile(w)
         \/ WalReconcileTransientFail(w)
         \/ \E inputs \in SUBSET (w_live[w] \cap WalRuns) : CompactUpload(w, inputs)
@@ -1568,6 +1664,7 @@ Next ==
             \/ RwPutLostResponse(w, s)
             \/ RwPutDelayed(w, s)
             \/ RwPut412(w, s)
+            \/ RwPutConflict(w, s)
             \/ RwReconcile(w, s)
             \/ RwReconcileTransientFail(w, s)
         \/ GdprReclaim(w)
@@ -1575,10 +1672,12 @@ Next ==
         \/ ZmPutLostResponse(w)
         \/ ZmPutDelayed(w)
         \/ ZmPut412(w)
+        \/ ZmPutConflict(w)
         \/ ZmReconcile(w)
         \/ ZmReconcileTransientFail(w)
         \/ GcStartAndList(w)
         \/ GcConfirmCas(w)
+        \/ GcPutConflict(w)
         \/ \E x \in w_gc_candidates[w] : GcDeleteCandidate(w, x)
         \/ ReaderPin(w)
         \/ ReaderUnpin(w)
@@ -1640,7 +1739,7 @@ NoLostCommittedWrites ==
     (acked_payloads \ expired_payloads \ gdpr_removed) \subseteq CoveredPayloads(s3_current.live)
 
 \* Invariant 5: A writer that still owns CURRENT (s3_current.nonce = w) is never falsely marked
-\* fenced out after a lost CURRENT PUT response.
+\* fenced out after a lost CURRENT PUT response or a 409 Conflict answer.
 \* Harm if broken: a single transient network blip permanently wedges the sole live writer.
 OwnerNeverFalselyFenced ==
     \A w \in Writers : (s3_current.nonce = w) => (w_state[w] = "active")

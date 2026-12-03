@@ -4,8 +4,8 @@ Kura replaces Postgres with a single `CURRENT` manifest file stored on S3 (or lo
 
 We verify Kura's coordination protocol with **three complementary checks**:
 
-1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **17,486,441 states generated, 3,442,548 distinct states, depth 25, 0 errors in 40s on 2 workers, 2.44 GB**); two larger configs run locally (the largest checks 19.2M distinct states). See [How to Run](#how-to-run).
-2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs), [`dst_workloads.rs`](../kura-engine/src/dst_workloads.rs), [`dst_conform.rs`](../kura-engine/src/dst_conform.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
+1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, `409 Conflict` answers, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **18,752,548 states generated, 3,474,726 distinct states, depth 25, 0 errors in 47s on 2 workers, 2.94 GB max RSS**); two larger configs run locally (the largest checks 19.3M distinct states). See [How to Run](#how-to-run).
+2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs), [`dst_workloads.rs`](../kura-engine/src/dst_workloads.rs), [`dst_conform.rs`](../kura-engine/src/dst_conform.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, `409 Conflict` answers, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
 3. **Crash after every storage write** ([`kura-engine/src/crash_tests.rs`](../kura-engine/src/crash_tests.rs), [`crash_harness.rs`](../kura-engine/src/crash_harness.rs), [`crash_checks.rs`](../kura-engine/src/crash_checks.rs)) — kills the real writer right after (or right before) each single storage write of seven fixed workloads, in S3 mode and `--data-dir` mode, then reopens it and compares what it serves with a plain in-memory reference. See [Crash After Every Storage Write](#crash-after-every-storage-write).
 
 The three fail in different ways. The TLA+ model checks every ordering of protocol steps, but on a simplified description of the code. The seeded simulation runs the real code, but random seeds reach some crash moments and not others. The crash suite runs the real code at every crash moment, but only for fixed workloads.
@@ -20,7 +20,7 @@ The three fail in different ways. The TLA+ model checks every ordering of protoc
 | `NoDeletedPinnedOrReplicaRun` | No run pinned by an active reader (`Weak<Manifest>`), no in-grace entry in `CURRENT.retired_runs`, and no read-only replica live/in-grace run is deleted out from under it. One stated exception: objects a GDPR delete purges immediately (`reclaim_revoked_immediately`) skip the grace window for the in-grace and replica clauses, never for the owner's pins. | Active trace queries or DuckDB HTTP Range reads fail mid-scan with `404`. |
 | `FencedWriterNeverMutatesOrDeletesLive` | Once Writer B fences `CURRENT` with a new `fence_nonce`, stale Writer A never mutates `CURRENT` and never deletes objects belonging to Writer B (live, pinned or in grace). Exact scope for the GDPR immediate reclaim: its deletes, revoked or not, are checked against "live in `CURRENT` or pinned by B's readers" only, because the Rust reclaim deletes every locally retired key (see [open follow-up](#open-follow-up-the-gdpr-reclaim-deletes-non-revoked-runs-early)). | Split-brain overwrite or silent data loss after failover. |
 | `NoLostCommittedWrites` | Every WAL batch acknowledged with `Ok(CommitReceipt)` (and not expired by retention or removed by a GDPR delete) remains covered by `CURRENT.live_runs` across failover, compaction, rewrites, and GC. The model tracks runs, not rows: compaction may drop a row copy that a newer copy of the same `(trace_id, span_id)` supersedes, and the span stays covered by that newer copy (`dedup.rs`). | Acknowledged agent traces vanish silently. |
-| `OwnerNeverFalselyFenced` | A writer that still owns `CURRENT` (`fence_nonce` matches) is never falsely marked fenced after a lost `CURRENT` PUT response. | A single network blip permanently wedges the sole live writer. |
+| `OwnerNeverFalselyFenced` | A writer that still owns `CURRENT` (`fence_nonce` matches) is never falsely marked fenced after a lost `CURRENT` PUT response or a `409 Conflict` answer. | A single network blip permanently wedges the sole live writer. |
 | `NoResurrectedDeletedData` | Once a GDPR delete is acknowledged (including a zero-match delete; either kind of ack also covers subject data whose upload call had already returned), no live run holds the deleted spans and no live annotation batch holds the deleted annotations, across failover, delayed PUTs, compaction, retention, and GC. | Erased personal data comes back and is served again. |
 | `NoLostCommittedAnnotations` | Every annotation batch acknowledged with `Ok(AnnotationReceipt)` (and not removed by a GDPR delete) stays in `CURRENT.annotation_runs`, including a batch published while annotation compaction is preparing. The model uses distinct batches with distinct keys; latest-wins supersession of the same `(target, key, source)` is not modelled. | Evaluator scores the client was told were saved silently disappear. |
 | `NoDanglingAnnotationRef` | Every `.kannot` object listed in `CURRENT` exists in storage. | Every annotation query and `kura_annotations` scan fails with `404`. |
@@ -138,6 +138,30 @@ The fix: a zero-output compaction records a unique `compact:{ulid}` op id in `CU
 | M6 | Model: zero-output `CompactReconcile` treats an empty output list as present (the pre-fix `publish_compaction`) | `everystate` `.core` | exit `12`, `NoDanglingCurrentRef` violated in 11 states: `WalUpload(A, w2)` → publish → `WalResendUpload(A, w1, w2)` → publish → `CompactDropAll(A, {w2})` → `CompactPutFailed(A)` → `CompactReconcile(A)` retires the still-live `w2` → `GraceExpire` → `ReclaimDrained(A)` deletes it |
 | R6 | Rust: the zero-output `present` closure returns `true` | `cargo test dedup_regress_tests` | `zero_output_compaction_whose_put_never_lands_keeps_its_input` and `zero_output_compaction_after_412_retries_and_commits` fail |
 
+### Conflict-retry answers (issue #22)
+
+Real object stores give a conditional PUT a third answer besides "stored" and `412`: `409 Conflict`, "I refused this request without writing it, retry" (reported for AWS S3 when conditional writes on one key race, and for a locked Cloudflare R2 bucket). The model used to assume only two answers. Now `RunIo` re-sends the same request up to 4 times on `409` and then fails with a storage error (`store.rs` `retry_conflicts`, `settle`; behaviour per caller in [ARCHITECTURE.md](ARCHITECTURE.md#decision-storage-answers-and-409-conflict-issue-22)).
+
+How the model covers it:
+
+- **A `409` that a later attempt gets past needs no step.** The refused request changed nothing, and re-sending the same conditional PUT later is exactly a CAS step taken later, which `*PutSuccess` / `*Put412` already explore at every point. The DST conform trace contains one such ingest (its WAL upload and its `CURRENT` CAS each get one `409` first), and `everystate conform` maps it to a plain `WalUpload` + `WalPutSuccess`.
+- **A `409` on every attempt is a new step per CAS kind:** `WalPutConflict`, `RwPutConflict` (annotations, GDPR delete, retention rewrite, annotation compaction), `ZmPutConflict` and `GcPutConflict`; `CompactPutFailed` already modelled "the compaction PUT fails and never reaches S3". Each sends the writer to its ambiguous reconcile phase with `CURRENT` unchanged and nothing in flight. All but `GcPutConflict` share the `MaxLostResp` budget with lost responses and delayed / failed PUTs. `GcPutConflict` (GC gives up) is unbudgeted, so a `409` on GC's fence combines with a delayed PUT in CI.
+- **`ConflictAnswers`** switches these steps on in every config except `.spans`, which keeps exactly its pre-#22 state space (5,393,704 distinct states) because it was already close to the 4.5 GB CI budget. With the steps on, `.spans` also passes (5,545,768 distinct states with `GcPutConflict` budgeted; one local run).
+- With every conflict step unbudgeted (a locked bucket answering `409` forever, plus one lost response), main, `.annotations` and `.core` also pass locally: 7.60M, 14.26M and 4.36M distinct states. That is too big for CI, so CI uses the shared budget. Two ambiguous outcomes in one behaviour, one of them a `409` on a non-GC CAS, are therefore checked only by `.annotations_deep` (`MaxLostResp = 2`).
+
+| # | Mutation | Checker | Result |
+|---|---|---|---|
+| M7 | Model: `WalPutConflict` acknowledges the batch as if stored (a `409` treated as success) | `everystate` `.core` | exit `12`, `NoLostCommittedWrites` in 3 states: `WalUpload(A, w1)` → `WalPutConflict(A)` |
+| M8 | Model: `WalPutConflict` marks the writer fenced (a `409` read as "another writer took over") | `everystate` `.core` | exit `12`, `OwnerNeverFalselyFenced` in 3 states |
+| M9 | Model: a WAL upload refused with `409` on `If-None-Match` counts as uploaded (the pre-#22 `put_if_absent`, which read object_store's `AlreadyExists` as "already there") | `everystate` `.core` | exit `12`, `NoDanglingCurrentRef` in 3 states: `WalUploadMisread(A, w1)` → `WalPutSuccess(A)` publishes a run that does not exist |
+| M10 | Model: `ZmPutConflict` acknowledges the zero-match delete without its fence landing | `everystate` main config | exit `12`, `NoResurrectedDeletedData` in 5 states: `WriterBOpen` → B publishes the subject → stale A's fence gets `409` and acks |
+| M11 | Model: `RwPutConflict` acknowledges the annotation batch without its CAS landing | `everystate` main config | exit `12`, `NoLostCommittedAnnotations` in 3 states |
+| M12 | Model: `GcPutConflict` goes on to delete its candidates (a `409` fence treated as done) | `everystate` main config | exit `12`, `NoDanglingCurrentRef` in 8 states: delayed WAL PUT → reconcile → `GcStartAndList` → delayed PUT lands → `GcPutConflict` → delete. While `GcPutConflict` shared the budget, only `.annotations_deep` caught this, which is why it is unbudgeted. |
+| R7 | Rust: `try_put_if_absent` reads every `AlreadyExists` as "already there" (drop the `is_http_conflict` arm) | `cargo test cas_conflict` | 4 fail: `http_create_409_is_not_mistaken_for_already_exists`, `spurious_409_on_object_uploads_is_retried_and_never_publishes_a_missing_object`, `rules_current_and_state_cas_retry_past_409_and_fail_cleanly_when_it_persists`, `dst_simulation_and_workload_with_random_409s` |
+| R8 | Rust: no in-place retry (`retry_conflicts` gives up after the first `409`) | `cargo test cas_conflict` | 5 fail, including `spurious_409_on_every_current_cas_never_fences_the_sole_owner` and `takeover_plus_409_still_fences_the_stale_writer` |
+
+Every mutation was applied to a scratch copy (model) or the working tree (Rust), checked, and reverted.
+
 ---
 
 ## Crash After Every Storage Write
@@ -213,17 +237,20 @@ KURA_CRASH_ITERS=1 KURA_CRASH_OP=4 KURA_CRASH_MODE=applied cargo test --manifest
 ```bash
 # 1. Exhaustive TLA+ model checks (everystate 0.4.2). CI configs, 2 workers, measured with
 #    /usr/bin/time -l on an ARM64 laptop (peak RSS must stay <= 4.5 GB for a 7 GB CI runner):
-#    main (every feature, 2 writers):  17.49M generated / 3.44M distinct, depth 25, 40s, 2.44 GB
-#    .annotations (1 writer, deep):     8.37M generated / 2.23M distinct, depth 26, 18s, 1.28 GB
-#    .spans (2 writers, two rewrites): 29.77M generated / 5.39M distinct, depth 27, 66s, 4.15 GB
-#    .core (pre-annotation scope):     17.21M generated / 3.29M distinct, depth 25, 42s, 2.29 GB
+#    main (every feature, 2 writers):  18.75M generated / 3.47M distinct, depth 25, 47s, 2.94 GB
+#    .annotations (1 writer, deep):     8.84M generated / 2.28M distinct, depth 26, 22s, 1.60 GB
+#    .spans (2 writers, two rewrites): 29.77M generated / 5.39M distinct, depth 27, 68s, 4.56 GB (*)
+#    .core (pre-annotation scope):     18.13M generated / 3.31M distinct, depth 24, 47s, 2.63 GB
+#    (*) .spans is unchanged by #22 (ConflictAnswers = FALSE). Max RSS of this same state space
+#        ranged from 2.76 to 4.56 GB across four runs on one laptop (peak memory footprint 3.87 to
+#        4.23 GB), depending on memory pressure from other processes.
 for c in "" .annotations .spans .core; do
   /usr/bin/time -l everystate -workers 2 -deadlock \
     -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
 done
 #    Local-only deep configs, 4 workers (too big for CI):
-#    .deep (previous main bounds):          96.33M generated / 19.17M distinct, depth 30, 133s, 12.92 GB
-#    .annotations_deep (2 lost responses):  64.90M generated / 16.22M distinct, depth 30, 79s, 8.53 GB
+#    .deep (previous main bounds):          103.67M generated / 19.38M distinct, depth 30, 176s, 13.15 GB peak footprint
+#    .annotations_deep (2 lost responses):   71.72M generated / 17.27M distinct, depth 29, 92s, 9.66 GB peak footprint
 for c in .deep .annotations_deep; do
   everystate -workers 4 -deadlock -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
 done

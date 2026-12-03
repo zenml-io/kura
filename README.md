@@ -189,6 +189,12 @@ Or run against S3 with a persistent local NVMe cache:
   --disk-cache-mb 2048
 ```
 
+Before deploying on a bucket, check that it gives Kura what it needs (create-only writes, one winner per conditional-write race, read-after-write, list-after-write); see the [compatibility table](docs/operations.md#object-store-compatibility):
+
+```bash
+./target/release/kura check-store --s3-endpoint https://s3.us-east-1.amazonaws.com --s3-bucket kura-traces --s3-prefix prod
+```
+
 Send real gzipped OpenTelemetry traces from Python (`opentelemetry-sdk`):
 
 ```bash
