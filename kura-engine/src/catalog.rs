@@ -722,11 +722,16 @@ impl Catalog {
             let target_gen = gate.manifest.generation + 1;
             let mut next = gate.manifest.clone();
             next.generation = target_gen;
-            self.prune_manifest_retired(&mut next);
+            // Zero-match delete advances only the generation so it never prunes or caps
+            // `revoked_run_ids` while an earlier revoked run is still pinned on disk.
+            if expected_gen.is_none() {
+                self.prune_manifest_retired(&mut next);
+            }
             let body = encode_manifest(&next)?;
-            let ours = ids(&next);
-            let landed =
-                |m: &Manifest| m.generation >= target_gen && (expected_gen.is_none() || ids(m) == ours);
+            let ours = expected_gen.map(|_| ids(&next));
+            let landed = |m: &Manifest| {
+                m.generation >= target_gen && ours.as_ref().is_none_or(|o| ids(m) == *o)
+            };
 
             let reconciled = match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
                 Ok(PutOutcome::Stored { etag: new_etag }) => {
@@ -764,6 +769,9 @@ impl Catalog {
                     gate.etag = etag;
                     gate.manifest = manifest.clone();
                     self.install_view(manifest, Vec::new());
+                    if expected_gen.is_some_and(|g| g != gate.manifest.generation) {
+                        return Ok(None);
+                    }
                 }
                 ReconcileState::CommittedThenFenced { .. } | ReconcileState::FencedOut => {
                     return Err(fenced_err());

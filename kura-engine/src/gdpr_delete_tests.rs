@@ -276,9 +276,11 @@ async fn zero_match_delete_fences_delayed_wal_put() {
     let x = 42;
     let a = writer_with_in_flight_trace(&store, x).await;
 
+    let before_gen = a.stats().generation;
     let report = a.delete_data(&delete_trace(x)).await.unwrap();
     assert_eq!(report.spans_deleted, 0);
     assert!(report.purged_immediately);
+    assert!(report.generation > before_gen, "zero-match fence must advance generation");
 
     // The delayed PUT finally reaches S3 after the GDPR ack: it MUST NOT resurrect trace X.
     assert_precondition_failed(&store.release_held().await);
@@ -385,4 +387,55 @@ async fn read_only_replica_rejects_delete_before_any_cas() {
     let err = replica.delete_data(&delete_trace(48)).await.unwrap_err();
     assert!(matches!(err, KuraError::ReadOnly(_)), "got {err:?}");
     assert_eq!(store.held_count(), 0, "read-only replica must not attempt a CURRENT PUT");
+}
+
+#[tokio::test]
+async fn zero_match_delete_preserves_revoked_run_ids_above_cap() {
+    let store = Arc::new(HoldingStore::default());
+    let a = open(&store, false).await;
+    a.ingest(SpanBatch { batch_id: Some("erased".into()), spans: vec![span(50, 50)] })
+        .await
+        .unwrap();
+    let revoked_id = a.pin_manifest().live_runs[0].id.clone();
+
+    // Hold a reader pin so the deleted run stays in `retired_runs` and on disk while revoked.
+    let _pin_a = a.pin_manifest();
+    let del = a.delete_data(&delete_trace(50)).await.unwrap();
+    assert_eq!(del.spans_deleted, 1);
+    assert!(!del.purged_immediately);
+
+    // Pad `revoked_run_ids` to 4,097 entries (with `revoked_id` oldest at index 0), simulating a
+    // bulk delete that exceeded the 4,096 prune cap while a reader pin kept the retired run alive.
+    let path = ObjPath::from(CURRENT_KEY);
+    let raw = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut manifest: crate::catalog::Manifest = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(manifest.revoked_run_ids.first().map(String::as_str), Some(revoked_id.as_str()));
+    for i in 0..4_096 {
+        manifest.revoked_run_ids.push(format!("01ZZZEXTRA{i:016}"));
+    }
+    let body = serde_json::to_vec(&manifest).unwrap();
+    store.inner.put(&path, PutPayload::from_bytes(Bytes::from(body))).await.unwrap();
+
+    // Writer B inherits the retired run and all 4,097 revocations, then runs a zero-match delete.
+    let b = open(&store, false).await;
+    let _pin_b = b.pin_manifest();
+    assert!(
+        b.read_run_range(&revoked_id, 0, 8).await.unwrap().is_none(),
+        "revoked run must be refused before zero-match delete"
+    );
+
+    let before_gen = b.stats().generation;
+    let zero = b.delete_data(&delete_trace(999)).await.unwrap();
+    assert_eq!(zero.spans_deleted, 0);
+    assert!(zero.generation > before_gen);
+
+    // Zero-match fence must NOT prune `revoked_run_ids`: the pinned revoked run stays unreadable.
+    assert!(
+        b.pin_manifest().revoked_run_ids.contains(&revoked_id),
+        "zero-match fence dropped an active revocation"
+    );
+    assert!(
+        b.read_run_range(&revoked_id, 0, 8).await.unwrap().is_none(),
+        "pinned revoked run became readable again after zero-match delete"
+    );
 }
