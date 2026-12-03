@@ -241,6 +241,16 @@ impl FaultyCasStore {
         Some((manifest, etag))
     }
 
+    pub(crate) async fn read_raw_bytes(&self, key: &str) -> Bytes {
+        self.inner
+            .get(&ObjPath::from(key))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    }
+
     pub(crate) async fn live_run_keys_in_store(&self) -> BTreeSet<String> {
         self.keys_under("runs").await
     }

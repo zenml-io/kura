@@ -15,7 +15,8 @@ use ulid::Ulid;
 use crate::aggregate::execute_aggregate_query;
 use crate::catalog::{
     effective_annotations, encode_annotations_parquet, encode_annotations_zstd,
-    load_all_annotations, AnnotationRunRef, Catalog, WalPublishError, WalPublishResult,
+    load_all_annotations, stamped_annotation_batch, AnnotationRunRef, Catalog, WalPublishError,
+    WalPublishResult,
 };
 use crate::metrics::Metrics;
 use crate::model::{
@@ -1434,6 +1435,8 @@ impl Kura {
                 comment,
                 source,
                 created_at_ms: now_ms,
+                commit_gen: 0,
+                batch_index: anns.len() as u32,
             });
         }
         let count = anns.len();
@@ -1451,6 +1454,7 @@ impl Kura {
             object_bytes,
             count: count as u32,
             created_at_ms: now_ms,
+            commit_gen: None,
         };
         let (generation, used) = self
             .catalog
@@ -1472,7 +1476,8 @@ impl Kura {
         })
     }
 
-    /// Wave 5B + 7: Query live annotations (`GET /v1/annotations?trace_id=...&thread_id=...&key=...`).
+    /// Wave 5B + 7: Query effective live annotations, newest commit first
+    /// (`GET /v1/annotations?trace_id=...&thread_id=...&key=...`).
     pub async fn list_annotations(
         &self,
         trace_id: Option<&str>,
@@ -1486,7 +1491,7 @@ impl Kura {
                 _ => None,
             };
             let want_th = thread_id.map(str::trim).filter(|s| !s.is_empty());
-            let all = load_all_annotations(&self.io, &snap).await?;
+            let all = effective_annotations(&load_all_annotations(&self.io, &snap).await?);
             let mut out: Vec<Annotation> = all
                 .into_iter()
                 .filter(|a| {
@@ -1508,7 +1513,7 @@ impl Kura {
                     true
                 })
                 .collect();
-            out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+            out.reverse(); // newest commit first, independent of writer clocks
             Ok(out)
         })
         .await
@@ -1836,21 +1841,15 @@ impl Kura {
                 if annotations_deleted > 0 {
                     replaced_ann_ids = snap.annotation_runs.iter().map(|a| a.id.clone()).collect();
                     if !kept_anns.is_empty() {
-                        let ann_id = Ulid::new().to_string();
-                        let ann_key = self.io.prefixed_key(&format!("annotations/{ann_id}.kannot"));
-                        let bytes = encode_annotations_zstd(&kept_anns, self.cfg.compact_zstd_level)?;
-                        let object_bytes = bytes.len() as u64;
-                        upload_keys.push(ann_key.clone());
-                        pending_ann_upload = Some((
-                            AnnotationRunRef {
-                                id: ann_id,
-                                object_key: ann_key,
-                                object_bytes,
-                                count: kept_anns.len() as u32,
-                                created_at_ms: self.catalog.now_ms(),
-                            },
-                            bytes,
-                        ));
+                        // v3 rewrite: each kept record keeps its original commit position.
+                        let (ann_ref, bytes) = stamped_annotation_batch(
+                            &self.io,
+                            &kept_anns,
+                            self.cfg.compact_zstd_level,
+                            self.catalog.now_ms(),
+                        )?;
+                        upload_keys.push(ann_ref.object_key.clone());
+                        pending_ann_upload = Some((ann_ref, bytes));
                     }
                 }
             }
@@ -2484,18 +2483,10 @@ async fn compact_annotations(
     let mut upload_keys = Vec::new();
     let mut merged_bytes = None;
     if !merged.is_empty() {
-        let ann_id = Ulid::new().to_string();
-        let ann_key = io.prefixed_key(&format!("annotations/{ann_id}.kannot"));
-        let bytes = encode_annotations_zstd(&merged, zstd_level)?;
-        let object_bytes = bytes.len() as u64;
-        upload_keys.push(ann_key.clone());
-        new_anns.push(AnnotationRunRef {
-            id: ann_id,
-            object_key: ann_key,
-            object_bytes,
-            count: merged.len() as u32,
-            created_at_ms: catalog.now_ms(),
-        });
+        // v3 object: every winner keeps its original commit position, so re-merging is a no-op.
+        let (ann_ref, bytes) = stamped_annotation_batch(io, &merged, zstd_level, catalog.now_ms())?;
+        upload_keys.push(ann_ref.object_key.clone());
+        new_anns.push(ann_ref);
         merged_bytes = Some(bytes);
     }
     let _upload_guard = InFlightUploadGuard::register_many(in_flight_uploads.clone(), upload_keys);
@@ -5770,7 +5761,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave7_aggregate_thread_annotations_duckdb_4_views_and_query_guardrails() {
-        use crate::catalog::decode_annotations_zstd;
+        use crate::annotation_order::decode_annotations_zstd;
         use crate::mcp::handle_rpc_value;
         use crate::model::{
             AggregateGrain, AggregateRequest, AnnotationInput, DeleteRequest, RetentionRequest,

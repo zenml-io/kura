@@ -255,6 +255,8 @@ async fn assert_workload_invariants(
         assert!(anns.is_empty(), "{ctx} RESURRECTED GDPR-DELETED ANNOTATIONS trace {tid}");
     }
     // NoLostCommittedAnnotations + AnnotationPublishedAtMostOnce.
+    // Check raw `.kannot` objects directly for at-most-once publication because `list_annotations`
+    // collapses duplicate effective `(target, key, source)` entries.
     let all = active.list_annotations(None, None, None).await.unwrap();
     for (&batch, &tid) in &oracle.acked_anns {
         if oracle.deleted.contains(&tid) || oracle.maybe_deleted.contains(&tid) {
@@ -264,9 +266,15 @@ async fn assert_workload_invariants(
         let n = all.iter().filter(|a| a.key == key).count();
         assert!(n >= 1, "{ctx} LOST COMMITTED ANNOTATION batch {batch}");
     }
+    let mut raw_anns = Vec::new();
+    for ann_ref in &cur.annotation_runs {
+        let bytes = store.read_raw_bytes(&ann_ref.object_key).await;
+        let (batch_anns, _) = crate::annotation_order::decode_annotations_zstd(&bytes).unwrap();
+        raw_anns.extend(batch_anns);
+    }
     for batch in oracle.acked_anns.keys().chain(oracle.pending_anns.keys()) {
         let key = format!("eval-{batch}");
-        let n = all.iter().filter(|a| a.key == key).count();
+        let n = raw_anns.iter().filter(|a| a.key == key).count();
         assert!(n <= 1, "{ctx} ANNOTATION BATCH {batch} PUBLISHED {n} TIMES");
     }
 }

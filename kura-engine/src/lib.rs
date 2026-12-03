@@ -6,6 +6,7 @@
 
 mod access_log;
 mod aggregate;
+mod annotation_order;
 pub mod auth;
 mod bloom;
 mod catalog;
@@ -39,6 +40,8 @@ mod wire;
 mod auth_tests;
 #[cfg(test)]
 mod auth_runtime_tests;
+#[cfg(test)]
+mod annotation_order_tests;
 #[cfg(test)]
 mod dst;
 #[cfg(test)]

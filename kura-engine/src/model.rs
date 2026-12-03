@@ -629,6 +629,13 @@ pub struct Annotation {
     #[serde(default)]
     pub source: String,
     pub created_at_ms: i64,
+    /// `CURRENT` generation that committed this annotation (0 = written before commit positions
+    /// existed). Decides "latest wins" with `batch_index`; internal, not part of the JSON API.
+    #[serde(skip)]
+    pub commit_gen: u64,
+    /// 0-based index of this annotation inside the batch it was posted in.
+    #[serde(skip)]
+    pub batch_index: u32,
 }
 
 /// Request payload for `POST /v1/annotations` (single or batch).

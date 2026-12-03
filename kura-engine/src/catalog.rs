@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use ulid::Ulid;
 
+pub(crate) use crate::annotation_order::{
+    effective_annotations, encode_annotations_zstd, load_all_annotations,
+    stamped_annotation_batch,
+};
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
@@ -81,6 +85,11 @@ pub(crate) struct AnnotationRunRef {
     pub object_bytes: u64,
     pub count: u32,
     pub created_at_ms: i64,
+    /// `CURRENT` generation whose CAS published this raw batch; every record in it gets this as
+    /// its `commit_gen`. `None` for compaction/GDPR rewrites (v3 records carry their own
+    /// positions) and for refs written before commit positions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1372,7 +1381,7 @@ impl Catalog {
             next.generation += 1;
             next.record_op(op_id.clone());
             self.prune_manifest_retired(&mut next);
-            next.annotation_runs.push(ann_ref.clone());
+            next.annotation_runs.push(AnnotationRunRef { commit_gen: Some(next.generation), ..ann_ref.clone() });
             let body = encode_manifest(&next)?;
             let present = |m: &Manifest| {
                 m.recent_ops.iter().any(|x| x == &op_id)
@@ -1779,96 +1788,6 @@ impl Catalog {
     }
 }
 
-const ANNOT_V1_MAGIC: &[u8; 8] = b"KRAN\x00\x01\x00\x00";
-const ANNOT_V2_MAGIC: &[u8; 8] = b"KRAN\x00\x02\x00\x00";
-
-#[derive(Serialize, Deserialize)]
-struct LegacyAnnotationV1 {
-    id: String,
-    trace_id: String,
-    span_id: Option<String>,
-    key: String,
-    score: Option<f64>,
-    label: Option<String>,
-    comment: Option<String>,
-    source: String,
-    created_at_ms: i64,
-}
-
-pub(crate) fn encode_annotations_zstd(anns: &[Annotation], zstd_level: i32) -> Result<Bytes> {
-    // Emit v1 format whenever all annotations in the batch are trace/span-targeted (no thread_id)
-    // so older replicas can keep reading trace-only batches seamlessly during rolling upgrades.
-    let all_v1_compatible = anns
-        .iter()
-        .all(|a| a.trace_id.is_some() && a.thread_id.is_none());
-    let (magic, payload) = if all_v1_compatible {
-        let v1: Vec<LegacyAnnotationV1> = anns
-            .iter()
-            .map(|a| LegacyAnnotationV1 {
-                id: a.id.clone(),
-                trace_id: a.trace_id.clone().unwrap_or_default(),
-                span_id: a.span_id.clone(),
-                key: a.key.clone(),
-                score: a.score,
-                label: a.label.clone(),
-                comment: a.comment.clone(),
-                source: a.source.clone(),
-                created_at_ms: a.created_at_ms,
-            })
-            .collect();
-        let p = bincode::serialize(&v1)
-            .map_err(|e| KuraError::Internal(format!("annotations v1 bincode encode: {e}")))?;
-        (ANNOT_V1_MAGIC, p)
-    } else {
-        let p = bincode::serialize(anns)
-            .map_err(|e| KuraError::Internal(format!("annotations v2 bincode encode: {e}")))?;
-        (ANNOT_V2_MAGIC, p)
-    };
-    let mut framed = Vec::with_capacity(magic.len() + payload.len());
-    framed.extend_from_slice(magic);
-    framed.extend_from_slice(&payload);
-    let compressed = zstd::bulk::compress(&framed, zstd_level)
-        .map_err(|e| KuraError::Internal(format!("annotations zstd encode: {e}")))?;
-    Ok(Bytes::from(compressed))
-}
-
-pub(crate) fn decode_annotations_zstd(raw: &[u8]) -> Result<(Vec<Annotation>, usize)> {
-    let dec = zstd::stream::decode_all(raw)
-        .map_err(|e| KuraError::CorruptData(format!("annotations zstd decode: {e}")))?;
-    if let Some(body) = dec.strip_prefix(ANNOT_V2_MAGIC) {
-        let anns: Vec<Annotation> = bincode::deserialize(body)
-            .map_err(|e| KuraError::CorruptData(format!("annotations v2 bincode decode: {e}")))?;
-        return Ok((anns, dec.len() * 2));
-    }
-    if let Some(body) = dec.strip_prefix(ANNOT_V1_MAGIC) {
-        let legacy: Vec<LegacyAnnotationV1> = bincode::deserialize(body)
-            .map_err(|e| KuraError::CorruptData(format!("annotations v1 bincode decode: {e}")))?;
-        let anns = legacy
-            .into_iter()
-            .map(|a| Annotation {
-                id: a.id,
-                trace_id: if a.trace_id.is_empty() {
-                    None
-                } else {
-                    Some(a.trace_id)
-                },
-                span_id: a.span_id,
-                thread_id: None,
-                key: a.key,
-                score: a.score,
-                label: a.label,
-                comment: a.comment,
-                source: a.source,
-                created_at_ms: a.created_at_ms,
-            })
-            .collect();
-        return Ok((anns, dec.len() * 2));
-    }
-    Err(KuraError::CorruptData(
-        "annotations missing KRAN v1/v2 magic".into(),
-    ))
-}
-
 /// Encode effective live annotations into a standard Zstd Parquet buffer for DuckDB's
 /// `kura_annotations` view (`GET /v1/annotations.parquet`).
 pub(crate) fn encode_annotations_parquet(anns: &[Annotation], zstd_level: i32) -> Result<Vec<u8>> {
@@ -1947,44 +1866,6 @@ pub(crate) fn encode_annotations_parquet(anns: &[Annotation], zstd_level: i32) -
         .close()
         .map_err(|e| KuraError::Internal(format!("annotations parquet close: {e}")))?;
     Ok(buf)
-}
-
-/// Load all live annotations from immutable `.kannot` objects through `RunIo`'s RAM + NVMe cache.
-pub(crate) async fn load_all_annotations(io: &RunIo, manifest: &Manifest) -> Result<Vec<Annotation>> {
-    let mut out = Vec::new();
-    for ann_ref in &manifest.annotation_runs {
-        let batch: Arc<Vec<Annotation>> = io
-            .get_decoded_cached(&ann_ref.object_key, 0, ann_ref.object_bytes, decode_annotations_zstd)
-            .await?;
-        out.extend(batch.iter().cloned());
-    }
-    Ok(out)
-}
-
-/// Deduplicate annotations using latest-wins semantics per
-/// `(trace_id, span_id, thread_id, key, source)` ordered by `created_at_ms` with manifest commit
-/// order breaking same-millisecond ties, so re-scoring replaces prior scores deterministically.
-pub(crate) fn effective_annotations(raw: &[Annotation]) -> Vec<Annotation> {
-    type DedupKey = (Option<String>, Option<String>, Option<String>, String, String);
-    let mut latest: HashMap<DedupKey, (i64, usize, Annotation)> = HashMap::with_capacity(raw.len());
-    for (seq, a) in raw.iter().enumerate() {
-        let key = (
-            a.trace_id.clone(),
-            a.span_id.clone(),
-            a.thread_id.clone(),
-            a.key.to_ascii_lowercase(),
-            a.source.to_ascii_lowercase(),
-        );
-        match latest.get(&key) {
-            Some((prev_ts, _, _)) if *prev_ts > a.created_at_ms => {}
-            _ => {
-                latest.insert(key, (a.created_at_ms, seq, a.clone()));
-            }
-        }
-    }
-    let mut ordered: Vec<(i64, usize, Annotation)> = latest.into_values().collect();
-    ordered.sort_by_key(|(ts, seq, _)| (*ts, *seq));
-    ordered.into_iter().map(|(_, _, a)| a).collect()
 }
 
 fn encode_manifest(manifest: &Manifest) -> Result<Bytes> {
