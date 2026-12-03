@@ -15,6 +15,8 @@ bearer token, so every call here follows the same rules:
   missing, unparsable or not finite, at most 60.
 - Error messages quote at most 300 characters of the response body, with control
   characters replaced and every token (plus any `Bearer ...` value) redacted.
+- An id from the data goes into a URL path only through `kura_path_id` or
+  `kitaru_path_id`, so a `.` or `..` id can never turn into a different endpoint.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -82,6 +84,38 @@ def sanitize(text: str, secrets: Iterable[str]) -> str:
     secrets = list(secrets)
     text = redact(_CONTROL_CHARS.sub(" ", redact(text, secrets)), secrets).strip()
     return text if len(text) <= ERROR_BODY_CHARS else text[:ERROR_BODY_CHARS] + "... (truncated)"
+
+
+def kura_path_id(value: object, what: str) -> str:
+    """A Kura `trace_id` / `thread_id` as one URL path segment, looked up exactly as stored.
+
+    `quote` leaves `.` alone, and `httpx` resolves a `.` or `..` segment the way a
+    browser does: `GET /v1/threads/..` would become `GET /v1`. Kura decodes `%2E`
+    back to `.`, so a thread really named `..` is still found.
+
+    Raises:
+        HTTPFailure: `value` is not a non-empty string.
+    """
+    if not isinstance(value, str) or not value:
+        raise HTTPFailure(f"{what} must be a non-empty string, got {value!r}")
+    encoded = quote(value, safe="")
+    return encoded.replace(".", "%2E") if value in (".", "..") else encoded
+
+
+def kitaru_path_id(value: object, what: str) -> str:
+    """A Kitaru id (`job_id`, `session_id`, `experiment_id`) as one URL path segment.
+
+    Kitaru ids are UUIDs, so anything that could change which endpoint is called
+    (`.`, `..`, a slash or a control character) is refused rather than encoded.
+
+    Raises:
+        HTTPFailure: `value` is not a usable Kitaru id.
+    """
+    if (not isinstance(value, str) or not value or value in (".", "..") or "/" in value or "\\" in value
+            or _CONTROL_CHARS.search(value)):
+        raise HTTPFailure(f"{what} must be a non-empty id without '/', '\\', control characters, and not "
+                          f"'.' or '..'; got {value!r}")
+    return quote(value, safe="")
 
 
 def retry_after(response: httpx.Response) -> float:

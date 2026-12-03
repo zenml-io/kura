@@ -7,6 +7,7 @@ No Kura binary needed: HTTP goes to `httpx.MockTransport` or small local servers
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import random
 import re
@@ -481,7 +482,7 @@ def test_rule_names_are_valid_and_unique_in_kura() -> None:
                "params": {"forbidden_tools": ["Send Email", "send-email", "x" * 80]}},
               {"evaluator": "kitaru/tool-policy", "params": {"forbidden_tools": ["a"]}},
               {"evaluator": "kitaru/tool-policy", "params": {"forbidden_tools": ["a"]}}]
-    names = [r.spec["name"] for r in rules.translate(checks).rules]
+    names = [r.spec["name"] for r in rules.translate(checks, allow_case_insensitive=True).rules]
     assert len(names) == len(set(names)) == 5 and all(RULE_NAME.match(n) for n in names), names
 
 
@@ -507,3 +508,200 @@ def test_rules_file_round_trip_and_cli_exit_codes(tmp_path, capsys) -> None:
     with pytest.raises(rules.CheckError):
         rules.load_rules({"rules": []})
     assert rules.load_checks({"evaluators": CHECKS}) == CHECKS
+
+
+# ------------------------------------------------- blank names, filters, cursors
+
+
+def test_blank_names_are_rejected_and_blank_values_fall_back_to_passed() -> None:
+    planned, skips = plan([evaluation("e1", name="   "), evaluation("e2", name="\t\n")], [session()])
+    assert planned == [] and all("'name' must be a non-empty string" in s.reason for s in skips)
+    planned, _ = plan([evaluation(value="   ", passed=False), evaluation("e2", name="tone", value=" ", passed=None)],
+                      [session()])
+    assert {(p.key, p.label) for p in planned} == {("correctness", "fail"), ("tone", None)}
+
+
+def kitaru_answer(n_tasks: int, filters: list[list[str]]) -> Any:
+    def answer(request: httpx.Request) -> httpx.Response:
+        path, params = request.url.path, dict(request.url.params)
+        if path.endswith("/tasks"):
+            start = int(params.get("cursor", "0"))
+            page = [{"id": f"t{i:04d}"} for i in range(start, min(start + 50, n_tasks))]
+            more = start + 50 < n_tasks
+            return httpx.Response(200, json={"items": page, "next_cursor": str(start + 50) if more else None})
+        if path == "/api/v1/evaluations":
+            filters.append(json.loads(params["filter"])["value"])
+            return httpx.Response(200, json={"items": [], "next_cursor": None})
+        raise AssertionError(path)
+    return answer
+
+
+def test_kitaru_task_filters_never_exceed_kitarus_100_value_limit() -> None:
+    filters: list[list[str]] = []
+    service = wb.Service("Kitaru", "http://kitaru.test", "key", transport=httpx.MockTransport(kitaru_answer(205, filters)))
+    wb.fetch_job(service, JOB_ID)
+    assert wb.TASK_IDS_PER_FILTER == 100 and [len(f) for f in filters] == [100, 100, 5]
+    assert all(len(f) <= 100 for f in filters) and sorted(sum(filters, [])) == [f"t{i:04d}" for i in range(205)]
+
+
+@pytest.mark.parametrize(("page", "message"), [
+    ({"items": [{"id": "t1"}], "next_cursor": 7}, "malformed next_cursor"),
+    ({"items": [{"id": "t1"}], "next_cursor": ""}, "malformed next_cursor"),
+    ({"items": [{"id": "t1"}], "next_cursor": "same"}, "stopped making progress"),
+    ({"items": [], "next_cursor": "c-next"}, "stopped making progress"),
+])
+def test_kitaru_paging_stops_on_bad_or_repeating_cursors(page: dict[str, Any], message: str) -> None:
+    calls: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if not page["items"] or request.url.params.get("cursor") == "same" or page["next_cursor"] != "same":
+            return httpx.Response(200, json=page)
+        return httpx.Response(200, json={"items": [{"id": "t0"}], "next_cursor": "same"})
+
+    service = wb.Service("Kitaru", "http://kitaru.test", "key", transport=httpx.MockTransport(answer))
+    with pytest.raises(http.HTTPFailure, match=message):
+        wb.fetch_job(service, JOB_ID)
+    assert len(calls) <= 3
+
+
+# ---------------------------------------------------------- ids in URL paths
+
+
+def test_dot_ids_are_encoded_for_kura_and_refused_for_kitaru() -> None:
+    assert [http.kura_path_id(v, "thread_id") for v in (".", "..", "a/b", "a.b", "...")] == \
+        ["%2E", "%2E%2E", "a%2Fb", "a.b", "..."]
+    for bad in ("", None, 5):
+        with pytest.raises(http.HTTPFailure):
+            http.kura_path_id(bad, "thread_id")
+    assert http.kitaru_path_id(JOB_ID, "job id") == JOB_ID
+    for bad in (".", "..", "", None, 5, "a/b", "a\\b", "a\nb", "../jobs"):
+        with pytest.raises(http.HTTPFailure):
+            http.kitaru_path_id(bad, "job id")
+
+
+def test_threads_named_dot_and_dot_dot_are_looked_up_exactly() -> None:
+    planned, _ = plan([evaluation("e1", "s1"), evaluation("e2", "s2")],
+                      [session("."), session("..", sid="s2")])
+    recorder = Recorder(httpx.Response(200, text="{}\n"), httpx.Response(200, text="{}\n"),
+                        httpx.Response(200, json={"annotations_added": 2}))
+    wb.write(kura(recorder), planned, "run-1")
+    assert [r.url.raw_path for r in recorder.requests[:2]] == [b"/v1/threads/%2E", b"/v1/threads/%2E%2E"]
+    assert [a["thread_id"] for a in json.loads(recorder.requests[2].content)] == [".", ".."]
+
+
+def test_a_kitaru_session_id_of_dot_dot_is_refused_before_any_request_uses_it() -> None:
+    seen: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path.endswith("/tasks"):
+            return httpx.Response(200, json={"items": [{"id": "t1"}], "next_cursor": None})
+        return httpx.Response(200, json={"items": [evaluation(sid="..")], "next_cursor": None})
+
+    service = wb.Service("Kitaru", "http://kitaru.test", "key", transport=httpx.MockTransport(answer))
+    with pytest.raises(http.HTTPFailure, match="session_id"):
+        wb.fetch_job(service, JOB_ID)
+    assert seen == [f"/api/v1/jobs/{JOB_ID}/tasks", "/api/v1/evaluations"]
+    with pytest.raises(http.HTTPFailure, match="job id"):
+        wb.fetch_job(service, "..")
+
+
+@pytest.mark.parametrize("name", [".", "..", 5, None, "", "Upper", "dry-run", "-lead", "a/b", "x" * 65])
+def test_rule_names_from_a_file_are_checked_before_any_request(name: Any) -> None:
+    data = {"format": rules.RULES_FORMAT, "rules": [{"spec": {"name": "ok-rule"}}, {"spec": {"name": name}}]}
+    with pytest.raises(rules.CheckError):
+        rules.load_rules(data)
+    recorder = Recorder(httpx.Response(200, json={"version": 1}))
+    with pytest.raises(rules.CheckError):
+        rules.apply(kura(recorder), [{"name": "ok-rule"}, {"name": name}], backfill=False, window={},
+                    max_targets=None)
+    assert recorder.requests == []
+
+
+# -------------------------------------------- erased spans and stable batch keys
+
+
+def test_span_targets_need_their_own_span_to_survive() -> None:
+    trace, alive, erased = "01JF4000000000000000000001", "01JF5100000000000000000002", "01JF5100000000000000000003"
+    planned, _ = plan([evaluation("e1", node={"external_id": alive, "trace_id": trace}),
+                       evaluation("e2", node={"external_id": erased, "trace_id": trace})], [session("thread-1")])
+    survivor = json.dumps({"trace_id": trace, "span_id": alive}) + "\n"
+    recorder = Recorder(httpx.Response(200, text=survivor), httpx.Response(200, json={"annotations_added": 1}))
+    report = wb.write(kura(recorder), planned, "run-1")
+    assert report["erased_in_kura"] == [{"evaluation_id": "e2", "trace": trace, "span": erased}]
+    assert [a["span_id"] for a in json.loads(recorder.requests[-1].content)] == [alive]
+    # The 16-hex OTel form of a span id names the same span as its ULID form.
+    assert wb.span_key("0000000000000001") == wb.span_key("00000000000000000000000001") == 1
+
+
+def test_erasing_a_target_never_changes_the_keys_of_other_batches() -> None:
+    planned, _ = wb.plan(many(7), JOB_ID)
+    expected = [key for key, _ in wb.batches(planned, JOB_ID, 3)]
+    recorder = Recorder(httpx.Response(404), *[httpx.Response(200, text="{}\n")] * 6,
+                        httpx.Response(200, json={"annotations_added": 1}))
+    report = wb.write(kura(recorder), planned, JOB_ID, batch_size=3)
+    posts = [json.loads(r.content) for r in recorder.requests if r.method == "POST"]
+    assert [len(p) for p in posts] == [2, 3, 1]
+    assert [{a["idempotency_key"] for a in p} for p in posts] == [{k} for k in expected]
+    assert [b["idempotency_key"] for b in report["batches"]] == expected
+    # A batch whose every target was erased is not sent at all.
+    planned, _ = wb.plan(many(1), JOB_ID)
+    recorder = Recorder(httpx.Response(404))
+    assert wb.write(kura(recorder), planned, JOB_ID)["batches"] == [] and len(recorder.requests) == 1
+
+
+# ------------------------------------------------------------ rule export rules
+
+
+def test_unknown_or_malformed_params_are_refused_not_dropped() -> None:
+    checks = [{"name": "typo", "evaluator": "kitaru/tool-policy",
+               "params": {"forbidden_tools": ["drop"], "forbiden_tools": ["rm"]}},
+              {"name": "extra", "evaluator": "kitaru/workflow-conformance",
+               "params": {"expected_tools": ["a"], "strict": True}},
+              *({"name": f"bad-{i}", "evaluator": "kitaru/tool-policy", "params": v}
+                for i, v in enumerate(([], "", False, 0)))]
+    export = rules.translate(checks)
+    reasons = {r["check"]: r["reason"] for r in export.refused}
+    assert export.rules == [] and len(reasons) == 6
+    assert "unknown kitaru/tool-policy params ['forbiden_tools']" in reasons["typo"]
+    assert "['strict']" in reasons["extra"]
+    assert all(reasons[f"bad-{i}"] == "params must be an object" for i in range(4))
+    assert rules.translate([{"evaluator": "kitaru/tool-policy", "params": None}]).refused[0]["reason"] \
+        .startswith("invalid kitaru/tool-policy params")  # null params = {}, which Kitaru also rejects
+
+
+def test_uppercase_tool_names_are_refused_unless_case_insensitive_matching_is_accepted() -> None:
+    checks = [{"name": "mixed", "evaluator": "kitaru/tool-policy",
+               "params": {"forbidden_tools": ["send_email"], "max_calls_per_tool": {"Send_Email": 1}}},
+              {"name": "flow", "evaluator": "kitaru/workflow-conformance", "params": {"expected_tools": ["Search"]}}]
+    export = rules.translate(checks)
+    assert export.rules == [] and [r["check"] for r in export.refused] == ["mixed", "flow"]
+    assert "ignoring ASCII case" in export.refused[0]["reason"] and "--allow-case-insensitive" in \
+        export.refused[0]["reason"] and "['Send_Email']" in export.refused[0]["reason"]
+    allowed = rules.translate(checks, allow_case_insensitive=True)
+    assert allowed.refused == [] and len(allowed.rules) == 3
+
+
+def test_long_rule_names_keep_their_disambiguating_hash() -> None:
+    tools = ["super_long_tool_name_version_one", "super_long_tool_name_version_two"]
+    check = {"name": "my-very-long-production-email-policy-check", "evaluator": "kitaru/tool-policy",
+             "params": {"forbidden_tools": tools}}
+    names = [r.spec["name"] for r in rules.translate([check]).rules]
+    assert len(set(names)) == 2 and all(RULE_NAME.match(n) and len(n) <= 64 for n in names), names
+    for name, tool in zip(names, tools, strict=True):
+        assert name.endswith("-" + hashlib.sha256(tool.encode()).hexdigest()[:6]), name
+
+
+def test_settled_for_ms_zero_is_kept(tmp_path) -> None:
+    checks, out = tmp_path / "checks.json", tmp_path / "rules.json"
+    checks.write_text(json.dumps(CHECKS[:1]))
+    assert rules.main(["export", "--checks-file", str(checks), "--out", str(out), "--settled-for-ms", "0"]) == 0
+    assert {s["settled_for_ms"] for s in rules.load_rules(json.loads(out.read_text()))} == {0}
+
+
+def test_descriptions_are_cut_to_1024_utf8_bytes_on_a_character_boundary() -> None:
+    check = {"name": "wide", "evaluator": "kitaru/tool-policy", "params": {"forbidden_tools": ["界" * 400]}}
+    description = rules.translate([check]).rules[0].spec["description"]
+    assert len(description.encode()) <= rules.MAX_DESCRIPTION < len(description) * 3
+    assert description.encode().decode() == description and description.endswith("界")

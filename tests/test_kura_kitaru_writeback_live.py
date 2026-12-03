@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
-from kura_kitaru_support import ADMIN_TOKEN, READ_TOKEN, export_all, kura_binary, real_kura
+from kura_kitaru_support import ADMIN_TOKEN, READ_TOKEN, export_all, kura_binary, real_kura, ulid
 from kura_kitaru_writeback_support import (
     CHECKS,
     kitaru_failures,
@@ -195,3 +195,101 @@ def test_wrong_token_is_named_and_never_printed(kura: str, monkeypatch: pytest.M
     err = capsys.readouterr().err
     assert "KURA_ADMIN_TOKEN" in err and "not-the-admin-token-123" not in err
     assert annotations(kura) == []
+
+
+# ------------------------------------------------- erasures and odd identifiers
+
+
+def thread_session(sid: str, thread: str) -> dict[str, Any]:
+    return {"id": sid, "external_id": thread, "imported_from": "kura",
+            "metadata": {"kura.grouping": "thread", "kura.external_id_mode": "stable"}}
+
+
+def manual_eval(eid: str, sid: str, score: float, **fields: Any) -> dict[str, Any]:
+    return {"id": eid, "session_id": sid, "name": "correctness", "evaluator_name": "custom-judge",
+            "evaluator_version": 1, "score": score, "value": None, "explanation": None, "passed": None,
+            "created": "2026-12-03T10:00:00Z", **fields}
+
+
+def extra_spans(kura: str, *spans: dict[str, Any]) -> None:
+    base = {"agent": "mailer", "name": "step", "span_type": "agent", "status": "ok", "turn_index": 0,
+            "parent_span_id": None, "start_time_ms": 1_764_771_000_000, "end_time_ms": 1_764_771_000_500}
+    batch = {"batch_id": "extra", "spans": [base | s for s in spans]}
+    httpx.post(f"{kura}/v1/ingest", json=batch, headers=ADMIN, timeout=30).raise_for_status()
+
+
+def test_threads_named_dot_and_dot_dot_and_erased_threads(kura: str) -> None:
+    extra_spans(kura, {"trace_id": ulid(60, 1), "span_id": ulid(61, 1), "thread_id": "."},
+                {"trace_id": ulid(60, 2), "span_id": ulid(61, 2), "thread_id": ".."})
+    httpx.post(f"{kura}/v1/admin/delete", json={"thread_id": "thread-policy-3"}, headers=ADMIN,
+               timeout=30).raise_for_status()
+    sessions = [thread_session("s1", "."), thread_session("s2", ".."), thread_session("s3", "thread-policy-3"),
+                thread_session("s4", "thread-policy-4")]
+    snapshot = {"format": wb.SNAPSHOT_FORMAT, "run_id": "dots",
+                "evaluations": [manual_eval(f"e{i}", f"s{i}", 0.5) for i in range(1, 5)], "sessions": sessions}
+    report = write_back(kura, snapshot)
+    assert report["erased_in_kura"] == [{"evaluation_id": "e3", "thread": "thread-policy-3"}]
+    assert report["annotations_written"] == 3
+    for thread in (".", "..", "thread-policy-4"):
+        (found,) = annotations(kura, thread_id=thread)
+        assert (found["thread_id"], found["score"]) == (thread, 0.5)
+    assert annotations(kura, thread_id="thread-policy-3") == []
+
+
+def test_a_partial_delete_skips_only_the_erased_span(kura: str) -> None:
+    trace, kept, erased = ulid(62, 1), ulid(63, 1), ulid(63, 2)
+    extra_spans(kura, {"trace_id": trace, "span_id": kept, "thread_id": "partial"},
+                {"trace_id": trace, "span_id": erased, "parent_span_id": kept, "thread_id": "partial",
+                 "attributes": {"erase": "yes"}})
+    receipt = httpx.post(f"{kura}/v1/admin/delete", json={"trace_id": trace, "attr_path": "erase",
+                                                          "attr_value": "yes"}, headers=ADMIN, timeout=30)
+    receipt.raise_for_status()
+    assert receipt.json()["spans_deleted"] == 1
+    snapshot = {"format": wb.SNAPSHOT_FORMAT, "run_id": "partial", "sessions": [thread_session("s1", "partial")],
+                "evaluations": [manual_eval("e-kept", "s1", 0.9, node={"external_id": kept, "trace_id": trace}),
+                                manual_eval("e-gone", "s1", 0.1, node={"external_id": erased, "trace_id": trace})]}
+    report = write_back(kura, snapshot)
+    assert report["erased_in_kura"] == [{"evaluation_id": "e-gone", "trace": trace, "span": erased}]
+    assert [(a["span_id"], a["score"]) for a in annotations(kura, trace_id=trace)] == [(kept, 0.9)]
+
+
+def test_rerunning_an_old_run_after_an_erasure_never_reverts_newer_scores(kura: str) -> None:
+    sessions = kitaru_sessions(exported_rows(kura))
+
+    def scored(run_id: str, score: float, minutes: int) -> dict[str, Any]:
+        snapshot = snapshot_from(sessions, run_id=run_id, minutes=minutes)
+        for e in snapshot["evaluations"]:
+            e["score"] = score
+        return snapshot
+
+    run_1, run_2 = scored("job-1", 1.0, 0), scored("job-2", 2.0, 60)
+    assert write_back(kura, run_1)["annotations_written"] == 32
+    assert write_back(kura, run_2)["annotations_written"] == 32
+    httpx.post(f"{kura}/v1/admin/delete", json={"trace_id": policy_trace(2)}, headers=ADMIN,
+               timeout=30).raise_for_status()
+    rerun = write_back(kura, run_1)  # trace 2 is gone, but the batch keeps run 1's key: Kura skips it
+    assert rerun["annotations_written"] == 0 and len(rerun["erased_in_kura"]) == 4
+    survivors = annotations(kura, trace_id=policy_trace(1))
+    assert len(survivors) == 4 and {a["score"] for a in survivors} == {2.0}
+
+
+def test_crafted_rule_names_never_reach_kura(kura: str, tmp_path, capsys) -> None:
+    for name in (".", "..", 5):
+        path = tmp_path / "rules.json"
+        path.write_text(json.dumps({"format": rules.RULES_FORMAT, "rules": [{"spec": {
+            "name": name, "traces": {"any_node": {"span_type": "tool"}}, "match_means": "violation"}}]}))
+        assert rules.main(["apply", "--rules-file", str(path)]) == 1
+        assert "rule name" in capsys.readouterr().err
+    assert httpx.get(f"{kura}/v1/rules", headers=READ, timeout=30).json()["rules"] == []
+
+
+def test_settled_for_ms_zero_and_long_names_are_accepted_by_kura(kura: str, tmp_path, capsys) -> None:
+    checks = tmp_path / "checks.json"
+    checks.write_text(json.dumps([{"name": "my-very-long-production-email-policy-check",
+                                   "evaluator": "kitaru/tool-policy",
+                                   "params": {"forbidden_tools": ["super_long_tool_name_version_one",
+                                                                  "super_long_tool_name_version_two"]}}]))
+    assert rules.main(["apply", "--checks-file", str(checks), "--settled-for-ms", "0"]) == 0
+    capsys.readouterr()
+    saved = httpx.get(f"{kura}/v1/rules", headers=READ, timeout=30).json()["rules"]
+    assert len(saved) == 2 and {r.get("settled_for_ms") for r in saved} == {0}

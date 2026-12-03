@@ -71,7 +71,9 @@ Run the same file twice and the second run writes nothing:
 2. Kura accepts at most 1,000 annotations per request and requires every item in one request to share one `idempotency_key`. Each batch gets `kitaru:<run id>:b<index>:<digest>`, where the digest covers that batch's content.
 3. Kura remembers recent keys and answers a repeated key with `annotations_added: 0`.
 
-Why the digest is in the key: suppose a trace was erased between two runs, so the second run has one annotation fewer and every later batch shifts by one item. With a key of only run id and batch number, Kura would treat the shifted batch 1 as a retry of the old batch 1 and silently drop it. With the digest, a changed batch gets a new key and is written.
+Why the digest is in the key: if the evaluation file itself changes (a score was edited, an evaluation was added), the changed batch gets a new key and is written, instead of being mistaken for a retry of the old batch and dropped.
+
+Why erased targets do not move batch boundaries: the script cuts the full plan into batches and computes every key *first*, and only then removes annotations whose target was erased in Kura (a batch left empty is not sent). Here is what goes wrong the other way round. Run 1 writes score `1.0` for trace A in batch `b0`. Run 2 writes `2.0` for trace A. Then trace B, which sat in the same batch, is erased, and someone re-runs run 1's file. If B were removed before batching, `b0` would hold different items, get a new digest and a new key, and Kura would write A's old `1.0` over the newer `2.0`. Because B is removed after batching, `b0` keeps run 1's key, Kura recognises it, and A keeps `2.0`. The live test `test_rerunning_an_old_run_after_an_erasure_never_reverts_newer_scores` checks exactly this.
 
 Kura keeps the last 256 operation keys. If more than 256 other writes happened since, a re-run writes the batch again. Nothing is duplicated even then: each annotation has the same identity as before, so the new copy replaces the old one.
 
@@ -105,7 +107,7 @@ A list becomes one rule per entry, because a Kura rule has one pattern and Kura 
 
 Why `max_calls_per_tool` uses a step pattern rather than `tool_count`: Kura's `tool_count` counts every span with that `tool_name`, including an LLM span that merely carries a tool name. Kitaru counts only tool calls. The step pattern keeps only tool calls (`among`), and `n+1` consecutive matching steps among them means more than `n` calls. Trace 8 of the shared fixture checks exactly this case.
 
-Rule names are `<prefix>-<check name>.<part>.<tool>` (prefix `kitaru` by default, `--prefix` to change), cut to Kura's 64-character limit, with a short hash where a tool name had to change to fit Kura's `a-z 0-9 - _ .` alphabet. `--q` limits the rules to traces matching a Kura search, `--settled-for-ms` sets how long Kura waits for a trace to go quiet, and `--disabled` saves the rules switched off.
+Rule names are `<prefix>-<check name>.<part>.<tool>` (prefix `kitaru` by default, `--prefix` to change). They always fit Kura's 64-character limit and its `a-z 0-9 - _ .` alphabet: the script shortens the check name and the tool name *before* joining them, and whenever it had to change or cut a name it appends `-<6 hex digits>` of the original. So two long tool names that share a prefix (`super_long_tool_name_version_one` and `..._two`) still get two different rule names. A description longer than Kura's 1,024 bytes is cut at a UTF-8 character boundary. A rules file passed to `dry-run` or `apply` is checked against Kura's rule-name rule before any request, so a hand-edited name such as `..` can never turn `PUT /v1/rules/{name}` into a request to a different endpoint. `--q` limits the rules to traces matching a Kura search, `--settled-for-ms` sets how long Kura waits for a trace to go quiet, and `--disabled` saves the rules switched off.
 
 ### Which checks are refused
 
@@ -121,7 +123,8 @@ The script never approximates. Everything below is listed under `refused` with t
 | `kitaru/resource-budget` | Kitaru totals cost and tokens with its own node-selection rules, which Kura's per-span sums do not reproduce. |
 | The other built-ins (`cost`, `latency`, `tool-call-patterns`, `tool-health`, `timing-profile`, `session-diagnostics`, `llm-call-signals`, `output-contract`) | They report numbers or findings without a pass/fail verdict, or read payloads. |
 | `max_calls_per_tool` above 506, `exact_order` with more than 32 tools | Beyond Kura's step-pattern limits (512 states, 32 elements). |
-| Params Kitaru itself would reject (conflicting lists, duplicates, empty lists) | The check is invalid in Kitaru too. |
+| Params Kitaru itself would reject (conflicting lists, duplicates, empty lists, `params` that is not an object, an unknown parameter such as a misspelt `forbiden_tools`) | The check is invalid in Kitaru too. An unknown parameter is never silently dropped: a typo would otherwise export a weaker rule than the check you wrote. |
+| Any tool name with an uppercase ASCII letter (unless `--allow-case-insensitive`) | Kura matches `tool_name` ignoring ASCII case; Kitaru matches it exactly. See "Case" below. |
 
 Kura constructs with no Kitaru counterpart today (`ordering` with `within_ms`, `min_repeat_tool_loop`, `any_child`, thread rules) are not produced; write those as Kura rules directly ([querying.md](querying.md#check-every-new-trace-with-saved-rules)).
 
@@ -130,7 +133,7 @@ Kura constructs with no Kitaru counterpart today (`ordering` with `within_ms`, `
 The shared fixture checks it end to end: Kitaru's real `tool_policy` and `workflow_conformance` fail exactly the traces that Kura's dry-run and backfill flag. Three differences remain, and none of them shows up unless your data has the case:
 
 - **Sessions are traces.** A Kura rule judges each trace. That equals the Kitaru check for sessions imported with `group_by: trace`. For thread sessions (the importer default), a forbidden-tool rule still agrees at thread level (the thread breaks the rule exactly when one of its traces does), but required tools, order and call limits are judged per turn in Kura and per whole thread in Kitaru.
-- **Case.** Kura compares tool names ignoring ASCII case; Kitaru compares them exactly. They differ only if your agent has two tools whose names differ only in case.
+- **Case.** Kura compares tool names ignoring ASCII case; Kitaru compares them exactly. Concretely: a Kitaru check forbidding `Send_Email` does not fail a session that called `send_email`, but the Kura rule would. So by default the exporter refuses any check whose tool names contain an uppercase ASCII letter, with that reason. Pass `--allow-case-insensitive` (or `allow_case_insensitive=True` to `translate`) if your agent never has two tools whose names differ only in case and you accept Kura's matching. All-lowercase check names export as before; they still differ from Kitaru only if your traces record a tool under a name with uppercase letters.
 - **Same-millisecond calls and unnamed calls.** Both order steps by start time. For two tool calls that start in the same millisecond, Kura breaks the tie by tree depth and a hash of the span id, Kitaru by its own node id. And Kitaru withholds a verdict (`passed: null`) while a tool call has no recorded name, where Kura's rule still judges.
 
 ## Things to settle
@@ -168,13 +171,26 @@ One consequence to know: "latest" means *written* last, not *evaluated* last. If
 
 ### 3. Deleted data
 
-**What Kura does.** `POST /v1/admin/delete` erases the matching spans and every annotation that targets the erased trace or thread, in the same commit (the receipt reports `annotations_deleted`). Kitaru's scores for that trace disappear from Kura with it. After the erasure `GET /v1/traces/{id}` answers `200` with an empty body.
+**What Kura does.** `POST /v1/admin/delete` erases the matching spans and, in the same commit, every annotation whose target is gone (the receipt reports `annotations_deleted`): a trace annotation when the whole trace was erased, a span annotation when its span was erased, a thread annotation when the whole thread was erased. Kitaru's scores for that trace disappear from Kura with it. After the erasure `GET /v1/traces/{id}` answers `200` with an empty body.
+
+**Partial erasures.** A delete can remove only part of a trace or thread, and then the rest survives:
+
+- *Some spans of a trace* (`trace_id` plus `attr_path`/`attr_value`). The trace and its trace-level annotations survive; only annotations on the erased spans go.
+- *One turn of a thread* (`trace_id` of one turn). The thread and its thread-level annotations survive, because other turns still exist; the erased turn's trace and span annotations go.
 
 **What Kura does not do.** It does not check that an annotation's target exists. Checked against the binary: after erasing a trace, `POST /v1/annotations` for that trace id still succeeds and stores the annotation. The write-back comment can quote the evaluator's explanation, which may quote the erased conversation. So a naive write-back after an erasure would put data about an erased trace back into Kura.
 
-**What the script does.** Before writing, it reads `GET /v1/traces/{id}` or `GET /v1/threads/{id}` for every target. A target that answers `404` or an empty body is not written; the report lists it under `erased_in_kura` with the Kitaru evaluation id. A small window remains: a trace erased between that check and the write still gets its annotation. Run the write-back again after an erasure finishes if that matters (the re-run is harmless), or close the window in Kura (follow-up below).
+**What the script does.** Before writing, it reads `GET /v1/traces/{id}` or `GET /v1/threads/{id}` for every target. A thread or trace that answers `404` or an empty body is not written. A span target is written only if its own `span_id` is among the spans that `GET /v1/traces/{id}` still returns; another surviving span of the same trace is not enough. The report lists each skipped annotation under `erased_in_kura` with the Kitaru evaluation id (and the `span` for span targets). Ids go into those URLs percent-encoded, with a thread literally named `.` or `..` sent as `%2E` / `%2E%2E`, so it is looked up as itself instead of `httpx` turning `GET /v1/threads/..` into `GET /v1`.
 
-**What Kitaru should do with its copy.** Delete it. An erasure in Kura is usually a data subject request; the customer's obligation covers every copy, and Kitaru's imported session is a copy. Leaving it there means the customer's erasure is incomplete and the score in Kitaru now describes a trace nobody can look up. Concretely: whoever runs the erasure in Kura also deletes the Kitaru sessions with that `external_id` (`DELETE /api/v1/sessions/{id}`), and treats any `erased_in_kura` entry in a write-back report as a reminder that a copy is still in Kitaru. This repo does not automate the Kitaru deletion: deleting Kitaru data is a decision for the team that owns the Kitaru workspace.
+A small window remains: a target erased between that check and the write still gets its annotation, because Kura does not reject annotations for erased ids. Re-running the write-back afterwards does **not** fix this: the target now looks erased, so the re-run writes nothing for it, and the annotation that slipped through stays in Kura. If an erasure raced a write-back, find the stray annotations with `GET /v1/annotations?trace_id=...` (or `thread_id=`) and run the same erasure again: checked against the binary, a repeated `POST /v1/admin/delete` deletes no spans but still removes annotations on the erased target (`annotations_deleted` counts them). The real fix belongs in Kura (follow-up below).
+
+**What Kitaru should do with its copy.** Delete it. An erasure in Kura is usually a data subject request; the customer's obligation covers every copy, and Kitaru's imported session is a copy. Leaving it there means the customer's erasure is incomplete and the score in Kitaru now describes a trace nobody can look up. Concretely: whoever runs the erasure in Kura also deletes the Kitaru sessions that hold a copy (`DELETE /api/v1/sessions/{id}`), and treats any `erased_in_kura` entry in a write-back report as a reminder that a copy is still in Kitaru. Find those sessions by their metadata, not only by `external_id`:
+
+- A **thread import** (the default) stores the thread id as `external_id`, so a session about an erased *trace* does not carry that trace id there. Its `metadata["kura.trace_ids"]` lists every trace it contains.
+- A **snapshot import** (`kura.external_id_mode: "snapshot"`) adds `@<16 hex digits>` to the id, and every re-import makes another session; there may be several copies of one thread or trace.
+- After a *partial* erasure the Kitaru session still holds the erased spans as nodes (`metadata["kura.span_id"]` on each node). Re-import the thread or trace, or delete the session.
+
+Kitaru's delete can answer `409 Conflict` when a cohort version, investigation or replay still references the session. Remove that reference first (or ask the team that owns it); the copy is not gone until the delete succeeds. This repo does not automate the Kitaru deletion: deleting Kitaru data is a decision for the team that owns the Kitaru workspace.
 
 ## Known gaps and follow-ups
 

@@ -36,10 +36,16 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kura_kitaru_http import HTTPFailure, Service, env_token, resolve_base_url  # noqa: E402
+from kura_kitaru_http import (  # noqa: E402
+    HTTPFailure,
+    Service,
+    env_token,
+    kitaru_path_id,
+    kura_path_id,
+    resolve_base_url,
+)
 
 KURA_URL_ENV, DEFAULT_KURA_URL = "KURA_URL", "http://127.0.0.1:18095"
 KURA_TOKEN_ENVS = ("KURA_ADMIN_TOKEN", "KURA_TOKEN")
@@ -56,9 +62,11 @@ MAX_KEY_BYTES = MAX_SOURCE_BYTES = MAX_LABEL_BYTES = MAX_IDEMPOTENCY_BYTES = 128
 MAX_COMMENT_BYTES = 4_096
 MAX_THREAD_ID_BYTES = 256
 KITARU_PAGE_SIZE = 1_000
-TASK_IDS_PER_FILTER = 200
+TASK_IDS_PER_FILTER = 100  # Kitaru's MAX_FILTER_IN_VALUES (kitaru/server/filtering.py)
 _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _SNAPSHOT_DIGEST = re.compile(r"^[0-9a-f]{16}$")
+_HEX16 = re.compile(r"^[0-9A-F]{16}$")
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
 class SnapshotError(ValueError):
@@ -123,7 +131,7 @@ class Skip:
 
 def _require(record: dict[str, Any], key: str) -> str:
     value = record.get(key)
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise SnapshotError(f"'{key}' must be a non-empty string")
     return value
 
@@ -241,7 +249,7 @@ def score_and_label(evaluation: dict[str, Any]) -> tuple[float | None, str | Non
     """Kura `score` and `label` from a Kitaru result, and whether `value` was too long for a label.
 
     `score`: a float as is, a bool as 1.0/0.0. `label`: the string `value`, else
-    `pass`/`fail` from `passed`.
+    `pass`/`fail` from `passed`. A blank (whitespace-only) `value` counts as no value.
     """
     raw, value, passed = evaluation.get("score"), evaluation.get("value"), evaluation.get("passed")
     if isinstance(raw, bool):
@@ -256,10 +264,8 @@ def score_and_label(evaluation: dict[str, Any]) -> tuple[float | None, str | Non
         raise SnapshotError("'value' must be a string or null")
     if passed is not None and not isinstance(passed, bool):
         raise SnapshotError("'passed' must be a boolean or null")
-    if value and _utf8_len(value) <= MAX_LABEL_BYTES:
-        return score, value, False
-    if value:
-        return score, None, True
+    if value is not None and value.strip():
+        return (score, value, False) if _utf8_len(value) <= MAX_LABEL_BYTES else (score, None, True)
     return score, None if passed is None else ("pass" if passed else "fail"), False
 
 
@@ -363,16 +369,22 @@ def idempotency_key(run_id: str, index: int, batch: list[Planned]) -> str:
     return key
 
 
-def batches(planned: list[Planned], run_id: str, size: int = MAX_BATCH) -> list[tuple[str, list[dict[str, Any]]]]:
-    """Chunk into `POST /v1/annotations` bodies; every item of a batch shares its key."""
+def keyed_batches(planned: list[Planned], run_id: str, size: int = MAX_BATCH) -> list[tuple[str, list[Planned]]]:
+    """Chunk the full plan and give each chunk its idempotency key.
+
+    `write` drops erased targets only *after* this step. Dropping them first would
+    shift later items into other chunks and mint new keys for batches Kura already
+    committed; re-running an old run would then rewrite its old scores over newer ones.
+    """
     if not 1 <= size <= MAX_BATCH:
         raise ValueError(f"batch size must be 1..{MAX_BATCH}")
-    out = []
-    for index, start in enumerate(range(0, len(planned), size)):
-        chunk = planned[start:start + size]
-        key = idempotency_key(run_id, index, chunk)
-        out.append((key, [p.annotation(key) for p in chunk]))
-    return out
+    chunks = [planned[start:start + size] for start in range(0, len(planned), size)]
+    return [(idempotency_key(run_id, index, chunk), chunk) for index, chunk in enumerate(chunks)]
+
+
+def batches(planned: list[Planned], run_id: str, size: int = MAX_BATCH) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Chunk into `POST /v1/annotations` bodies; every item of a batch shares its key."""
+    return [(key, [p.annotation(key) for p in chunk]) for key, chunk in keyed_batches(planned, run_id, size)]
 
 
 # --------------------------------------------------------------------- services
@@ -404,10 +416,14 @@ def _pages(service: Service, client: Any, path: str, params: dict[str, Any]) -> 
             raise HTTPFailure(f"Kitaru GET {path} did not return a page")
         items += page["items"]
         cursor = page.get("next_cursor")
-        if not cursor:
+        if cursor is None:
             return items
-        if cursor in seen:
-            raise HTTPFailure(f"Kitaru GET {path} returned the same cursor twice")
+        if not isinstance(cursor, str) or not cursor:
+            raise HTTPFailure(f"Kitaru GET {path} returned a malformed next_cursor ({type(cursor).__name__}); "
+                              "expected a non-empty string or null")
+        if cursor in seen or not page["items"]:
+            raise HTTPFailure(f"Kitaru GET {path} stopped making progress (a repeated cursor, or a page with no "
+                              f"items but a next_cursor) after {len(items)} items; stopping instead of looping")
         seen.add(cursor)
         params["cursor"] = cursor
 
@@ -418,7 +434,7 @@ def fetch_job(service: Service, job_id: str) -> dict[str, Any]:
     `POST /api/v1/evaluations` creates one job with one evaluator task per
     (session, evaluator); every evaluation a task stores carries its `task_id`.
     """
-    job = quote(job_id, safe="")
+    job = kitaru_path_id(job_id, "job id")
     with service.client() as client:
         tasks = _pages(service, client, f"/api/v1/jobs/{job}/tasks", {})
         task_ids = sorted({str(t["id"]) for t in tasks if isinstance(t, dict) and t.get("id")})
@@ -429,39 +445,75 @@ def fetch_job(service: Service, job_id: str) -> dict[str, Any]:
             evaluations += _pages(service, client, "/api/v1/evaluations",
                                   {"filter": json.dumps(condition), "sort": "created:asc"})
         session_ids = sorted({str(e["session_id"]) for e in evaluations if e.get("session_id")})
-        sessions = [service.json(client, "GET", f"/api/v1/sessions/{quote(s, safe='')}") for s in session_ids]
+        sessions = [service.json(client, "GET", f"/api/v1/sessions/{kitaru_path_id(s, 'session_id')}")
+                    for s in session_ids]
     return {"format": SNAPSHOT_FORMAT, "run_id": job_id, "evaluations": evaluations, "sessions": sessions}
 
 
-def missing_targets(service: Service, client: Any, planned: list[Planned]) -> set[tuple[str, str]]:
-    """Kura threads and traces (`("thread"|"trace", id)`) that no longer exist (`404` or empty)."""
-    wanted = sorted({("thread", p.target.thread_id) if p.target.thread_id else ("trace", p.target.trace_id)
-                     for p in planned})
-    missing = set()
-    for kind, ident in wanted:
-        response = service.request(client, "GET", f"/v1/{kind}s/{quote(str(ident), safe='')}",
+def span_key(span_id: str) -> int | str:
+    """A span id as Kura compares it: a ULID and the 16-hex OTel form of one span give the same number."""
+    text = span_id.strip().upper()
+    if len(text) == 26 and all(c in _CROCKFORD for c in text) and text[0] <= "7":
+        return sum(_CROCKFORD.index(c) << (5 * i) for i, c in enumerate(reversed(text)))
+    return int(text, 16) if _HEX16.match(text) else span_id
+
+
+def _lookup(target: Target) -> tuple[str, str]:
+    """The Kura read that shows whether `target` survives: its thread, else its trace."""
+    return ("thread", target.thread_id) if target.thread_id else ("trace", str(target.trace_id))
+
+
+def _live_span_keys(service: Service, ident: str, text: str) -> set[int | str]:
+    keys: set[int | str] = set()
+    for line in text.splitlines():
+        try:
+            row = json.loads(line) if line.strip() else {}
+        except ValueError:
+            raise HTTPFailure(f"Kura GET /v1/traces/{ident} did not return NDJSON spans: "
+                              f"{service.clean(line)}") from None
+        if isinstance(row, dict) and isinstance(row.get("span_id"), str):
+            keys.add(span_key(row["span_id"]))
+    return keys
+
+
+def missing_targets(service: Service, client: Any, planned: list[Planned]) -> set[Target]:
+    """Planned targets that were erased in Kura.
+
+    A thread or trace is gone when it answers `404` or no spans. A span target is
+    gone when its `span_id` is not among the surviving spans of its trace, even if
+    other spans of that trace survive (a partial delete removes only some spans).
+    """
+    live: dict[tuple[str, str], set[int | str] | None] = {}
+    for kind, ident in sorted({_lookup(p.target) for p in planned}):
+        response = service.request(client, "GET", f"/v1/{kind}s/{kura_path_id(ident, f'{kind}_id')}",
                                    allow=frozenset({404}))
         if response.status_code == 404 or not response.content.strip():
-            missing.add((kind, str(ident)))
-    return missing
+            live[(kind, ident)] = None
+        else:
+            live[(kind, ident)] = _live_span_keys(service, ident, response.text) if kind == "trace" else set()
+    return {p.target for p in planned
+            if (spans := live[_lookup(p.target)]) is None
+            or (p.target.span_id is not None and span_key(p.target.span_id) not in spans)}
 
 
 def write(service: Service, planned: list[Planned], run_id: str, batch_size: int = MAX_BATCH,
           check_targets: bool = True) -> dict[str, Any]:
-    """Write the planned annotations; return a report of what Kura did."""
+    """Write the planned annotations; return a report of what Kura did.
+
+    Batches and their keys come from the full plan (`keyed_batches`); erased targets
+    are then dropped from each batch, and a batch left empty is not sent.
+    """
     report: dict[str, Any] = {"batches": [], "erased_in_kura": []}
     with service.client() as client:
-        if check_targets and planned:
-            gone = missing_targets(service, client, planned)
-            keep = []
-            for p in planned:
-                kind, ident = ("thread", p.target.thread_id) if p.target.thread_id else ("trace", p.target.trace_id)
-                if (kind, ident) in gone:
-                    report["erased_in_kura"].append({"evaluation_id": p.evaluation_id, kind: ident})
-                else:
-                    keep.append(p)
-            planned = keep
-        for key, body in batches(planned, run_id, batch_size):
+        gone = missing_targets(service, client, planned) if check_targets and planned else set()
+        for key, chunk in keyed_batches(planned, run_id, batch_size):
+            for p in (p for p in chunk if p.target in gone):
+                kind, ident = _lookup(p.target)
+                report["erased_in_kura"].append({"evaluation_id": p.evaluation_id, kind: ident,
+                                                 **({"span": p.target.span_id} if p.target.span_id else {})})
+            body = [p.annotation(key) for p in chunk if p.target not in gone]
+            if not body:
+                continue
             # A 409 is a manifest CAS conflict; the batch-wide idempotency key makes a retry safe.
             receipt = service.json(client, "POST", "/v1/annotations", json=body,
                                    retry_statuses=frozenset({409, 429, 503}))

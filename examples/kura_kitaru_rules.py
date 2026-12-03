@@ -35,10 +35,15 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kura_kitaru_http import HTTPFailure, Service, env_token, resolve_base_url  # noqa: E402
+from kura_kitaru_http import (  # noqa: E402
+    HTTPFailure,
+    Service,
+    env_token,
+    kitaru_path_id,
+    resolve_base_url,
+)
 
 KURA_URL_ENV, DEFAULT_KURA_URL = "KURA_URL", "http://127.0.0.1:18095"
 KURA_TOKEN_ENVS = ("KURA_ADMIN_TOKEN", "KURA_TOKEN")
@@ -51,13 +56,20 @@ WORKFLOW = "kitaru/workflow-conformance"
 WORKFLOW_MODES = ("exact_order", "in_order", "contains_all", "exact_set")
 # Kura limits (kura-engine/src/rules.rs, step_pattern.rs).
 MAX_RULE_NAME = 64
-MAX_DESCRIPTION = 1_024
+MAX_DESCRIPTION = 1_024  # bytes of UTF-8
+RESERVED_RULE_NAMES = frozenset({"dry-run"})
 MAX_PATTERN_ELEMENTS = 32
 MAX_PATTERN_STATES = 512
 # An unanchored pattern costs a leading gap (2 states), the element (`min + 1`) and a trailing
 # gap (2), so `min = maximum + 1` fits 512 states up to a maximum of 506 calls.
 MAX_CALL_LIMIT = MAX_PATTERN_STATES - 6
 TOOL_CALL = {"span_type": "tool"}  # the importer maps Kura span_type `tool` to a Kitaru tool_call node
+# Every parameter each translated evaluator accepts (its function signature in `kitaru-evaluator`).
+PARAMS = {TOOL_POLICY: frozenset({"required_tools", "forbidden_tools", "max_calls_per_tool", "numeric_rules"}),
+          WORKFLOW: frozenset({"expected_tools", "mode"})}
+CASE_REASON = ("tool names {names} contain uppercase letters. Kura matches tool_name ignoring ASCII case, while "
+               "Kitaru matches it exactly, so the Kura rule would also judge calls to tools that differ only in "
+               "case. Pass --allow-case-insensitive to accept that")
 
 # Kitaru built-ins that are deterministic but not expressible as a Kura rule, and why.
 NOT_STRUCTURAL = {
@@ -81,6 +93,7 @@ JUDGE_REASON = ("is not one of Kitaru's structural checks: it runs evaluator cod
                 "that Kura cannot run. Keep it in Kitaru, or, if the check is really about which tools ran "
                 f"and in what order, express it with {TOOL_POLICY} or {WORKFLOW}")
 _NAME_CHARS = re.compile(r"[^a-z0-9_.-]+")
+_RULE_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")  # kura-engine/src/rules.rs `validate_name`
 
 
 class CheckError(ValueError):
@@ -141,8 +154,33 @@ def _maximums(params: dict[str, Any]) -> dict[str, int] | None:
     return dict(sorted(value.items()))
 
 
+def validate_rule_name(name: object) -> str:
+    """Kura's rule-name rule: 1-64 of `a-z 0-9 - _ .`, starting with a letter or digit, not reserved.
+
+    Checked before a name goes into `PUT /v1/rules/{name}`, so a crafted rules file
+    cannot point the request at another endpoint (a name of `..`, say).
+
+    Raises:
+        CheckError: The name breaks that rule.
+    """
+    if not isinstance(name, str) or not _RULE_NAME.match(name) or name in RESERVED_RULE_NAMES:
+        raise CheckError(f"rule name {name!r} must be 1..{MAX_RULE_NAME} characters of a-z, 0-9, '-', '_', '.' "
+                         f"starting with a letter or digit, and not {sorted(RESERVED_RULE_NAMES)}")
+    return name
+
+
+def _cut_utf8(text: str, limit: int) -> str:
+    """`text` cut to at most `limit` UTF-8 bytes without splitting a character."""
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
 def _slug(text: str, limit: int) -> str:
-    """Rule-name-safe form of `text`, with a short hash when characters had to change."""
+    """Rule-name-safe form of `text` of at most `limit` (>= 8) characters.
+
+    Adds `-<6 hex>` of the original text when characters had to change or be cut,
+    so two tools that slug alike still get different names.
+    """
+    assert limit >= 8, limit
     slug = _NAME_CHARS.sub("-", text.lower()).strip("-_.") or "x"
     if slug != text or len(slug) > limit:
         tag = hashlib.sha256(text.encode()).hexdigest()[:6]
@@ -165,11 +203,15 @@ class _Builder:
         self.export, self.base, self.check = export, base, check
         self.evaluator, self.version, self.extras = evaluator, version, extras
 
-    def rule(self, part: str, detail: str, result: str, traces: dict[str, Any], match_means: str) -> None:
-        name = f"{self.base}.{part}"[:MAX_RULE_NAME]
+    def rule(self, part: str, detail: str, result: str, traces: dict[str, Any], match_means: str,
+             tool: str | None = None) -> None:
+        """Add one rule named `<base>.<part>`, or `<base>.<part>.<slug of tool>` sized to fit 64 characters."""
+        if tool is not None:
+            part = f"{part}.{_slug(tool, MAX_RULE_NAME - len(self.base) - len(part) - 2)}"
+        name = validate_rule_name(f"{self.base}.{part}")
         version = "latest" if self.version is None else self.version
-        description = (f"From Kitaru check '{self.check}' ({self.evaluator}@{version}): {detail}. Mirrors the "
-                       f"Kitaru result '{result}'.")[:MAX_DESCRIPTION]
+        description = _cut_utf8(f"From Kitaru check '{self.check}' ({self.evaluator}@{version}): {detail}. "
+                                f"Mirrors the Kitaru result '{result}'.", MAX_DESCRIPTION)
         spec = {"name": name, "description": description, "traces": traces, "match_means": match_means,
                 **self.extras}
         self.export.rules.append(ExportedRule(spec, self.check, self.evaluator, self.version, result))
@@ -189,11 +231,11 @@ def _tool_policy(b: _Builder, params: dict[str, Any]) -> None:
     if not (required or forbidden or maximums or params.get("numeric_rules") is not None):
         raise CheckError("at least one tool policy rule is required")
     for tool in sorted(required or []):
-        b.rule(f"required.{_slug(tool, 24)}", f"a tool call to '{tool}' must happen", "required_tools",
-               {"no_node": _tool(tool)}, "violation")
+        b.rule("required", f"a tool call to '{tool}' must happen", "required_tools",
+               {"no_node": _tool(tool)}, "violation", tool)
     for tool in sorted(forbidden or []):
-        b.rule(f"forbidden.{_slug(tool, 24)}", f"no tool call to '{tool}' may happen", "forbidden_tools",
-               {"any_node": _tool(tool)}, "violation")
+        b.rule("forbidden", f"no tool call to '{tool}' may happen", "forbidden_tools",
+               {"any_node": _tool(tool)}, "violation", tool)
     for tool, maximum in (maximums or {}).items():
         if maximum > MAX_CALL_LIMIT:
             b.refuse(f"max_calls_per_tool.{tool}", f"a maximum above {MAX_CALL_LIMIT} needs more than "
@@ -201,8 +243,8 @@ def _tool_policy(b: _Builder, params: dict[str, Any]) -> None:
             continue
         # `among` keeps only this tool's calls, so `maximum + 1` consecutive steps = that many calls.
         pattern = {"among": _tool(tool), "sequence": [{"step": {}, "min": maximum + 1, "or_more": True}]}
-        b.rule(f"max.{_slug(tool, 24)}", f"at most {maximum} tool calls to '{tool}'", "per_tool_maximums",
-               {"step_pattern": pattern}, "violation")
+        b.rule("max", f"at most {maximum} tool calls to '{tool}'", "per_tool_maximums",
+               {"step_pattern": pattern}, "violation", tool)
     if params.get("numeric_rules") is not None:
         b.refuse("numeric_rules", "numeric_rules compare numbers inside tool inputs and outputs; Kura rules "
                                   "see only span metadata (tool name, type, status, timing), never payloads")
@@ -231,8 +273,8 @@ def _workflow(b: _Builder, params: dict[str, Any]) -> None:
                {"step_pattern": pattern}, "pass")
     elif mode == "contains_all":
         for tool in sorted(set(expected)):
-            b.rule(f"contains.{_slug(tool, 24)}", f"a tool call to '{tool}' must happen", "workflow_match",
-                   {"no_node": _tool(tool)}, "violation")
+            b.rule("contains", f"a tool call to '{tool}' must happen", "workflow_match",
+                   {"no_node": _tool(tool)}, "violation", tool)
     else:
         b.refuse("mode", "exact_set also fails a session that calls any tool outside the set; Kura span "
                          "predicates match one value and have no 'not in this set'")
@@ -241,12 +283,23 @@ def _workflow(b: _Builder, params: dict[str, Any]) -> None:
 TRANSLATORS = {TOOL_POLICY: _tool_policy, WORKFLOW: _workflow}
 
 
-def translate(checks: list[Any], *, prefix: str = "kitaru", extras: dict[str, Any] | None = None) -> Export:
+def _tool_names(params: dict[str, Any]) -> list[str]:
+    """Every tool name a check mentions (malformed values are left to the translator's validation)."""
+    lists = [params.get(k) for k in ("required_tools", "forbidden_tools", "expected_tools")]
+    names = [n for v in lists if isinstance(v, list) for n in v]
+    maximums = params.get("max_calls_per_tool")
+    return [n for n in [*names, *(maximums if isinstance(maximums, dict) else [])] if isinstance(n, str)]
+
+
+def translate(checks: list[Any], *, prefix: str = "kitaru", extras: dict[str, Any] | None = None,
+              allow_case_insensitive: bool = False) -> Export:
     """Translate Kitaru checks (evaluator configs) into Kura rule specs plus a refusal report.
 
     Each check is `{"evaluator", "version"?, "params"?, "name"?}`. A check whose
     Kitaru result has several parts becomes several rules: the Kitaru result
-    fails when any of its rules finds a violation.
+    fails when any of its rules finds a violation. A check naming a tool with an
+    uppercase ASCII letter is refused unless `allow_case_insensitive` (Kura
+    ignores case in tool names, Kitaru does not).
     """
     export, bases = Export(), set()
     for index, check in enumerate(checks):
@@ -254,7 +307,8 @@ def translate(checks: list[Any], *, prefix: str = "kitaru", extras: dict[str, An
             export.refused.append({"check": f"#{index}", "evaluator": "", "part": "",
                                    "reason": "a check needs an 'evaluator' name"})
             continue
-        evaluator, params = check["evaluator"], check.get("params") or {}
+        evaluator = check["evaluator"]
+        params = {} if check.get("params") is None else check["params"]
         label = str(check.get("name") or evaluator)
         version = check.get("version")
         short = str(check.get("name") or evaluator.removeprefix("kitaru/")).replace("/", "-")
@@ -273,6 +327,15 @@ def translate(checks: list[Any], *, prefix: str = "kitaru", extras: dict[str, An
             continue
         if not isinstance(params, dict):
             builder.refuse("params", "params must be an object")
+            continue
+        unknown = sorted(str(k) for k in params if k not in PARAMS[evaluator])
+        if unknown:
+            builder.refuse("params", f"unknown {evaluator} params {unknown}; supported: {sorted(PARAMS[evaluator])}. "
+                                     "Remove or fix them (Kitaru would reject them too)")
+            continue
+        upper = sorted({n for n in _tool_names(params) if n != n.lower()})
+        if upper and not allow_case_insensitive:
+            builder.refuse("params", CASE_REASON.format(names=upper))
             continue
         start = len(export.rules)
         try:
@@ -302,8 +365,10 @@ def load_rules(data: Any) -> list[dict[str, Any]]:
     if not isinstance(data, dict) or data.get("format") != RULES_FORMAT or not isinstance(data.get("rules"), list):
         raise CheckError(f"expected a rules file written by `export` (format {RULES_FORMAT})")
     specs = [r.get("spec") for r in data["rules"] if isinstance(r, dict)]
-    if len(specs) != len(data["rules"]) or not all(isinstance(s, dict) and s.get("name") for s in specs):
-        raise CheckError("every rule needs a 'spec' with a 'name'")
+    if len(specs) != len(data["rules"]) or not all(isinstance(s, dict) for s in specs):
+        raise CheckError("every rule needs a 'spec' object")
+    for spec in specs:
+        validate_rule_name(spec.get("name"))  # type: ignore[union-attr]
     return specs  # type: ignore[return-value]
 
 
@@ -325,7 +390,8 @@ def fetch_experiment_checks(url: str | None, experiment_id: str) -> list[Any]:
     service = Service("Kitaru", resolve_base_url(url, KITARU_URL_ENV, None, "--kitaru-url"), token,
                       name or KITARU_TOKEN_ENVS[0], "permission to read experiments")
     with service.client() as client:
-        experiment = service.json(client, "GET", f"/api/v1/experiments/{quote(experiment_id, safe='')}")
+        path = f"/api/v1/experiments/{kitaru_path_id(experiment_id, 'experiment id')}"
+        experiment = service.json(client, "GET", path)
     return load_checks(experiment)
 
 
@@ -345,11 +411,16 @@ def dry_run(service: Service, specs: list[dict[str, Any]], window: dict[str, int
 
 def apply(service: Service, specs: list[dict[str, Any]], *, backfill: bool, window: dict[str, int],
           max_targets: int | None) -> list[dict[str, Any]]:
-    """`PUT /v1/rules/{name}` for each rule, then optionally backfill it over existing traces."""
+    """`PUT /v1/rules/{name}` for each rule, then optionally backfill it over existing traces.
+
+    Every name is checked before the first request, so a bad name saves nothing.
+    """
+    for spec in specs:
+        validate_rule_name(spec.get("name"))
     out = []
     with service.client() as client:
         for spec in specs:
-            path = f"/v1/rules/{quote(spec['name'], safe='')}"
+            path = f"/v1/rules/{spec['name']}"
             saved = service.json(client, "PUT", path, json=spec, retry_statuses=frozenset({409, 429, 503}))
             row: dict[str, Any] = {"name": spec["name"], "version": saved.get("version")}
             if backfill:
@@ -392,6 +463,9 @@ def _cli() -> argparse.ArgumentParser:
         p.add_argument("--q", help="Kura search expression limiting which traces the rules judge")
         p.add_argument("--settled-for-ms", type=int, help="Idle time before Kura judges a trace")
         p.add_argument("--disabled", action="store_true", help="Save the rules disabled")
+        p.add_argument("--allow-case-insensitive", action="store_true",
+                       help="Export checks whose tool names have uppercase letters, accepting that Kura matches "
+                            "tool names ignoring case while Kitaru matches them exactly")
         if command == "export":
             p.add_argument("--out", help="Write the rules file here instead of stdout")
         if command == "dry-run":
@@ -404,7 +478,8 @@ def _cli() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _cli().parse_args(argv)
-    extras: dict[str, Any] = {k: v for k, v in (("q", args.q), ("settled_for_ms", args.settled_for_ms)) if v}
+    extras: dict[str, Any] = {k: v for k, v in (("q", args.q), ("settled_for_ms", args.settled_for_ms))
+                              if v is not None}
     if args.disabled:
         extras["enabled"] = False
     try:
@@ -414,7 +489,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             checks = (load_checks(json.loads(Path(args.checks_file).read_text(encoding="utf-8")))
                       if args.checks_file else fetch_experiment_checks(args.kitaru_url, args.kitaru_experiment))
-            export = translate(checks, prefix=args.prefix, extras=extras)
+            export = translate(checks, prefix=args.prefix, extras=extras,
+                               allow_case_insensitive=args.allow_case_insensitive)
             refused, specs = export.refused, [r.spec for r in export.rules]
             if args.command == "export":
                 text = json.dumps(export.as_json(), indent=2, ensure_ascii=False)
