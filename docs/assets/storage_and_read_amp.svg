@@ -19,28 +19,28 @@
   <line x1="392" y1="66" x2="392" y2="238" stroke="#E2E8F0"/>
   <text x="26" y="109.5" class="lbl-kura">Kura (Parquet+idx)</text>
   <rect x="142" y="96" width="52.2" height="19" rx="4" fill="#0F766E"/>
-  <text x="200.2" y="109.5" class="val-kura">35.6 MB (18.7 Parquet + idx)</text>
+  <text x="200.2" y="109.5" class="val-kura">35.6 MiB (18.7 Parquet + idx)</text>
   <text x="26" y="145.5" class="lbl">DuckDB Parquet</text>
-  <rect x="142" y="132" width="37.9" height="19" rx="4" fill="#475569"/>
-  <text x="185.9" y="145.5" class="val">20.8 MB (no FTS)</text>
+  <rect x="142" y="132" width="38.5" height="19" rx="4" fill="#475569"/>
+  <text x="186.5" y="145.5" class="val">21.3 MiB (no FTS)</text>
   <text x="26" y="181.5" class="lbl">DuckDB Vortex</text>
-  <rect x="142" y="168" width="94.3" height="19" rx="4" fill="#94A3B8"/>
-  <text x="242.3" y="181.5" class="val">173.8 MB</text>
+  <rect x="142" y="168" width="94.5" height="19" rx="4" fill="#94A3B8"/>
+  <text x="242.5" y="181.5" class="val">175.2 MiB</text>
   <text x="26" y="217.5" class="lbl">Zenith (PAX)</text>
-  <rect x="142" y="204" width="128.7" height="19" rx="4" fill="#D97706"/>
-  <text x="276.7" y="217.5" class="val">633.7 MB (18×)</text>
+  <rect x="142" y="204" width="128.2" height="19" rx="4" fill="#D97706"/>
+  <text x="276.2" y="217.5" class="val">621.7 MiB (17×)</text>
   <text x="414" y="109.5" class="lbl-kura">Kura</text>
   <rect x="510" y="96" width="15.8" height="19" rx="4" fill="#0F766E"/>
   <text x="531.8" y="109.5" class="val-kura">0.51 MB · 2 GETs</text>
   <text x="414" y="145.5" class="lbl">DuckDB Parquet</text>
-  <rect x="510" y="132" width="27.3" height="19" rx="4" fill="#475569"/>
-  <text x="543.3" y="145.5" class="val">1.01 MB · 13 GETs</text>
+  <rect x="510" y="132" width="30.0" height="19" rx="4" fill="#475569"/>
+  <text x="546.0" y="145.5" class="val">1.18 MB · 23 GETs</text>
   <text x="414" y="181.5" class="lbl">DuckDB Vortex</text>
-  <rect x="510" y="168" width="82.3" height="19" rx="4" fill="#94A3B8"/>
-  <text x="598.3" y="181.5" class="val">26.2 MB · 5 GETs</text>
+  <rect x="510" y="168" width="75.0" height="19" rx="4" fill="#94A3B8"/>
+  <text x="591.0" y="181.5" class="val">17.0 MB · 3 GETs</text>
   <text x="414" y="217.5" class="lbl">Zenith</text>
-  <rect x="510" y="204" width="136.1" height="19" rx="4" fill="#D97706"/>
-  <text x="652.1" y="217.5" class="val">633.7 MB · full seg</text>
+  <rect x="510" y="204" width="136.6" height="19" rx="4" fill="#D97706"/>
+  <text x="652.6" y="217.5" class="val">651.9 MB · full seg</text>
   <rect x="26" y="250" width="728" height="36" rx="8" class="pill-bg"/>
-  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.61 MB stored · 1.29 MB read (2 GETs) · 402 MB RSS (vs. DuckDB 695 MB, Zenith 821 MB)</text>
+  <text x="390" y="272" text-anchor="middle" class="pill-txt">200 MB trace stress: Kura 1.61 MB stored · 1.29 MB read (2 GETs) · 268 MB cold-query RSS (vs. DuckDB 705 MB, Zenith 779 MB)</text>
 </svg>

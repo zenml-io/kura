@@ -9,9 +9,12 @@
 //!
 //! Export a JSONL trace and cross-check it mechanically against `formal/KuraManifestProtocol.tla`:
 //!   `KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl cargo test --manifest-path kura-engine/Cargo.toml --locked dst_export_conform_trace`
-//!   `everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 3 -trace /tmp/kura_dst_trace.jsonl formal/KuraManifestProtocol.tla`
+//!   `everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4 -trace /tmp/kura_dst_trace.jsonl formal/KuraManifestProtocol.tla`
+//!
+//! The trace exporter lives in `dst_conform.rs`; annotation, annotation-compaction, GDPR-delete
+//! and content-retention workloads under the same faults live in `dst_workloads.rs`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -32,22 +35,21 @@ use object_store::{
 use crate::catalog::{Clock, Manifest};
 use crate::engine::{Config, Kura};
 use crate::model::{Span, SpanBatch, SpanId, ThreadId, TraceId};
-use crate::run::RunKind;
 
-const PREFIX: &str = "dst";
-const CURRENT_KEY: &str = "dst/CURRENT";
-const GRACE_SECS: u64 = 30;
-const GRACE_MS: i64 = (GRACE_SECS as i64) * 1_000;
+pub(crate) const PREFIX: &str = "dst";
+pub(crate) const CURRENT_KEY: &str = "dst/CURRENT";
+pub(crate) const GRACE_SECS: u64 = 30;
+pub(crate) const GRACE_MS: i64 = (GRACE_SECS as i64) * 1_000;
 
 /// Controllable deterministic wall clock injected into `Catalog` and `Kura`.
-struct FakeClock(AtomicI64);
+pub(crate) struct FakeClock(AtomicI64);
 
 impl FakeClock {
-    fn new(start_ms: i64) -> Self {
+    pub(crate) fn new(start_ms: i64) -> Self {
         Self(AtomicI64::new(start_ms))
     }
 
-    fn advance_ms(&self, delta_ms: i64) {
+    pub(crate) fn advance_ms(&self, delta_ms: i64) {
         self.0.fetch_add(delta_ms, Ordering::SeqCst);
     }
 }
@@ -59,7 +61,7 @@ impl Clock for FakeClock {
 }
 
 #[derive(Clone, Debug)]
-enum FaultAction {
+pub(crate) enum FaultAction {
     /// Apply the PUT to the backing store, then return a simulated timeout/503 error.
     DropResponseAfterCommit,
     /// Hold the conditional PUT in memory for later delivery and return a timeout error now.
@@ -77,14 +79,14 @@ struct DelayedPut {
 }
 
 /// Tiny zero-dependency deterministic SplitMix64 PRNG so DST seeds are stable forever.
-struct DetRng(u64);
+pub(crate) struct DetRng(u64);
 
 impl DetRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -92,19 +94,19 @@ impl DetRng {
         z ^ (z >> 31)
     }
 
-    fn u8_below(&mut self, bound: u8) -> u8 {
+    pub(crate) fn u8_below(&mut self, bound: u8) -> u8 {
         (self.next_u64() % u64::from(bound)) as u8
     }
 
-    fn u16_below(&mut self, bound: u16) -> u16 {
+    pub(crate) fn u16_below(&mut self, bound: u16) -> u16 {
         (self.next_u64() % u64::from(bound)) as u16
     }
 
-    fn usize_below(&mut self, bound: usize) -> usize {
+    pub(crate) fn usize_below(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound
     }
 
-    fn next_bool(&mut self) -> bool {
+    pub(crate) fn next_bool(&mut self) -> bool {
         (self.next_u64() & 1) == 0
     }
 }
@@ -128,13 +130,13 @@ struct FaultState {
 }
 
 /// Deterministic fault-injecting `ObjectStore` wrapping `object_store::memory::InMemory`.
-struct FaultyCasStore {
+pub(crate) struct FaultyCasStore {
     inner: Arc<InMemory>,
     state: Mutex<FaultState>,
 }
 
 impl FaultyCasStore {
-    fn new(seed: u64) -> Arc<Self> {
+    pub(crate) fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(InMemory::new()),
             state: Mutex::new(FaultState {
@@ -153,7 +155,7 @@ impl FaultyCasStore {
         })
     }
 
-    fn set_fault_rates(
+    pub(crate) fn set_fault_rates(
         &self,
         current_drop_permille: u16,
         current_delay_permille: u16,
@@ -167,11 +169,11 @@ impl FaultyCasStore {
         st.run_503_permille = run_503_permille;
     }
 
-    fn force_next_current_fault(&self, fault: FaultAction) {
+    pub(crate) fn force_next_current_fault(&self, fault: FaultAction) {
         self.state.lock().unwrap().forced_current_fault = Some(fault);
     }
 
-    fn clear_faults(&self) {
+    pub(crate) fn clear_faults(&self) {
         let mut st = self.state.lock().unwrap();
         st.forced_current_fault = None;
         st.current_drop_permille = 0;
@@ -180,7 +182,7 @@ impl FaultyCasStore {
         st.run_503_permille = 0;
     }
 
-    fn mark_actor_fenced(&self, actor: &str) {
+    pub(crate) fn mark_actor_fenced(&self, actor: &str) {
         self.state
             .lock()
             .unwrap()
@@ -188,7 +190,7 @@ impl FaultyCasStore {
             .insert(actor.to_string());
     }
 
-    fn mark_actor_read_only(&self, actor: &str) {
+    pub(crate) fn mark_actor_read_only(&self, actor: &str) {
         self.state
             .lock()
             .unwrap()
@@ -196,13 +198,13 @@ impl FaultyCasStore {
             .insert(actor.to_string());
     }
 
-    fn delayed_count(&self) -> usize {
+    pub(crate) fn delayed_count(&self) -> usize {
         self.state.lock().unwrap().delayed_puts.len()
     }
 
     /// Deliver one queued delayed conditional PUT against the backing `InMemory` store.
     /// Returns `Some((actor, succeeded))` if a delayed PUT was delivered.
-    async fn deliver_one_delayed_put(&self) -> Option<(String, bool)> {
+    pub(crate) async fn deliver_one_delayed_put(&self) -> Option<(String, bool)> {
         let item = {
             let mut st = self.state.lock().unwrap();
             if st.delayed_puts.is_empty() {
@@ -230,7 +232,7 @@ impl FaultyCasStore {
         Some((item.actor, ok))
     }
 
-    async fn read_current_manifest(&self) -> Option<(Manifest, String)> {
+    pub(crate) async fn read_current_manifest(&self) -> Option<(Manifest, String)> {
         let path = ObjPath::from(CURRENT_KEY);
         let res = self.inner.get(&path).await.ok()?;
         let etag = res.meta.e_tag.clone().unwrap_or_default();
@@ -239,8 +241,13 @@ impl FaultyCasStore {
         Some((manifest, etag))
     }
 
-    async fn live_run_keys_in_store(&self) -> BTreeSet<String> {
-        let prefix = ObjPath::from(format!("{PREFIX}/runs"));
+    pub(crate) async fn live_run_keys_in_store(&self) -> BTreeSet<String> {
+        self.keys_under("runs").await
+    }
+
+    /// Every object key currently stored directly or indirectly under `{PREFIX}/{rel}`.
+    pub(crate) async fn keys_under(&self, rel: &str) -> BTreeSet<String> {
+        let prefix = ObjPath::from(format!("{PREFIX}/{rel}"));
         let metas: Vec<ObjectMeta> = self
             .inner
             .list(Some(&prefix))
@@ -250,7 +257,7 @@ impl FaultyCasStore {
         metas.into_iter().map(|m| m.location.to_string()).collect()
     }
 
-    fn audit_violations(&self) -> (Vec<String>, Vec<(String, String)>) {
+    pub(crate) fn audit_violations(&self) -> (Vec<String>, Vec<(String, String)>) {
         let st = self.state.lock().unwrap();
         (
             st.fenced_current_mutations.clone(),
@@ -258,7 +265,7 @@ impl FaultyCasStore {
         )
     }
 
-    fn for_actor(self: &Arc<Self>, actor: &str) -> Arc<dyn ObjectStore> {
+    pub(crate) fn for_actor(self: &Arc<Self>, actor: &str) -> Arc<dyn ObjectStore> {
         Arc::new(TaggedStore {
             actor: actor.to_string(),
             inner: self.clone(),
@@ -434,7 +441,7 @@ impl ObjectStore for TaggedStore {
     }
 }
 
-fn dst_config(read_only: bool, retention_days: Option<u32>) -> Config {
+pub(crate) fn dst_config(read_only: bool, retention_days: Option<u32>) -> Config {
     let mut cfg = Config::default();
     cfg.s3.prefix = PREFIX.into();
     cfg.cache_max_bytes = 8 * 1024 * 1024;
@@ -449,7 +456,7 @@ fn dst_config(read_only: bool, retention_days: Option<u32>) -> Config {
     cfg
 }
 
-fn make_dst_span(trace_num: u128, span_num: u128, now_ms: i64, tag: &str) -> Span {
+pub(crate) fn make_dst_span(trace_num: u128, span_num: u128, now_ms: i64, tag: &str) -> Span {
     Span {
         trace_id: TraceId(trace_num),
         span_id: SpanId(span_num),
@@ -819,408 +826,4 @@ async fn dst_manifest_protocol_simulation() {
     for seed in seeds {
         run_seeded_simulation(seed).await;
     }
-}
-
-/// Symbolic mapper translating real ULID run IDs and fence nonces into the finite domain of
-/// `formal/KuraManifestProtocol.tla` (`w1..w4`, `c1..c2`, `"A"`, `"B"`) for `everystate conform`.
-struct ConformTracer {
-    run_sym: HashMap<String, String>,
-    nonce_sym: HashMap<String, String>,
-    next_wal: usize,
-    next_compact: usize,
-    lines: Vec<String>,
-}
-
-impl ConformTracer {
-    fn new() -> Self {
-        Self {
-            run_sym: HashMap::new(),
-            nonce_sym: HashMap::new(),
-            next_wal: 1,
-            next_compact: 1,
-            lines: Vec::new(),
-        }
-    }
-
-    fn map_nonce(&mut self, nonce: &str, writer: &str) {
-        self.nonce_sym
-            .insert(nonce.to_string(), writer.to_string());
-    }
-
-    fn sym_for_run(&mut self, id: &str, kind: RunKind) -> String {
-        if let Some(s) = self.run_sym.get(id) {
-            return s.clone();
-        }
-        let sym = match kind {
-            RunKind::Wal => {
-                let s = format!("w{}", self.next_wal);
-                self.next_wal += 1;
-                s
-            }
-            RunKind::Compacted => {
-                let s = format!("c{}", self.next_compact);
-                self.next_compact += 1;
-                s
-            }
-        };
-        self.run_sym.insert(id.to_string(), sym.clone());
-        sym
-    }
-
-    fn sym_from_key(&self, key: &str) -> Option<String> {
-        let fname = key.rsplit('/').next()?;
-        let stem = fname.strip_suffix(".krun")?;
-        self.run_sym.get(stem).cloned()
-    }
-
-    async fn record(
-        &mut self,
-        action: Option<&str>,
-        store: &FaultyCasStore,
-        writer_a: &Kura,
-        writer_b: Option<&Kura>,
-        replica: &Kura,
-        acked: &BTreeSet<String>,
-        expired: &BTreeSet<String>,
-    ) {
-        let (cur, _) = store.read_current_manifest().await.unwrap();
-        for r in &cur.live_runs {
-            self.sym_for_run(&r.id, r.kind);
-        }
-        for e in &cur.retired_runs {
-            if !self.run_sym.contains_key(&e.id) {
-                self.sym_for_run(&e.id, RunKind::Wal);
-            }
-        }
-        let s3_keys = store.live_run_keys_in_store().await;
-        // Assign symbolic names to any uploaded-but-unreferenced WALs too (e.g. delayed PUTs!).
-        for k in &s3_keys {
-            if self.sym_from_key(k).is_none() {
-                if let Some(stem) = k.rsplit('/').next().and_then(|f| f.strip_suffix(".krun")) {
-                    self.sym_for_run(stem, RunKind::Wal);
-                }
-            }
-        }
-        let mut s3_runs: Vec<String> = s3_keys
-            .iter()
-            .filter_map(|k| self.sym_from_key(k))
-            .collect();
-        s3_runs.sort();
-        let mut cur_live: Vec<String> = cur
-            .live_runs
-            .iter()
-            .filter_map(|r| self.run_sym.get(&r.id).cloned())
-            .collect();
-        cur_live.sort();
-        let cur_nonce = self
-            .nonce_sym
-            .get(&cur.fence_nonce)
-            .cloned()
-            .unwrap_or_else(|| "A".to_string());
-
-        let rep_snap = replica.pin_manifest();
-        let mut rep_live: Vec<String> = rep_snap
-            .live_runs
-            .iter()
-            .filter_map(|r| self.run_sym.get(&r.id).cloned())
-            .collect();
-        rep_live.sort();
-
-        let state_a = if writer_a.is_fenced_out() {
-            "fenced"
-        } else {
-            "active"
-        };
-        let state_b = match writer_b {
-            None => "unstarted",
-            Some(b) if b.is_fenced_out() => "fenced",
-            Some(_) => "active",
-        };
-        let snap_a = writer_a.pin_manifest();
-        let mut live_a: Vec<String> = snap_a
-            .live_runs
-            .iter()
-            .filter_map(|r| self.run_sym.get(&r.id).cloned())
-            .collect();
-        live_a.sort();
-        let (gen_b, live_b): (i64, Vec<String>) = match writer_b {
-            None => (-1, Vec::new()),
-            Some(b) => {
-                let sb = b.pin_manifest();
-                let mut lb: Vec<String> = sb
-                    .live_runs
-                    .iter()
-                    .filter_map(|r| self.run_sym.get(&r.id).cloned())
-                    .collect();
-                lb.sort();
-                (sb.generation as i64, lb)
-            }
-        };
-
-        let acked_vec: Vec<String> = acked.iter().cloned().collect();
-        let expired_vec: Vec<String> = expired.iter().cloned().collect();
-
-        let mut obj = serde_json::Map::new();
-        if let Some(act) = action {
-            obj.insert("action".into(), serde_json::Value::String(act.to_string()));
-        }
-        obj.insert(
-            "state".into(),
-            serde_json::json!({
-                "s3_runs": s3_runs,
-                "s3_current": {
-                    "gen": cur.generation,
-                    "nonce": cur_nonce,
-                    "live": cur_live,
-                    "...": 0
-                },
-                "w_state": {
-                    "A": state_a,
-                    "B": state_b
-                },
-                "w_pc": {
-                    "A": "idle",
-                    "B": "idle"
-                },
-                "w_gen": {
-                    "A": snap_a.generation as i64,
-                    "B": gen_b
-                },
-                "w_live": {
-                    "A": live_a,
-                    "B": live_b
-                },
-                "replica_gen": rep_snap.generation,
-                "replica_live": rep_live,
-                "acked_payloads": acked_vec,
-                "expired_payloads": expired_vec
-            }),
-        );
-        self.lines
-            .push(serde_json::Value::Object(obj).to_string());
-    }
-}
-
-/// Runs a deterministic end-to-end protocol scenario on real `Kura` + `FaultyCasStore` + `FakeClock`
-/// covering: WAL ingest, lost PUT response + self-heal reconciliation, local reader pin, compaction,
-/// read-only replica refresh, Writer B takeover fencing Writer A, orphan GC, grace expiry, and
-/// reclamation. Optionally writes JSONL observations to `$KURA_DST_TRACE` for `everystate conform`.
-#[tokio::test]
-async fn dst_export_conform_trace() {
-    let store = FaultyCasStore::new(2026);
-    let base_now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-        + 2_000;
-    let clock = Arc::new(FakeClock::new(base_now_ms));
-
-    let writer_a = Kura::open_with_store_and_clock(
-        dst_config(false, Some(1)),
-        store.for_actor("A"),
-        clock.clone(),
-    )
-    .await
-    .unwrap();
-    store.mark_actor_read_only("replica");
-    let replica = Kura::open_with_store_and_clock(
-        dst_config(true, None),
-        store.for_actor("replica"),
-        clock.clone(),
-    )
-    .await
-    .unwrap();
-
-    let mut tracer = ConformTracer::new();
-    let (cur0, _) = store.read_current_manifest().await.unwrap();
-    tracer.map_nonce(&cur0.fence_nonce, "A");
-
-    let mut acked = BTreeSet::new();
-    let expired = BTreeSet::new();
-
-    // State 0 (Init): Writer A active at gen 0, Writer B unstarted, replica at gen 0.
-    tracer
-        .record(None, &store, &writer_a, None, &replica, &acked, &expired)
-        .await;
-
-    // Step 1: Writer A ingests w1 with a DROPPED PUT response after S3 commits!
-    //         Catalog reconciles via GET, adopts new ETag, and acknowledges w1 cleanly.
-    store.force_next_current_fault(FaultAction::DropResponseAfterCommit);
-    let r1 = writer_a
-        .ingest(SpanBatch {
-            batch_id: Some("conform-b1".into()),
-            spans: vec![make_dst_span(1, 101, clock.now_ms(), "w1")],
-        })
-        .await
-        .unwrap();
-    let sym1 = tracer.sym_for_run(&r1.run_id, RunKind::Wal);
-    acked.insert(sym1);
-    tracer
-        .record(None, &store, &writer_a, None, &replica, &acked, &expired)
-        .await;
-
-    // Step 2: Replica refreshes to gen 1 (sees w1).
-    assert!(replica.refresh_replica().await.unwrap());
-    tracer
-        .record(
-            Some("ReplicaRefresh"),
-            &store,
-            &writer_a,
-            None,
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    // Step 3: Writer A ingests w2 cleanly (proving single lost response never wedged A!).
-    let r2 = writer_a
-        .ingest(SpanBatch {
-            batch_id: Some("conform-b2".into()),
-            spans: vec![make_dst_span(2, 102, clock.now_ms(), "w2")],
-        })
-        .await
-        .unwrap();
-    let sym2 = tracer.sym_for_run(&r2.run_id, RunKind::Wal);
-    acked.insert(sym2);
-    tracer
-        .record(None, &store, &writer_a, None, &replica, &acked, &expired)
-        .await;
-
-    // Step 4: Reader pins gen 2 on Writer A; Writer A compacts {w1, w2} -> c1 (gen 3).
-    let pin_a = writer_a.pin_manifest();
-    tracer
-        .record(
-            Some("ReaderPin"),
-            &store,
-            &writer_a,
-            None,
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-    let rep = writer_a.compact_all().await.unwrap();
-    assert_eq!(rep.output_runs, 1);
-    tracer
-        .record(None, &store, &writer_a, None, &replica, &acked, &expired)
-        .await;
-
-    // Step 5: Writer B takes over CURRENT (fencing A, inheriting persisted retired {w1, w2}).
-    let writer_b = Kura::open_with_store_and_clock(
-        dst_config(false, Some(1)),
-        store.for_actor("B"),
-        clock.clone(),
-    )
-    .await
-    .unwrap();
-    let (cur_b, _) = store.read_current_manifest().await.unwrap();
-    tracer.map_nonce(&cur_b.fence_nonce, "B");
-    store.mark_actor_fenced("A");
-    tracer
-        .record(
-            Some("WriterBOpen"),
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    // Step 6: Writer A attempts an ingest (w3) -> gets fenced out, MUST NOT delete anything!
-    let err = writer_a
-        .ingest(SpanBatch {
-            batch_id: Some("conform-b3-fenced".into()),
-            spans: vec![make_dst_span(3, 103, clock.now_ms(), "w3")],
-        })
-        .await;
-    assert!(err.is_err());
-    assert!(writer_a.is_fenced_out());
-    tracer
-        .record(
-            None,
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    // Step 7: Writer B runs orphan GC immediately (inside 30s grace window!):
-    //         - Sweeps unreferenced w3 (created by fenced A) via fencing CAS
-    //         - MUST preserve persisted in-grace retired runs w1 & w2!
-    clock.advance_ms(2_000);
-    let gc = writer_b.gc_and_retention().await.unwrap();
-    assert_eq!(gc.orphans_deleted, 1);
-    tracer
-        .record(
-            None,
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    // Step 8: Replica catches up to gen 4 (sees c1), pin_a drops, grace elapses, Writer B reclaims w1 & w2!
-    drop(pin_a);
-    tracer
-        .record(
-            Some("ReaderUnpin"),
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-    assert!(replica.refresh_replica().await.unwrap());
-    tracer
-        .record(
-            Some("ReplicaRefresh"),
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    clock.advance_ms(GRACE_MS + 5_000);
-    writer_b.reclaim_retired_now().await;
-    tracer
-        .record(
-            None,
-            &store,
-            &writer_a,
-            Some(&writer_b),
-            &replica,
-            &acked,
-            &expired,
-        )
-        .await;
-
-    // Verify both traces remain readable on Writer B and zero audit violations occurred.
-    assert_eq!(writer_b.query_trace(TraceId(1)).await.unwrap().len(), 1);
-    assert_eq!(writer_b.query_trace(TraceId(2)).await.unwrap().len(), 1);
-    let (bad_puts, bad_dels) = store.audit_violations();
-    assert!(bad_puts.is_empty() && bad_dels.is_empty());
-
-    if let Ok(trace_path) = std::env::var("KURA_DST_TRACE") {
-        let body = tracer.lines.join("\n") + "\n";
-        std::fs::write(&trace_path, body).expect("write KURA_DST_TRACE");
-    }
-    assert!(tracer.lines.len() >= 9);
-
-    replica.shutdown().await;
-    writer_b.shutdown().await;
-    writer_a.shutdown().await;
 }

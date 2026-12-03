@@ -27,6 +27,7 @@ use crate::model::{
     ThreadPatternResponse, ThreadSummary, TraceDiffRequest, TraceDiffResponse, TraceId,
     TracePatternQuery, TracePatternResponse, TraceSpan,
 };
+use crate::pagesize::PageLayout;
 use crate::query::{
     eval_tail_run, execute_complex_search, execute_complex_search_with_max_limit,
     execute_filter_query, execute_fts_count_by_agent, execute_fts_search_spans,
@@ -1855,12 +1856,14 @@ impl Kura {
             }
 
             if replaced_run_ids.is_empty() && replaced_ann_ids.is_empty() {
-                // Strongly verify CURRENT hasn't advanced concurrently (and we are not fenced).
-                if !self.catalog.verify_current_generation(snap.generation).await? {
+                // Fencing CAS (not a bare GET): advances CURRENT's ETag so a delayed in-flight
+                // PUT can never land after this ack; `None` = same-owner state moved, rescan.
+                let Some(generation) = self.catalog.fence_zero_match_delete(snap.generation).await?
+                else {
                     continue;
-                }
+                };
                 return Ok(DeleteReport {
-                    generation: snap.generation,
+                    generation,
                     spans_deleted: 0,
                     runs_rewritten: 0,
                     runs_dropped: 0,
@@ -2019,7 +2022,7 @@ impl Kura {
             ExportFormat::Parquet => {
                 let zstd_level = self.cfg.compact_zstd_level;
                 let buf = tokio::task::spawn_blocking(move || {
-                    encode_spans_parquet(&spans, zstd_level)
+                    encode_spans_parquet(&spans, zstd_level, PageLayout::LARGE)
                 })
                 .await
                 .map_err(|e| KuraError::Internal(format!("export parquet join: {e}")))??;
