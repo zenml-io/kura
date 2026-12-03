@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kura_search","arguments":{"q":"rate* AND status:error","limit":5,"group_by":"agent","return":"traces"}}}

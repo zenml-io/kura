@@ -1,0 +1,1 @@
+0{"q":"status:error OR rate*","group_by":["agent","label.swarm"],"bucket":"5m","grain":"threads","score_keys":["correctness"],"sort_by":"error_rate","limit":10}

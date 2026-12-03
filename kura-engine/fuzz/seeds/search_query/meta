@@ -1,0 +1,1 @@
+duration:>30s tokens:>=1000 cost:<0.5 start:>now-24h model:claude-opus-4-6

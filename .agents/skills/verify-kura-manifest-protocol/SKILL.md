@@ -48,7 +48,7 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `e50fdbb11afcb68de56cc1b197d8b5a35b4054b0506c9a4737712d519d9dd812`
+- **Covered-files digest (SHA-256):** `9f314ff7c40068bf2e4022d43a93a46eeca43b5fab7912b6f2b16562c13e61eb`
 - **Last confirmed sync commit:** `ac88cd2444b05b809b3c86b2d2b8d48cd6fba933` (`ac88cd2`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**

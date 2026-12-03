@@ -11,7 +11,11 @@ mod bloom;
 mod catalog;
 mod disk_cache;
 mod engine;
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod fuzz_api;
 mod hits;
+mod http_util;
 mod index;
 mod infix;
 mod local_store;
@@ -22,6 +26,7 @@ mod pagesize;
 mod query;
 mod run;
 mod search;
+mod sidecar_guard;
 mod step_pattern;
 pub mod server;
 mod store;
