@@ -1246,6 +1246,7 @@ dependencies = [
  "flate2",
  "fst",
  "futures",
+ "memchr",
  "moka",
  "object_store",
  "opentelemetry-proto",
