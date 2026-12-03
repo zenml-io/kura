@@ -1,0 +1,46 @@
+{
+  "id": "01M8YF905BGDZJB9FQA5971CYJ",
+  "object_key": "kura/runs/01M8YF905BGDZJB9FQA5971CYJ.krun",
+  "kind": "Wal",
+  "row_count": 300,
+  "min_start_ms": 1700000000000,
+  "max_start_ms": 1700000299000,
+  "max_arrival_ms": 1700000299010,
+  "min_trace_id": 1000,
+  "max_trace_id": 1049,
+  "min_thread_id": "thread-0",
+  "max_thread_id": "thread-9",
+  "trace_bloom": {
+    "num_hashes": 7,
+    "bits": "0GG9sKgxiosjBeineJsH0AjUpWdufvi30n9qCfEIKOwXDO4ilnPe/1Q2ZmvX/Xyb1zZIAPXLiXyEULsZgUxs"
+  },
+  "thread_bloom": {
+    "num_hashes": 9,
+    "bits": "x1r5kbtccuEmOFQbbayHFw=="
+  },
+  "parquet": {
+    "offset": 0,
+    "len": 14148
+  },
+  "routes": {
+    "offset": 9694,
+    "len": 2646
+  },
+  "filter": {
+    "offset": 12340,
+    "len": 2223
+  },
+  "fts": {
+    "offset": 14563,
+    "len": 22672
+  },
+  "fts_dict_len": 3460,
+  "cols": {
+    "offset": 37235,
+    "len": 7329
+  },
+  "object_bytes": 49018,
+  "commit_gen": 0,
+  "deduped": true,
+  "max_feed_ms": 1700000299010
+}

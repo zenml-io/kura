@@ -11,6 +11,7 @@
 //!   `span_type:`, `name:`, `duration:>30s`, `start:>now-24h`, `tokens:>4000`, `input_tokens:`,
 //!   `output_tokens:`, `cost:>0.05`
 //! - Arbitrary JSON leaf equality (`FTS` `b'a'` terms): `attr.customer.tier:enterprise`
+//! - JSON number comparisons (`attr_cmp.rs`): `attr.retrieval.latency_ms:>500` (`>`, `>=`, `<`, `<=`, `=`, `!=`)
 
 use std::collections::HashSet;
 
@@ -118,6 +119,12 @@ pub(crate) enum Expr {
     AttrEq {
         path_lower: String,
         val_lower: String,
+    },
+    /// Number comparison on a JSON attribute (`attr.retrieval.latency_ms:>500`), see `attr_cmp.rs`.
+    AttrCmp {
+        path_lower: String,
+        op: crate::attr_cmp::NumCmp,
+        value: f64,
     },
     MetaStr {
         field: MetaStrField,
@@ -658,10 +665,7 @@ impl Parser {
                         return Ok(Expr::MetaCost { op, value: v });
                     }
                     other if other.starts_with("attr.") && other.len() > 5 => {
-                        return Ok(Expr::AttrEq {
-                            path_lower: other[5..].to_string(),
-                            val_lower: lower_like_duckdb(val),
-                        });
+                        return Ok(crate::attr_cmp::parse_attr_clause(&other[5..], val, was_quoted));
                     }
                     other if other.starts_with("score.") && other.len() > 6 => {
                         let (op, num) = parse_cmp_prefix(val);
@@ -983,110 +987,35 @@ fn universe_bitmap(row_count: u32) -> RoaringBitmap {
     u
 }
 
-fn eval_meta_str(cols: &ColsSidecar, field: MetaStrField, value: &str) -> RoaringBitmap {
-    let val_lower = value.to_ascii_lowercase();
+/// Rows whose dictionary-coded value equals `val_lower` (ASCII case-insensitive); `skip_empty`
+/// keeps the empty "no value" dictionary slot from matching.
+fn dict_bitmap<I: Copy + Into<u32>>(dict: &[String], ids: &[I], val_lower: &str, skip_empty: bool) -> RoaringBitmap {
+    let matches: HashSet<u32> = dict
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !(skip_empty && s.is_empty()) && s.to_ascii_lowercase() == val_lower)
+        .map(|(i, _)| i as u32)
+        .collect();
     let mut bm = RoaringBitmap::new();
-    match field {
-        MetaStrField::Agent => {
-            let matches: HashSet<u16> = cols
-                .agent_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.agent_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::Status => {
-            let matches: HashSet<u16> = cols
-                .status_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.status_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::Model => {
-            let matches: HashSet<u16> = cols
-                .model_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.is_empty() && s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.model_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::Provider => {
-            let matches: HashSet<u16> = cols
-                .provider_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.is_empty() && s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.provider_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::ToolName => {
-            let matches: HashSet<u16> = cols
-                .tool_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.is_empty() && s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.tool_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::SpanType => {
-            let matches: HashSet<u16> = cols
-                .span_type_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u16)
-                .collect();
-            for (ord, &id) in cols.span_type_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
-        }
-        MetaStrField::Name => {
-            let matches: HashSet<u32> = cols
-                .name_dict
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.to_ascii_lowercase() == val_lower)
-                .map(|(i, _)| i as u32)
-                .collect();
-            for (ord, &id) in cols.name_ids.iter().enumerate() {
-                if matches.contains(&id) {
-                    bm.insert(ord as u32);
-                }
-            }
+    for (ord, &id) in ids.iter().enumerate() {
+        if matches.contains(&id.into()) {
+            bm.insert(ord as u32);
         }
     }
     bm
+}
+
+fn eval_meta_str(cols: &ColsSidecar, field: MetaStrField, value: &str) -> RoaringBitmap {
+    let v = value.to_ascii_lowercase();
+    match field {
+        MetaStrField::Agent => dict_bitmap(&cols.agent_dict, &cols.agent_ids, &v, false),
+        MetaStrField::Status => dict_bitmap(&cols.status_dict, &cols.status_ids, &v, false),
+        MetaStrField::Model => dict_bitmap(&cols.model_dict, &cols.model_ids, &v, true),
+        MetaStrField::Provider => dict_bitmap(&cols.provider_dict, &cols.provider_ids, &v, true),
+        MetaStrField::ToolName => dict_bitmap(&cols.tool_dict, &cols.tool_ids, &v, true),
+        MetaStrField::SpanType => dict_bitmap(&cols.span_type_dict, &cols.span_type_ids, &v, false),
+        MetaStrField::Name => dict_bitmap(&cols.name_dict, &cols.name_ids, &v, false),
+    }
 }
 
 fn eval_meta_num(cols: &ColsSidecar, field: MetaNumField, op: CmpOp, value: i64) -> RoaringBitmap {
@@ -1404,6 +1333,10 @@ pub(crate) async fn eval_expr_in_run(
                     surely: bm,
                     maybe: RoaringBitmap::new(),
                 })
+            }
+            Expr::AttrCmp { path_lower, op, value } => {
+                let bm = crate::attr_cmp::eval_attr_cmp(io, run, cols, routes, row_count, path_lower, *op, *value).await?;
+                Ok(EvalBits { resolved: ResolvedExpr::Exact(bm.clone()), surely: bm, maybe: RoaringBitmap::new() })
             }
             Expr::MetaStr { field, value } => {
                 let bm = cols

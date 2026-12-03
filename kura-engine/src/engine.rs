@@ -35,8 +35,11 @@ use crate::query::{
     execute_list_threads, execute_thread_detail_query, execute_thread_query,
     execute_trace_detail_query, execute_trace_query,
 };
+use crate::promoted_attrs::PromotedAttrs;
+#[cfg(test)]
+use crate::run::build_run;
 use crate::run::{
-    admit_built_run_to_cache, build_run, load_cols, load_routes,
+    admit_built_run_to_cache, build_run_with, load_cols, load_routes,
     read_all_run_spans_uncached, RunKind, RunRef,
 };
 use crate::search::parse_query;
@@ -99,6 +102,10 @@ pub struct Config {
     /// Optional bearer token protecting admin endpoints (`/v1/compact`, `/v1/admin/gc`).
     #[serde(default)]
     pub admin_token: Option<String>,
+    /// Attributes written as typed Parquet columns + `cols` sidecar numbers in every new run
+    /// (`--promote-attr`, see `promoted_attrs.rs`). Empty (the default) writes the plain layout.
+    #[serde(default)]
+    pub promoted_attrs: PromotedAttrs,
 }
 
 fn default_max_concurrent_queries() -> usize {
@@ -134,6 +141,7 @@ impl Default for Config {
             max_concurrent_queries: default_max_concurrent_queries(),
             query_timeout_secs: default_query_timeout_secs(),
             admin_token: None,
+            promoted_attrs: PromotedAttrs::default(),
         }
     }
 }
@@ -941,6 +949,7 @@ impl Kura {
         let auto_wal_runs = self.cfg.auto_compact_wal_runs;
         let auto_wal_rows = self.cfg.auto_compact_wal_rows;
         let wal_level = self.cfg.wal_zstd_level;
+        let promoted = self.cfg.promoted_attrs.clone();
         let (spans, feed) = (batch.spans, self.feed.clone());
         let explicit_batch_id = batch.batch_id;
 
@@ -969,11 +978,12 @@ impl Kura {
             let outcome = async {
                 let io_for_key = io.clone();
                 let built = tokio::task::spawn_blocking(move || {
-                    build_run(
+                    build_run_with(
                         dedup_batch(spans),
                         RunKind::Wal,
                         |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                         wal_level,
+                        &promoted,
                     )
                 })
                 .await
@@ -1620,6 +1630,7 @@ impl Kura {
             &self.in_flight_uploads,
             &self.compact_lock,
             self.cfg.compact_zstd_level,
+            &self.cfg.promoted_attrs,
             req,
         )
         .await
@@ -1758,17 +1769,19 @@ impl Kura {
                     runs_rewritten += 1;
                     let io_for_key = self.io.clone();
                     let zstd_level = self.cfg.compact_zstd_level;
+                    let promoted = self.cfg.promoted_attrs.clone();
                     // Always write GDPR-rewritten runs as `RunKind::Compacted` so read-only
                     // replicas never mistake a rewrite for a new WAL ingest and replay old spans.
                     // The rewrite keeps the source's `commit_gen`, so its spans keep their
                     // commit-order tie-break rank against every untouched run.
                     let commit_gen = run.commit_gen;
                     let mut built = tokio::task::spawn_blocking(move || {
-                        build_run(
+                        build_run_with(
                             dedup_batch(kept),
                             RunKind::Compacted,
                             |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                             zstd_level,
+                            &promoted,
                         )
                     })
                     .await
@@ -2134,9 +2147,10 @@ impl Kura {
                    CAST(NULL AS VARCHAR) AS prompt,\n\
                    CAST(NULL AS VARCHAR) AS completion,\n\
                    CAST(NULL AS VARCHAR) AS tool_io_text,\n\
-                   CAST(NULL AS VARCHAR) AS attributes_json\n\
+                   CAST(NULL AS VARCHAR) AS attributes_json{}\n\
                  WHERE FALSE;\n{derived_views}",
-                snap.generation
+                snap.generation,
+                crate::promoted_view::empty_columns(&self.cfg.promoted_attrs)
             ));
         }
 
@@ -2173,10 +2187,14 @@ impl Kura {
              CREATE OR REPLACE VIEW \"{view_name}\" AS\n{}\n{derived_views}",
             snap.generation,
             snap.live_runs.len(),
-            crate::dedup::duckdb_spans_select(
+            crate::promoted_view::spans_select(
+                &self.io,
+                &snap.live_runs,
+                &self.cfg.promoted_attrs,
                 &uris,
                 snap.live_runs.iter().any(|r| !r.deduped) || superseded(&self.io, &snap).await?.total() > 0
             )
+            .await?
         ))
     }
 
@@ -2368,6 +2386,7 @@ async fn compact_one_batch(
 
     let io_for_key = io.clone();
     let zstd_level = cfg.compact_zstd_level;
+    let promoted = cfg.promoted_attrs.clone();
     let built_runs = tokio::task::spawn_blocking(move || {
         all_spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
         let mut outputs = Vec::new();
@@ -2380,11 +2399,12 @@ async fn compact_one_batch(
                 split_at += 1;
             }
             let tail = remaining.split_off(split_at);
-            let mut built = build_run(
+            let mut built = build_run_with(
                 remaining,
                 RunKind::Compacted,
                 |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                 zstd_level,
+                &promoted,
             )?;
             built.run_ref.commit_gen = commit_gen;
             outputs.push(built);
@@ -2473,6 +2493,7 @@ async fn run_content_retention(
     in_flight_uploads: &Arc<std::sync::Mutex<HashSet<String>>>,
     compact_lock: &Arc<Mutex<()>>,
     zstd_level: i32,
+    promoted: &PromotedAttrs,
     req: &RetentionRequest,
 ) -> Result<RetentionReport> {
     let _compact_guard = compact_lock.lock().await;
@@ -2687,14 +2708,16 @@ async fn run_content_retention(
         let mut upload_keys = Vec::new();
         let built_opt = if !kept_spans_all.is_empty() {
             let io_for_key = io.clone();
+            let promoted = promoted.clone();
             // Two expired runs may hold copies of one protected span (legacy in-run repeats, or
             // copies masked only after this snapshot): keep one so the merged run stays deduped.
             let mut built = tokio::task::spawn_blocking(move || {
-                build_run(
+                build_run_with(
                     dedup_batch(kept_spans_all),
                     RunKind::Compacted,
                     |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                     zstd_level,
+                    &promoted,
                 )
             })
             .await
@@ -2774,6 +2797,7 @@ async fn run_gc_and_retention(
             in_flight_uploads,
             compact_lock,
             cfg.compact_zstd_level,
+            &cfg.promoted_attrs,
             &RetentionRequest {
                 retention_days: days,
                 keep_errors: cfg.retention_keep_errors,
@@ -5833,6 +5857,7 @@ mod tests {
                 bucket: Some("1h".into()),
                 group_by: vec!["attr.customer.tier".into(), "model".into()],
                 score_keys: vec!["correctness".into()],
+                attr_metrics: Vec::new(),
                 sort_by: Some("bucket_start_ms".into()),
                 limit: 50,
             })
@@ -5863,6 +5888,7 @@ mod tests {
                 bucket: None,
                 group_by: vec!["label.swarm:user_frustrated".into()],
                 score_keys: vec!["correctness".into()],
+                attr_metrics: Vec::new(),
                 sort_by: Some("sum_cost_usd".into()),
                 limit: 20,
             })
@@ -6099,6 +6125,7 @@ mod tests {
             bucket: None,
             group_by: vec!["agent".into()],
             score_keys: Vec::new(),
+            attr_metrics: Vec::new(),
             sort_by: None,
             limit: 10,
         };

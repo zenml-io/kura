@@ -42,6 +42,7 @@ Run `kura --help` to inspect the installed binary's options.
 | `--query-timeout-secs <S>` | `KURA_QUERY_TIMEOUT_SECS` | `30` | Per-query deadline in seconds (`1..=3600`; timeout returns `504`). |
 | `--rules-poll-ms <MS>` | `KURA_RULES_POLL_MS` | `1000` | Pause between passes of the [saved-rule](#saved-rule-reference) watcher on the writer. |
 | `--rules-settled-ms <MS>` | `KURA_RULES_SETTLED_MS` | `30000` | How long a trace must receive no new spans before saved rules judge it, for rules without their own `settled_for_ms`. |
+| `--promote-attr <PATH:TYPE,...>` | `KURA_PROMOTE_ATTRS` | unset | Attributes written as typed `attr.<path>` Parquet columns plus `cols` sidecar numbers in new runs (`f64`, `i64`, `bool`, `string`; up to 32; repeatable). See [Promote attributes](instrumentation.md#promote-attributes-to-typed-columns). |
 
 ## HTTP endpoints
 
@@ -61,7 +62,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | Method & Path | Role | Description |
 | :--- | :---: | :--- |
 | `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return?, cursor?, sample? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. Returns `next_cursor` while more hits remain; `sample: { n, seed }` returns a [seeded sample](#paging-cursors-sampling-and-the-change-feed). |
-| `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
+| `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, attr_metrics?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, 8 `attr_metrics` paths (`grain: "spans"` only; each row gets `attr_metrics.<path>` = `{count, sum, avg, min, max, p50, p95, p99}`), `limit` `1..=1000` (default `100`). |
 | `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering` (with optional `within_ms`), `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more threads remain. |
 | `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. Every step in `steps_a` / `steps_b` has `step_index` (0-based) and `step` (1-based, see [Step numbers](#step-numbers)). `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
@@ -165,12 +166,13 @@ Used by `POST /v1/search`, `POST /v1/aggregate` (`q`), `POST /v1/export` (`q`), 
 | `output_tokens:<cmp><n>` | `output_tokens` | `output_tokens:<50` |
 | `cost:<cmp><usd>` | `cost_usd` (`f64`) | `cost:>0.05` |
 | `attr.<path>:<val>` | Lowercased JSON leaf in `attributes_json` | `attr.customer.tier:enterprise` |
+| `attr.<path>:<cmp><number>` | JSON number at `<path>` in `attributes_json` (flat or nested keys, case-insensitive; strings, booleans, and missing values never match; also `!=`). Promoted `f64`/`i64` attributes read sidecar numbers, other runs parse `attributes_json`; the rows are the same | `attr.retrieval.latency_ms:>500` |
 | `score.<key>:<cmp><f64>` | Effective annotation score across applicable span, trace, and thread targets; matches if any source's score matches | `score.correctness:<0.5` |
 | `label:<val>` | Any effective annotation label | `label:flagged` |
 | `label.<key>:<val>` | Key-scoped effective annotation label (supports colon keys); matches if any source's label matches | `label.swarm:user_frustrated:yes` |
 | `has:annotation` | Any span, trace, or thread with at least one annotation (also `has:annotations`, `has:score`) | `has:annotation` |
 
-Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`).
+Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`). `attr.<path>:` also accepts `!=` and needs an explicit operator: `attr.x:500` stays an exact text match on the indexed value, and a quoted value (`attr.x:">500"`) is always text.
 
 **Effective annotations.** Annotations with the same target (`trace_id`, `span_id`, `thread_id`), `key`, and `source` (`key` and `source` ASCII case-insensitive) replace each other; the one committed last wins. Commit order is `(generation, index)`: the `CURRENT` generation that committed the batch, then the item's index in the batch. Writer clocks (`created_at_ms`) and compaction do not change the winner; only annotations written before commit positions existed fall back to `created_at_ms` (preserving manifest order on ties). Different sources never replace each other: `score.<key>`, `label:<val>`, `label.<key>`, and `score_filter` match if any source matches (search unions matches across applicable span, trace, and thread targets); `POST /v1/aggregate` uses the most recently committed effective annotation carrying the requested field (`score` or `label`) per key and target across sources (span roll-ups count each span once); `GET /v1/annotations` and `kura_annotations` return one row per source. Raw batches are stored as `.kannot` v1 (trace and span targets only) or v2 (with thread targets); compaction and GDPR rewrites write v3, which also stores each annotation's commit position. Upgrade readers/replicas before upgraded writers compact to v3. All three versions stay readable.
 ## Paging cursors, sampling, and the change feed
@@ -313,7 +315,7 @@ Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the de
 
 ## Parquet span schema
 
-Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
+Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`). Runs written with `--promote-attr` add one nullable column per promoted attribute after column 22, named `attr.<path>` and typed `Float64` (`f64`), `Int64` (`i64`), `Boolean` (`bool`), or `Utf8` (`string`):
 
 | # | Column | Arrow / Parquet type | Nullable | Notes |
 | :--- | :--- | :--- | :---: | :--- |
@@ -348,7 +350,7 @@ Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`conten
 
 - `kura_stats` (`{ max_bytes? }`)
 - `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample?, max_bytes?, format? }`)
-- `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit?, cursor?, max_bytes?, format? }`; `cursor` pages through the same top-`limit` groups)
+- `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, attr_metrics?, sort_by?, limit?, cursor?, max_bytes?, format? }`; `cursor` pages through the same top-`limit` groups)
 - `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`, `cursor?`, `max_bytes?`, `format?`)
 - `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`, `cursor?`, `max_bytes?`, `format?`)
 - `kura_changes` (`{ after?, q?, limit?, settled_for_ms?, max_bytes?, max_field_bytes?, format? }`)

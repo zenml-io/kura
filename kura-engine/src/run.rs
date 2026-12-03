@@ -11,7 +11,7 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, Float64Array, Int32Array, Int64Array, LargeStringArray, StringArray,
+    Array, Int32Array, Int64Array, LargeStringArray, StringArray,
 };
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -19,23 +19,22 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
-use parquet::arrow::{ArrowWriter, ProjectionMask};
-use parquet::basic::{Compression, ZstdLevel};
+use parquet::arrow::ProjectionMask;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{ChunkReader, Length};
-use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::bloom::CompactBloom;
 use crate::index::{build_fts_v3, decode_fts_bytes, decode_fts_v3_dict, FtsIndex};
 use crate::model::{
-    span_arrow_schema, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
+    KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
     ThreadSummary, TraceId, TraceSpan,
 };
-use crate::pagesize::{choose_page_layout, PageLayout};
+use crate::pagesize::choose_page_layout;
+use crate::promoted_attrs::{extract, frame_cols_v4, split_cols_v4, PromotedAttrs, PromotedCols, COLS_V4_MAGIC};
+pub(crate) use crate::span_parquet::{encode_spans_parquet, record_batch_to_spans};
 use crate::parquet_guard::{validate_offset_indexes, validate_parquet_footer};
 use crate::sidecar_guard::{
     catch_decoder_panic, check_count, checked_offset, decode_sidecar_zstd,
@@ -395,9 +394,12 @@ pub(crate) struct ColsSidecar {
     pub turn_index: Vec<i32>,
     #[serde(skip)]
     pub has_tree_cols: bool,
-    /// Change-feed stamp per row (`cols` v3 only; empty for v1/v2).
+    /// Change-feed stamp per row (`cols` v3/v4; empty for v1/v2).
     #[serde(skip)]
     pub feed_ms: Vec<i64>,
+    /// Promoted attributes of this run (`cols` v4 only; empty for v1-v3), see `promoted_attrs.rs`.
+    #[serde(skip)]
+    pub promoted: PromotedCols,
 }
 
 pub(crate) fn hash_span_id64(id: SpanId) -> u64 {
@@ -429,7 +431,7 @@ fn intern_u16(map: &mut BTreeMap<String, u16>, dict: &mut Vec<String>, val: &str
     Ok(id)
 }
 
-pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<u8>> {
+pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32, promoted: &PromotedCols) -> Result<Vec<u8>> {
     let n = spans.len();
     let mut agent_map = BTreeMap::new();
     let mut agent_dict = Vec::new();
@@ -536,22 +538,29 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
         turn_index,
         has_tree_cols: true,
         feed_ms: Vec::new(),
+        promoted: PromotedCols::default(),
     };
     let payload = bincode::serialize(&cols)
         .map_err(|e| KuraError::Internal(format!("cols bincode: {e}")))?;
     let feed = crate::feed::encode_feed_column(spans);
-    let mut framed = Vec::with_capacity(COLS_V2_MAGIC.len() + payload.len());
-    framed.extend_from_slice(if feed.is_some() { COLS_V3_MAGIC } else { COLS_V2_MAGIC });
-    framed.extend_from_slice(&payload);
-    framed.extend_from_slice(feed.as_deref().unwrap_or_default());
+    let framed = if promoted.is_empty() {
+        let mut framed = Vec::with_capacity(COLS_V2_MAGIC.len() + payload.len());
+        framed.extend_from_slice(if feed.is_some() { COLS_V3_MAGIC } else { COLS_V2_MAGIC });
+        framed.extend_from_slice(&payload);
+        framed.extend_from_slice(feed.as_deref().unwrap_or_default());
+        framed
+    } else {
+        frame_cols_v4(&payload, feed.as_deref(), promoted)?
+    };
     zstd::bulk::compress(&framed, zstd_level)
         .map_err(|e| KuraError::Internal(format!("cols zstd: {e}")))
 }
 
 pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
     let dec = decode_sidecar_zstd(raw_zstd, "cols")?;
+    let v4 = dec.strip_prefix(COLS_V4_MAGIC).map(split_cols_v4).transpose()?;
     let v3 = dec.strip_prefix(COLS_V3_MAGIC);
-    let cols = if let Some(body) = v3.or_else(|| dec.strip_prefix(COLS_V2_MAGIC)) {
+    let cols = if let Some(body) = v4.map(|s| s.0).or(v3).or_else(|| dec.strip_prefix(COLS_V2_MAGIC)) {
         let mut c: ColsSidecar = bincode::deserialize(body)
             .map_err(|e| KuraError::CorruptData(format!("cols v2 bincode decode: {e}")))?;
         c.has_tree_cols = true;
@@ -560,6 +569,10 @@ pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize
             let used = bincode::serialized_size(&c).map_err(|e| KuraError::CorruptData(format!("cols v3 size: {e}")))?;
             let tail = usize::try_from(used).ok().and_then(|u| body.get(u..)).ok_or_else(|| KuraError::CorruptData("cols v3 body overrun".into()))?;
             c.feed_ms = crate::feed::decode_feed_column(tail, c.start_time_ms.len())?;
+        }
+        if let Some((_, feed, block)) = v4 {
+            c.feed_ms = feed.map(|f| crate::feed::decode_feed_column(f, c.start_time_ms.len())).transpose()?.unwrap_or_default();
+            c.promoted = PromotedCols::decode(block, c.start_time_ms.len())?;
         }
         c
     } else if let Some(body) = dec.strip_prefix(COLS_V1_MAGIC) {
@@ -593,6 +606,7 @@ pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize
             turn_index: vec![0; n],
             has_tree_cols: false,
             feed_ms: Vec::new(),
+            promoted: PromotedCols::default(),
         }
     } else {
         return Err(KuraError::CorruptData("cols sidecar missing KRCL magic".into()));
@@ -626,217 +640,21 @@ pub(crate) struct BuiltRun {
     pub object_bytes: Bytes,
 }
 
-fn spans_to_record_batch(spans: &[Span]) -> Result<RecordBatch> {
-    let schema = span_arrow_schema();
-    let trace_ids: Vec<String> = spans.iter().map(|s| s.trace_id.to_ulid_string()).collect();
-    let span_ids: Vec<String> = spans.iter().map(|s| s.span_id.to_ulid_string()).collect();
-    let parent_ids: Vec<Option<String>> = spans
-        .iter()
-        .map(|s| s.parent_span_id.map(SpanId::to_ulid_string))
-        .collect();
-    let thread_ids: Vec<&str> = spans.iter().map(|s| s.thread_id.0.as_str()).collect();
-    let turn_indices: Vec<i32> = spans.iter().map(|s| s.turn_index).collect();
-    let agents: Vec<&str> = spans.iter().map(|s| s.agent.as_str()).collect();
-    let names: Vec<&str> = spans.iter().map(|s| s.name.as_str()).collect();
-    let span_types: Vec<&str> = spans.iter().map(|s| s.span_type.as_str()).collect();
-    let statuses: Vec<&str> = spans.iter().map(|s| s.status.as_str()).collect();
-    let models: Vec<Option<&str>> = spans.iter().map(|s| s.model.as_deref()).collect();
-    let providers: Vec<Option<&str>> = spans.iter().map(|s| s.provider.as_deref()).collect();
-    let tool_names: Vec<Option<&str>> = spans.iter().map(|s| s.tool_name.as_deref()).collect();
-    let start_ms: Vec<i64> = spans.iter().map(|s| s.start_time_ms).collect();
-    let end_ms: Vec<i64> = spans.iter().map(|s| s.end_time_ms).collect();
-    let arrival_ms: Vec<i64> = spans.iter().map(|s| s.arrival_time_ms).collect();
-    let in_toks: Vec<i32> = spans.iter().map(|s| s.input_tokens).collect();
-    let out_toks: Vec<i32> = spans.iter().map(|s| s.output_tokens).collect();
-    let costs: Vec<f64> = spans.iter().map(|s| s.cost_usd).collect();
-    let prompts: Vec<Option<&str>> = spans.iter().map(|s| s.prompt.as_deref()).collect();
-    let completions: Vec<Option<&str>> = spans.iter().map(|s| s.completion.as_deref()).collect();
-    let tool_ios: Vec<Option<&str>> = spans.iter().map(|s| s.tool_io_text.as_deref()).collect();
-    let attrs: Vec<&str> = spans.iter().map(|s| s.attributes_json.as_str()).collect();
-
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(StringArray::from(trace_ids)),
-            Arc::new(StringArray::from(span_ids)),
-            Arc::new(StringArray::from(parent_ids)),
-            Arc::new(StringArray::from(thread_ids)),
-            Arc::new(Int32Array::from(turn_indices)),
-            Arc::new(StringArray::from(agents)),
-            Arc::new(StringArray::from(names)),
-            Arc::new(StringArray::from(span_types)),
-            Arc::new(StringArray::from(statuses)),
-            Arc::new(StringArray::from(models)),
-            Arc::new(StringArray::from(providers)),
-            Arc::new(StringArray::from(tool_names)),
-            Arc::new(Int64Array::from(start_ms)),
-            Arc::new(Int64Array::from(end_ms)),
-            Arc::new(Int64Array::from(arrival_ms)),
-            Arc::new(Int32Array::from(in_toks)),
-            Arc::new(Int32Array::from(out_toks)),
-            Arc::new(Float64Array::from(costs)),
-            Arc::new(LargeStringArray::from(prompts)),
-            Arc::new(LargeStringArray::from(completions)),
-            Arc::new(LargeStringArray::from(tool_ios)),
-            Arc::new(LargeStringArray::from(attrs)),
-        ],
-    )
-    .map_err(|e| KuraError::Internal(format!("arrow RecordBatch build: {e}")))
-}
-
-fn record_batch_to_spans(batch: &RecordBatch) -> Result<Vec<Span>> {
-    let n = batch.num_rows();
-    let col_str = |idx: usize| -> &StringArray {
-        batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("StringArray column")
-    };
-    let col_lstr = |idx: usize| -> &LargeStringArray {
-        batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .expect("LargeStringArray column")
-    };
-    let col_i32 = |idx: usize| -> &Int32Array {
-        batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("Int32Array column")
-    };
-    let col_i64 = |idx: usize| -> &Int64Array {
-        batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("Int64Array column")
-    };
-    let col_f64 = |idx: usize| -> &Float64Array {
-        batch
-            .column(idx)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("Float64Array column")
-    };
-
-    let c_trace = col_str(0);
-    let c_span = col_str(1);
-    let c_parent = col_str(2);
-    let c_thread = col_str(3);
-    let c_turn = col_i32(4);
-    let c_agent = col_str(5);
-    let c_name = col_str(6);
-    let c_stype = col_str(7);
-    let c_status = col_str(8);
-    let c_model = col_str(9);
-    let c_prov = col_str(10);
-    let c_tool = col_str(11);
-    let c_start = col_i64(12);
-    let c_end = col_i64(13);
-    let c_arr = col_i64(14);
-    let c_in = col_i32(15);
-    let c_out = col_i32(16);
-    let c_cost = col_f64(17);
-    let c_prompt = col_lstr(18);
-    let c_comp = col_lstr(19);
-    let c_tio = col_lstr(20);
-    let c_attrs = col_lstr(21);
-
-    let mut spans = Vec::with_capacity(n);
-    for i in 0..n {
-        let parent_span_id = if c_parent.is_null(i) {
-            None
-        } else {
-            Some(SpanId::parse(c_parent.value(i))?)
-        };
-        spans.push(Span {
-            trace_id: TraceId::parse(c_trace.value(i))?,
-            span_id: SpanId::parse(c_span.value(i))?,
-            parent_span_id,
-            thread_id: ThreadId(c_thread.value(i).to_string()),
-            turn_index: c_turn.value(i),
-            agent: c_agent.value(i).to_string(),
-            name: c_name.value(i).to_string(),
-            span_type: c_stype.value(i).to_string(),
-            status: c_status.value(i).to_string(),
-            model: (!c_model.is_null(i)).then(|| c_model.value(i).to_string()),
-            provider: (!c_prov.is_null(i)).then(|| c_prov.value(i).to_string()),
-            tool_name: (!c_tool.is_null(i)).then(|| c_tool.value(i).to_string()),
-            start_time_ms: c_start.value(i),
-            end_time_ms: c_end.value(i),
-            arrival_time_ms: c_arr.value(i),
-            input_tokens: c_in.value(i),
-            output_tokens: c_out.value(i),
-            cost_usd: c_cost.value(i),
-            prompt: (!c_prompt.is_null(i)).then(|| c_prompt.value(i).to_string()),
-            completion: (!c_comp.is_null(i)).then(|| c_comp.value(i).to_string()),
-            tool_io_text: (!c_tio.is_null(i)).then(|| c_tio.value(i).to_string()),
-            attributes_json: c_attrs.value(i).to_string(),
-            feed_ms: None,
-        });
-    }
-    Ok(spans)
-}
-
-/// Encode canonical spans into a standard Parquet byte buffer (shared by `build_run` and `POST /v1/export`).
-pub(crate) fn encode_spans_parquet(spans: &[Span], zstd_level: i32, layout: PageLayout) -> Result<Vec<u8>> {
-    let schema = span_arrow_schema();
-    let mut props_builder = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(zstd_level).unwrap_or_default(),
-        ))
-        .set_max_row_group_size(MAX_ROW_GROUP_ROWS)
-        .set_data_page_size_limit(layout.page_bytes)
-        .set_write_batch_size(layout.batch_rows);
-    for wide_col in ["prompt", "completion", "tool_io_text", "attributes_json"] {
-        let path = ColumnPath::new(vec![wide_col.to_string()]);
-        props_builder = props_builder
-            .set_column_statistics_enabled(path.clone(), EnabledStatistics::None)
-            .set_column_dictionary_enabled(path, false);
-    }
-    let props = props_builder.build();
-
-    let mut parquet_buf: Vec<u8> = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut parquet_buf, schema, Some(props))
-        .map_err(|e| KuraError::Internal(format!("parquet writer init: {e}")))?;
-    let mut start_idx = 0;
-    while start_idx < spans.len() {
-        let mut end_idx = start_idx;
-        let mut raw_acc = 0usize;
-        while end_idx < spans.len() && (end_idx - start_idx) < MAX_ROW_GROUP_ROWS {
-            let b = spans[end_idx].approx_raw_bytes();
-            if end_idx > start_idx && raw_acc + b > MAX_ROW_GROUP_RAW_BYTES {
-                break;
-            }
-            raw_acc += b;
-            end_idx += 1;
-        }
-        let batch = spans_to_record_batch(&spans[start_idx..end_idx])?;
-        writer
-            .write(&batch)
-            .map_err(|e| KuraError::Internal(format!("parquet write batch: {e}")))?;
-        writer
-            .flush()
-            .map_err(|e| KuraError::Internal(format!("parquet flush row group: {e}")))?;
-        start_idx = end_idx;
-    }
-    writer
-        .close()
-        .map_err(|e| KuraError::Internal(format!("parquet close: {e}")))?;
-    Ok(parquet_buf)
-}
-
 /// Build one packed immutable run (`parquet | routes | filter | fts`) sorted thread-major.
 /// Callers pass spans with distinct `(trace_id, span_id)` (run them through `dedup_batch`), because
 /// the result is marked `deduped` and `commit_gen` is left for the caller / publish step to set.
-pub(crate) fn build_run(
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn build_run(spans: Vec<Span>, kind: RunKind, key_fn: impl FnOnce(&str) -> String, zstd_level: i32) -> Result<BuiltRun> {
+    build_run_with(spans, kind, key_fn, zstd_level, &PromotedAttrs::default())
+}
+
+/// [`build_run`] that also writes the `promoted` attributes as Parquet columns + `cols` v4 values.
+pub(crate) fn build_run_with(
     mut spans: Vec<Span>,
     kind: RunKind,
     object_key_fn: impl FnOnce(&str) -> String,
     zstd_level: i32,
+    promoted: &PromotedAttrs,
 ) -> Result<BuiltRun> {
     if spans.is_empty() {
         return Err(KuraError::InvalidInput("cannot build run from empty spans".into()));
@@ -864,7 +682,9 @@ pub(crate) fn build_run(
     let max_thread_id = spans.last().unwrap().thread_id.0.clone();
 
     // 1. Write Parquet with bounded row groups and tuned wide-column Zstd settings.
-    let parquet_buf = encode_spans_parquet(&spans, zstd_level, choose_page_layout(&spans, kind, zstd_level))?;
+    let extracted = (!promoted.is_empty()).then(|| extract(&spans, promoted));
+    let layout = choose_page_layout(&spans, kind, zstd_level);
+    let parquet_buf = crate::span_parquet::encode_spans_parquet_with(&spans, zstd_level, layout, extracted.as_ref())?;
 
     // 2. Extract exact Parquet footer + per-row-group contiguous byte ranges
     let parquet_bytes = Bytes::from(parquet_buf);
@@ -1004,7 +824,8 @@ pub(crate) fn build_run(
 
     // 5. Build split-fetch FTS v3 sidecar + row-aligned narrow `cols` sidecar
     let built_fts = build_fts_v3(&spans, zstd_level)?;
-    let cols_bytes = build_cols_sidecar(&spans, zstd_level)?;
+    let promoted_cols = extracted.as_ref().map(PromotedCols::from_extracted).unwrap_or_default();
+    let cols_bytes = build_cols_sidecar(&spans, zstd_level, &promoted_cols)?;
 
     // 6. Pack into one immutable Parquet-polyglot object:
     //    [ parquet_row_groups_and_page_indexes | routes | filter | fts_v3 | cols | parquet_footer ]

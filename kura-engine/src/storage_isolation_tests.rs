@@ -206,8 +206,8 @@ async fn sections_whose_row_count_disagrees_with_the_manifest_are_corrupt() {
     let r40 = &routes_40.run_ref.routes;
     let replacements = [
         (ObjectRegion::Routes, routes_40.object_bytes[r40.offset as usize..(r40.offset + r40.len) as usize].to_vec()),
-        (ObjectRegion::Cols, build_cols_sidecar(&seed_spans(40), 3).unwrap()),
-        (ObjectRegion::Cols, build_cols_sidecar(&seed_spans(64), 3).unwrap()),
+        (ObjectRegion::Cols, build_cols_sidecar(&seed_spans(40), 3, &Default::default()).unwrap()),
+        (ObjectRegion::Cols, build_cols_sidecar(&seed_spans(64), 3, &Default::default()).unwrap()),
         (ObjectRegion::FtsDict, fts_64.bytes[..fts_64.dict_len as usize].to_vec()),
     ];
     for (region, bytes) in replacements {

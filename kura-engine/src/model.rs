@@ -1,8 +1,7 @@
 //! Domain types, canonical ordering, Arrow schema, and error taxonomy.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
-use arrow::datatypes::{DataType, Field, Schema};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
@@ -831,6 +830,10 @@ pub struct AggregateRequest {
     /// Optional annotation score keys (e.g. `["correctness"]`) to average per group.
     #[serde(default)]
     pub score_keys: Vec<String>,
+    /// Optional numeric attribute paths (`retrieval.latency_ms` or `attr.retrieval.latency_ms`,
+    /// up to 8, `grain: spans` only) summarised per group as count/sum/avg/min/max/p50/p95/p99.
+    #[serde(default)]
+    pub attr_metrics: Vec<String>,
     /// Sort order: `count` (default), `error_rate`, `p95_duration_ms`, `sum_cost_usd`,
     /// `sum_tokens`, or `bucket_start_ms`.
     #[serde(default)]
@@ -859,6 +862,23 @@ pub struct AggregateBucketRow {
     pub avg_cost_usd: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub avg_scores: BTreeMap<String, f64>,
+    /// Per requested `attr_metrics` path; spans without a number at that path are not counted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attr_metrics: BTreeMap<String, AttrMetricStats>,
+}
+
+/// Summary of one numeric attribute over a group's spans (`POST /v1/aggregate` `attr_metrics`).
+/// Percentiles use nearest rank over at most 4,096 uniformly sampled values per group.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttrMetricStats {
+    pub count: u64,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -870,32 +890,4 @@ pub struct AggregateResponse {
     pub total_groups: usize,
     pub spans_scanned: usize,
     pub rows: Vec<AggregateBucketRow>,
-}
-
-/// Canonical Arrow schema matching `src/kura_bench/generator.py::SPAN_ARROW_SCHEMA`.
-pub fn span_arrow_schema() -> Arc<Schema> {
-    Arc::new(Schema::new(vec![
-        Field::new("trace_id", DataType::Utf8, false),
-        Field::new("span_id", DataType::Utf8, false),
-        Field::new("parent_span_id", DataType::Utf8, true),
-        Field::new("thread_id", DataType::Utf8, false),
-        Field::new("turn_index", DataType::Int32, false),
-        Field::new("agent", DataType::Utf8, false),
-        Field::new("name", DataType::Utf8, false),
-        Field::new("span_type", DataType::Utf8, false),
-        Field::new("status", DataType::Utf8, false),
-        Field::new("model", DataType::Utf8, true),
-        Field::new("provider", DataType::Utf8, true),
-        Field::new("tool_name", DataType::Utf8, true),
-        Field::new("start_time_ms", DataType::Int64, false),
-        Field::new("end_time_ms", DataType::Int64, false),
-        Field::new("arrival_time_ms", DataType::Int64, false),
-        Field::new("input_tokens", DataType::Int32, false),
-        Field::new("output_tokens", DataType::Int32, false),
-        Field::new("cost_usd", DataType::Float64, false),
-        Field::new("prompt", DataType::LargeUtf8, true),
-        Field::new("completion", DataType::LargeUtf8, true),
-        Field::new("tool_io_text", DataType::LargeUtf8, true),
-        Field::new("attributes_json", DataType::LargeUtf8, false),
-    ]))
 }

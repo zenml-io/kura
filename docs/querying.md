@@ -33,7 +33,7 @@ Key query patterns:
 - **Text scopes:** Narrow text search to one column with `prompt:`, `completion:`, or `tool:`. Use `error:<term>` as shorthand for `status:error AND <term>`.
 - **Exact phrases and wildcards:** Wrap multi-word phrases in double quotes (`"rate limit exceeded"`). Use `prefix*` for prefix scans and `*infix*` for substring scans (minimum 3 characters inside `*...*`). Compound identifiers such as `rate_limit_exceeded` and `claude-sonnet-4-6` match directly from the index.
 - **Metadata filters:** Filter exact strings with `agent:`, `status:`, `model:`, `provider:`, `tool_name:`, `span_type:`, and `name:`. Compare numbers with `>`, `>=`, `<`, `<=`, or `=` on `duration:` (`ms`, `s`, `m`, `h`, `d`), `start:` (`now-24h` or epoch ms), `tokens:`, `input_tokens:`, `output_tokens:`, and `cost:`.
-- **JSON attributes:** Filter any leaf value inside `attributes_json` with `attr.<path>:<value>`, such as `attr.customer.tier:enterprise`.
+- **JSON attributes:** Filter any leaf value inside `attributes_json` with `attr.<path>:<value>`, such as `attr.customer.tier:enterprise`, and compare numeric attributes with `attr.<path>:<cmp><number>`, such as `attr.retrieval.latency_ms:>500` (see [Custom attributes](instrumentation.md#custom-attributes)).
 - **Evaluator annotations:** Filter by score (`score.correctness:<0.5`), any label (`label:flagged`), a key-scoped label (`label.swarm:user_frustrated:yes`), or presence (`has:annotation`).
 
 Set `"return": "traces"` to deduplicate hits by trace ID. Set `"count": "bound"` or `"none"` when you only need top hits and want to skip exact full-corpus counting.
@@ -98,6 +98,18 @@ Choose the `grain` that matches your question:
 - `"threads"` rolls up whole multi-turn threads in the same way, so thread cost and latency stay identical before and after compaction.
 
 Supported `group_by` dimensions (up to 4): `agent`, `model`, `provider`, `tool_name`, `status`, `span_type`, `name`, `attr.<path>`, and `label.<key>`. Missing values appear as `"(none)"`. Supported `sort_by` values: `count`, `error_rate`, `p95_duration_ms`, `sum_cost_usd`, `sum_tokens`, and `bucket_start_ms`.
+
+### Summarise numeric attributes
+
+With `grain: "spans"`, `attr_metrics` (up to 8 paths) adds a summary of each numeric attribute to every row. For example, the p95 of `retrieval.latency_ms` per customer per hour:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/aggregate \
+  -H 'content-type: application/json' \
+  -d '{"bucket": "1h", "group_by": ["attr.customer.id"], "attr_metrics": ["retrieval.latency_ms"]}'
+```
+
+Each row then carries `"attr_metrics": {"retrieval.latency_ms": {"count": 412, "sum": 190331.0, "avg": 461.97, "min": 12.0, "max": 2210.0, "p50": 388.0, "p95": 1204.0, "p99": 1980.0}}`. Only spans where the attribute is a JSON number count; a group with none omits the path. Percentiles use nearest rank over up to 4,096 uniformly sampled values per group, like the duration percentiles. Runs that [promote](instrumentation.md#promote-attributes-to-typed-columns) the attribute answer from sidecar numbers; other runs read `attributes_json` from Parquet, with the same result.
 
 ## Find agent failure patterns
 
@@ -607,6 +619,7 @@ duckdb -c "$(curl -s http://127.0.0.1:18095/v1/duckdb/view.sql)" \
 `GET /v1/duckdb/view.sql` creates four views by default:
 
 1. `kura_spans` — All 22 span columns across every live `.krun` file in `CURRENT`, one row per `(trace_id, span_id)`. When the snapshot holds superseded copies of repeated spans (see [repeated spans](instrumentation.md#handle-retries-and-validation-limits)), or a run written before span dedup, the view reads `read_parquet(..., filename = true, file_row_number = true)` and adds `QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY arrival_time_ms DESC, end_time_ms DESC, <run commit order> DESC, file_row_number DESC) = 1`, so DuckDB keeps the same copy Kura serves, ties inside one file included. With no repeats the view is a plain `read_parquet` and pays no window cost.
+   With `--promote-attr`, `kura_spans` also has one typed column per promoted attribute (`attr.retrieval.latency_ms DOUBLE`, `attr.customer.id VARCHAR`, ...), listed after the 22 span columns. Runs written before the attribute was promoted lack the Parquet column, so the view reads every file with `union_by_name = true` and fills those rows from `attributes_json` (`COALESCE(TRY_CAST("attr.p" AS DOUBLE), <JSON number at p>)`). That JSON fallback matches the lowercase key spelling in flat (`$."a.b"`) or nested (`$."a"."b"`) form; Kura's own search also ignores key case. With no promoted attributes the view is unchanged.
 2. `kura_traces` — Trace-level rollup (`root_agent`, `root_status`, `duration_ms`, `span_count`, `error_span_count`, `has_error`, token and cost sums).
 3. `kura_threads` — Thread-level rollup (`agent`, `trace_count`, `span_count`, `duration_ms`, `has_error`, token and cost sums).
 4. `kura_annotations` — Effective live annotations served from Kura's cached `/v1/annotations.parquet` snapshot (active when `?source=http`; included as a commented hint for `?source=s3` and `?source=local`).

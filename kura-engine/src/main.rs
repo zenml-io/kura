@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use kura_engine::auth::AuthConfig;
-use kura_engine::{Config, Kura, RuleWatcher, RuleWatcherConfig, S3Config};
+use kura_engine::{Config, Kura, PromotedAttrs, RuleWatcher, RuleWatcherConfig, S3Config};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -90,6 +90,10 @@ struct Cli {
     /// sets its own `settled_for_ms` (ms).
     #[arg(long, env = "KURA_RULES_SETTLED_MS", default_value_t = kura_engine::DEFAULT_SETTLED_FOR_MS)]
     rules_settled_ms: u64,
+    /// Attributes to store as typed columns in new runs, as path:type pairs (types: f64, i64,
+    /// bool, string), e.g. `retrieval.latency_ms:f64,customer.id:string`. Repeatable.
+    #[arg(long = "promote-attr", env = "KURA_PROMOTE_ATTRS")]
+    promote_attr: Vec<String>,
 }
 
 #[tokio::main]
@@ -143,6 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_concurrent_queries: usize::from(cli.max_concurrent_queries),
         query_timeout_secs: cli.query_timeout_secs,
         admin_token: cli.admin_token,
+        promoted_attrs: PromotedAttrs::parse(&cli.promote_attr.join(","))?,
     };
 
     // Load and validate token flags / `--tokens-file` once before `Kura::open`: opening writes a

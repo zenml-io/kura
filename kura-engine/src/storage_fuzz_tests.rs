@@ -319,7 +319,7 @@ fn cols_and_fts_round_trip_row_by_row() {
     for _ in 0..budget(12) {
         let n = 1 + rng.below(150);
         let spans = random_spans(&mut rng, n);
-        let (cols, _) = decode_cols_sidecar(&build_cols_sidecar(&spans, 1).unwrap()).unwrap();
+        let (cols, _) = decode_cols_sidecar(&build_cols_sidecar(&spans, 1, &Default::default()).unwrap()).unwrap();
         assert!(cols.has_tree_cols);
         for (i, s) in spans.iter().enumerate() {
             let dict = |d: &[String], id: u16| d[id as usize].clone();

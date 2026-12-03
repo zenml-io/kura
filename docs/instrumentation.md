@@ -95,7 +95,7 @@ Kura extracts known OpenTelemetry GenAI, OpenInference, Traceloop, and Kura attr
 
 | Kura column | Recognized OTLP attribute keys (highest priority first) | Fallback behavior |
 | :--- | :--- | :--- |
-| `thread_id` | `gen_ai.conversation.id`, `openinference.session.id`, `session.id`, `thread_id` | `thread-<trace_ulid>` |
+| `thread_id` | `gen_ai.conversation.id`, `openinference.session.id`, `session.id`, `thread_id` | `thread-<trace_ulid>` (see [Spans without a thread or agent](#spans-without-a-thread-or-agent)) |
 | `agent` | `gen_ai.agent.name`, `agent.name`, `agent` | Resource `service.name`, then `"unknown-agent"` |
 | `model` | `gen_ai.response.model`, `gen_ai.request.model`, `llm.model_name`, `model` | `null` |
 | `provider` | `gen_ai.provider.name`, `gen_ai.system`, `llm.provider`, `provider` | Resource `service.name` |
@@ -119,11 +119,41 @@ Kura also extracts OpenTelemetry span events into searchable text columns:
 - `gen_ai.tool.message` appends to `tool_io_text`.
 - `exception` appends `exception: <exception.message>` to `tool_io_text` and also stores the full event under `_events` in `attributes_json`.
 
+### Spans without a thread or agent
+
+`thread_id` and `agent` are never empty in Kura. When an OTLP span carries none of the keys in the table above, `wire.rs` fills them in:
+
+- **No thread key:** `thread_id` becomes `thread-<trace_ulid>`, where `<trace_ulid>` is the span's `trace_id` as a 26-character ULID. Every trace is then its own one-trace "thread": `GET /v1/threads/{thread_id}` returns that trace's spans, `kura_threads` has one row per trace, and thread queries such as `min_traces` or `min_repeated_prompts` across turns find nothing that spans more than one trace. Nothing else changes; search, aggregates, and trace loads work as usual. Set `gen_ai.conversation.id` (or `session.id`) on every span to group traces into real conversations.
+- **No agent key:** `agent` becomes the resource `service.name`, or `"unknown-agent"` when the resource has none.
+
+`POST /v1/ingest` has no fallback: `thread_id` and `agent` are required fields there (send the trace id as `thread_id` if your application has no conversations).
+
 ### Custom attributes
 
 Every non-payload attribute stays in `attributes_json` and gets indexed into Kura's full-text index under `attr.<path>:<value>`. For example, setting `customer.tier = "enterprise"` on a span makes `attr.customer.tier:enterprise` searchable in `POST /v1/search` and groupable in `POST /v1/aggregate`.
 
+Numeric attributes also support comparisons: `attr.retrieval.latency_ms:>500` matches spans whose `retrieval.latency_ms` is a JSON number above 500 (operators `>`, `>=`, `<`, `<=`, `=`, `!=`), and `POST /v1/aggregate` `attr_metrics` computes count, sum, average, min, max, and p50/p95/p99 of such an attribute per group. Both work on every attribute without configuration; promoting the attribute (below) makes them read numbers from a sidecar instead of parsing `attributes_json`.
+
+A path matches both the flat OpenTelemetry form (`{"retrieval.latency_ms": 640}`) and nested objects (`{"retrieval": {"latency_ms": 640}}`), and keys compare ASCII case-insensitively. Only a JSON number counts as a number: `"640"` (a string), `true`, `null`, and arrays never match a comparison, and a span without the attribute matches neither `attr.x:>5` nor `attr.x:!=5` (use `NOT attr.x:=5` to include it). Numbers compare as 64-bit floats, so integers above 2^53 lose precision.
+
 Kura does not copy wide payload attributes (`prompt`, `completion`, `tool_io_text`, and their aliases) into `attributes_json`, so large prompts are never stored twice.
+
+### Promote attributes to typed columns
+
+Name the attributes your team queries most with `--promote-attr` (or `KURA_PROMOTE_ATTRS`), each with a type:
+
+```bash
+kura --data-dir ./traces --promote-attr retrieval.latency_ms:f64,customer.id:string,config.version:i64
+```
+
+Types are `f64`, `i64`, `bool`, and `string`; you can list up to 32 attributes, comma-separated or with the flag repeated. Every run written afterwards (new ingests, compaction output, retention and GDPR rewrites) stores each promoted attribute twice, both copies derived from `attributes_json`:
+
+- **A real nullable Parquet column named `attr.<path>`** after the 22 fixed columns, with the declared type. A row holds a value only when the JSON value has that type: `f64` takes any JSON number, `i64` an integer that fits in 64 bits, `bool` a JSON boolean, `string` a JSON string; anything else is `NULL`. DuckDB (`kura_spans`), PyArrow, and Polars read it as a typed column with no JSON parsing.
+- **Per-row numbers in the run's `cols` sidecar** (`f64` and `i64` attributes), which `attr.<path>:<cmp><number>` and `attr_metrics` read with zero Parquet reads.
+
+Promotion never changes an answer, only how fast Kura computes it. Search and aggregate always compare the JSON number at the path, whatever the declared type, so a run written before you promoted an attribute (or with a different list) answers through `attributes_json` and returns exactly the same rows. The `kura_spans` DuckDB view fills such runs from `attributes_json` too (see [Query live runs directly](querying.md#query-live-runs-directly-with-duckdb-pyarrow-or-polars)).
+
+To change the list, restart the writer with new `--promote-attr` values. Kura does not rewrite old files: runs keep the columns they were written with until compaction merges them, and compaction writes the writer's current list. Readers and `--read-only` replicas need no flag; they use whatever each run holds. Upgrade readers and replicas before a writer starts promoting, because older Kura versions reject the `cols` v4 sidecar these runs carry.
 
 ## Group multi-turn conversations
 
