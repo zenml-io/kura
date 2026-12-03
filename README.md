@@ -56,10 +56,12 @@ At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search 
 
 ### 3. Complex text search & zero-ETL DuckDB (Bench v2)
 
-On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.62 MB total; measured on a 2-vCPU / 8 GB cloud container), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
+On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.79 MB total; measured on an 8-vCPU cloud container, mean of two 5-run medians), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
 
-- **Counts:** token and metadata queries answer in **0.44–1.07 ms** over local HTTP (5–13× faster than in-process DuckDB); phrase-verified queries take **10.5–11.7 ms** (at par with DuckDB); `*infix*` and `OR + NOT` take **12.6–12.9 ms** (5–16× faster).
-- **Count + newest 20 hits** (what a UI needs): **56–100 ms**, roughly at par with DuckDB (0.7–1.2×; 3.0× faster on `*infix*`). This path decodes the wide `prompt` column of every touched row group to build snippets, and is the main open optimization target. Runs keep 8 MiB data pages on purpose: smaller pages made these hits 3× faster on Bench v2 but grew Parquet 2.8× on the Phase 1 dataset, because Zstd only deduplicates the long shared context agent prompts repeat across spans within a single page.
+- **Counts:** token and metadata queries answer in **1.0–2.0 ms** over local HTTP (3–5× faster than in-process DuckDB). `*infix*` and `OR + NOT` take **18–19 ms** (1.5–3.5× faster). Phrase-verified queries take **12–14 ms** and are **slower than DuckDB** here (about 8 ms).
+- **Count + newest 20 hits** (what a UI needs): **5.6–6.1 ms** for token and metadata queries and **16–23 ms** for phrase and `*infix*` queries (where the count itself is most of the time) — 2–6× faster than DuckDB (34–89 ms). This path used to take 61–110 ms on the same machine because every hit decompressed whole 8 MiB column pages.
+
+**How hits got fast without hurting storage:** each compacted run now picks its own Parquet page size from a trial encode of its first row group. Small (256 KiB) pages are used only when they cost at most 4% more Parquet bytes (about 2% of the run); search hits then use the Parquet offset index to decompress only the pages that hold hit rows, and decode touched row groups in parallel. Bench v2's high-entropy text takes small pages (+1.1% storage). The Phase 1 dataset, whose prompts repeat long shared context that Zstd can only deduplicate inside one page, fails the trial and keeps 8 MiB pages: its storage is byte-for-byte unchanged (35.59 MB) and its hits still get 5–7× faster (118–152 ms → 17–31 ms) from parallel decoding alone.
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
@@ -69,16 +71,35 @@ On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Do
 
 | Query (5-run median, ms) | Kura count | ClickHouse count | Kura count + top 20 | ClickHouse count + top 20 |
 | :--- | ---: | ---: | ---: | ---: |
-| Exact identifier `rate_limit_exceeded` | **0.47** | 6.20 | 49.8 | **24.4** |
-| Prefix `rate_limit*` | **0.69** | 6.64 | 72.6 | **11.1** |
-| Metadata + range + JSON | **1.26** | 6.96 | 69.8 | **15.6** |
-| NOT phrase + agent + tier | **0.99** | 15.36 | 62.9 | **11.4** |
-| Scoped phrase | 13.47 | **8.10** | 106.6 | **24.6** |
-| `*infix*` (no index help for ClickHouse) | 12.30 | **7.22** | 85.8 | **22.6** |
-| Boolean OR + NOT | 12.95 | **11.32** | 86.5 | **20.3** |
-| Boolean combo (phrase + tier + >24h) | **8.53** | 11.87 | 80.8 | **34.0** |
+| Exact identifier `rate_limit_exceeded` | **0.99** | 7.84 | **5.1** | 28.0 |
+| Prefix `rate_limit*` | **0.98** | 8.44 | **4.6** | 13.7 |
+| Metadata + range + JSON | **1.53** | 9.26 | **4.8** | 19.8 |
+| NOT phrase + agent + tier | **1.42** | 18.18 | **5.8** | 16.8 |
+| Scoped phrase | 13.08 | **10.76** | **16.1** | 25.7 |
+| `*infix*` (no index help for ClickHouse) | 18.22 | **13.67** | **21.8** | 32.7 |
+| Boolean OR + NOT | **18.43** | 18.61 | **21.8** | 29.6 |
+| Boolean combo (phrase + tier + >24h) | **10.96** | 12.85 | **15.3** | 37.4 |
 
-Storage is similar (Kura 15.62 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 2-vCPU / 8 GB container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–16×, ClickHouse is mostly ahead on phrase-verified and `*infix*` counts (up to ~1.7×), and ClickHouse is **2–7× faster at returning the newest 20 rows with text** (11–34 ms vs Kura's 50–107 ms). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
+Storage is similar (Kura 15.79 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 8-vCPU container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–13×, ClickHouse is still ahead on phrase-verified and `*infix*` counts (up to ~1.3×), and with adaptive pages Kura now also returns the newest 20 rows with text **1.4–5.5× faster** than ClickHouse (it was 2–5× slower before: 63–103 ms vs 15–38 ms on this machine). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
+
+### 5. Realistic shared-context agent traces (storage + parity)
+
+Phase 1 stresses payload size and Bench v2 stresses vocabulary, but neither repeats context the way real agents do, which is how a page-size change once looked 3× faster on Bench v2 while growing Phase 1 storage 2.8×. `uv run scripts/bench_realistic.py --spans 20000 --profile mixed` adds a third, seeded dataset so layout and read-path changes are always checked on at least two:
+
+- **Shared, growing prompts:** each agent has one 2–20 KB system prompt plus JSON tool schemas, and every LLM prompt is `system + schemas + all earlier turns`, so consecutive prompts of a thread are exact prefixes of each other until a context cap evicts old turns.
+- **Tool-heavy spans:** JSON, log, stack-trace, code-diff, and SQL outputs from ~1 KB to 400 KB (heavy-tailed), knowledge-base chunks reused across traces, and a few high-entropy 0.2–2 MB base64 blobs.
+- **Awkward timing:** tool spans that run 5 minutes to 3 hours, and judge spans that start 4–8 h after their trace and arrive late.
+- **Three profiles:** `chat` (history-heavy), `tools` (tool-output-heavy), and `mixed` (default).
+
+Ten `POST /v1/search` queries (token, prefix, scoped phrase, infix, boolean + metadata + JSON attribute + time range) and sampled trace/thread loads pass **exact DuckDB parity on all three profiles** (counts, newest-20 IDs and order, payload SHA-256). Storage at 20,000 spans, seed `20261203`, local `--data-dir`, one compacted run:
+
+| Profile | Raw payload | Stored total | Parquet | FTS | Raw ÷ stored | Raw ÷ Parquet |
+|---|---:|---:|---:|---:|---:|---:|
+| `chat` | 424.97 MB | 144.13 MB | 45.82 MB | 97.47 MB | 2.95× | 9.28× |
+| `tools` | 507.78 MB | 128.84 MB | 48.92 MB | 79.17 MB | 3.94× | 10.38× |
+| `mixed` | 449.02 MB | 143.93 MB | 48.90 MB | 94.22 MB | 3.12× | 9.18× |
+
+Read it honestly: Parquet compresses the repeated context about 9–10×, but on this dataset the full-text index is about twice the size of the Parquet data it indexes, so index size is the first thing this dataset says to work on. Latency numbers for this dataset are not published yet.
 
 ### Scorecard
 
@@ -117,6 +138,7 @@ flowchart LR
 - **Two-tier immutable cache (RAM + optional NVMe):** Because every `.krun` file has a unique ULID name and never changes, cached byte ranges never go stale — warm queries and NVMe restarts make **0 S3 GETs and 0 S3 HEADs**.
 
 - **Formally verified manifest protocol & DST:** Kura's `CURRENT` CAS fencing, lost-response reconciliation, persisted `retired_runs` grace window, multi-generation reader pins, late annotations, GDPR deletes (including the zero-match fencing CAS), and orphan GC are modeled in TLA+ ([`formal/KuraManifestProtocol.tla`](formal/KuraManifestProtocol.tla) — four CI configs, up to **4.68M distinct states each, 0 errors** in `everystate 0.4.2`, each under 4.5 GB so it fits a standard CI runner, plus two larger local configs up to 16.2M distinct states) and cross-checked against real Rust execution via a seeded `FaultyCasStore` deterministic simulation suite and two `everystate conform` traces. CI runs all of it on every PR, and a drift guard (a SHA-256 digest of the manifest code recorded next to the model) fails PRs that change manifest code without re-verifying the model. The re-sync caught two real bugs, fixed in PR #29 (zero-match GDPR delete undone by a delayed PUT) and PR #30 (delayed retiring PUT losing its grace window). See [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md).
+- **Ordered step patterns over trajectories:** `step_pattern` on `POST /v1/traces/query` finds ordered behaviour inside a trace ("tool failed → same tool retried → submit ok", "same call 3+ times in a row", "submit with no verify before it") with repeats, gaps, back-references and absence rules. It reads only sidecars and runs a non-backtracking matcher that costs at most `steps × states` per trace, checked against a brute-force reference on 36,000 random cases.
 - **Fuzzed & differentially tested search:** deterministic stable-toolchain fuzzing of the query parser, OTLP/protobuf, OTLP/JSON, bulk JSON and `Content-Encoding` decoders (no panics, decompression bombs capped); a differential test that checks `POST /v1/search` counts and hit order against an independent in-test reference evaluator of the documented token/phrase/metadata semantics (incl. Unicode lowercasing and near-miss identifiers); a metamorphic test that the same spans give identical answers as many WAL runs or one compacted run; and a stateful model check of random ingest / compact / GDPR-delete sequences (`kura-engine/src/fuzz_tests.rs`, scale with `KURA_FUZZ_ITERS`).
 
 - **Known scaling limit:** every commit rewrites the whole `CURRENT` manifest, which carries per-run Bloom filters (~10–25 KB per compacted run), so commit cost grows linearly with retained data: ~66 ms locally at 1,200 runs / 12.6 MB. That is comfortable to tens of millions of retained spans per `--s3-prefix`; see [docs/MANIFEST_SCALING.md](docs/MANIFEST_SCALING.md) for measurements and mitigation options.
@@ -208,6 +230,9 @@ Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI sem
 ```bash
 # Bench v2: realistic 45k-vocabulary complex text search vs DuckDB 2.0.1 (local --data-dir, zero Docker!)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Realistic shared-context agent traces: storage breakdown + exact DuckDB parity (zero Docker)
+uv run scripts/bench_realistic.py --spans 20000 --profile mixed   # also: --profile chat | tools
 
 # Start local S3 (VersityGW with conditional PUTs) and Postgres (for Zenith)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait
