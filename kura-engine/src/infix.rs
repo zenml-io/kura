@@ -34,6 +34,9 @@ impl FieldArena {
             out.extend_from_slice(&self.posting_idx);
             return;
         }
+        if needle.contains(&SEP) {
+            return;
+        }
         let mut last_term = usize::MAX;
         for pos in memmem::find_iter(&self.bytes, needle) {
             // The needle holds no separator, so a match lies inside exactly one term.
@@ -92,6 +95,9 @@ fn build_field(terms: &Map<Vec<u8>>, field: Option<u8>) -> Option<FieldArena> {
         }
     }
     u32::try_from(arena.bytes.len()).ok()?;
+    arena.bytes.shrink_to_fit();
+    arena.starts.shrink_to_fit();
+    arena.posting_idx.shrink_to_fit();
     Some(arena)
 }
 
