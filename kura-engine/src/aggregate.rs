@@ -318,12 +318,12 @@ impl AnnLookup {
                 return Some(sc);
             }
         }
-        // Roll up span-level scores belonging to this trace (mean across scored spans).
+        // Roll up span-level scores (mean across scored spans; each span once, newest source).
         if let Some(list) = self.span_anns_by_trace.get(&tid) {
-            let (mut sum, mut cnt) = (0.0f64, 0u64);
-            for a in list {
+            let (mut sum, mut cnt, mut seen) = (0.0f64, 0u64, HashSet::new());
+            for a in list.iter().rev() {
                 if a.key.eq_ignore_ascii_case(key_lower) {
-                    if let Some(v) = a.score.filter(|v| v.is_finite()) {
+                    if let Some(v) = a.score.filter(|v| v.is_finite() && seen.insert(&a.span_id)) {
                         sum += v;
                         cnt += 1;
                     }

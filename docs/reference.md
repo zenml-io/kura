@@ -73,7 +73,7 @@ The **Role** column is the token role a route needs (`admin` covers every role).
 
 | Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `GET /v1/annotations` | read | List effective live annotations. Optional filters: `trace_id`, `thread_id`, `key`. |
+| `GET /v1/annotations` | read | List effective live annotations (one per target, `key`, and `source`), newest commit first. Optional filters: `trace_id`, `thread_id`, `key`. See [Which annotation wins](querying.md#which-annotation-wins). |
 | `POST /v1/annotations` | admin | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
 | `GET /v1/annotations.parquet` | read | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
 | `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit? }`) as `"jsonl"` (default) or `"parquet"`. Caps: 2,000 traces, 50,000 spans, 64 MiB. |
@@ -143,12 +143,14 @@ Used by `POST /v1/search`, `POST /v1/aggregate` (`q`), `POST /v1/export` (`q`), 
 | `output_tokens:<cmp><n>` | `output_tokens` | `output_tokens:<50` |
 | `cost:<cmp><usd>` | `cost_usd` (`f64`) | `cost:>0.05` |
 | `attr.<path>:<val>` | Lowercased JSON leaf in `attributes_json` | `attr.customer.tier:enterprise` |
-| `score.<key>:<cmp><f64>` | Effective annotation score (span → trace → thread precedence) | `score.correctness:<0.5` |
+| `score.<key>:<cmp><f64>` | Effective annotation score (span → trace → thread precedence); matches if any source's score matches | `score.correctness:<0.5` |
 | `label:<val>` | Any effective annotation label | `label:flagged` |
-| `label.<key>:<val>` | Key-scoped effective annotation label (supports colon keys) | `label.swarm:user_frustrated:yes` |
+| `label.<key>:<val>` | Key-scoped effective annotation label (supports colon keys); matches if any source's label matches | `label.swarm:user_frustrated:yes` |
 | `has:annotation` | Any span, trace, or thread with at least one annotation (also `has:annotations`, `has:score`) | `has:annotation` |
 
 Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`).
+
+**Effective annotations.** Annotations with the same target (`trace_id`, `span_id`, `thread_id`), `key`, and `source` (`key` and `source` case-insensitive) replace each other; the one committed last wins. Commit order is `(generation, index)`: the `CURRENT` generation that committed the batch, then the item's index in the batch. Writer clocks (`created_at_ms`) and compaction do not change the winner; only annotations written before commit positions existed fall back to `created_at_ms`. Different sources never replace each other: `score.<key>`, `label:<val>`, `label.<key>`, and `score_filter` match if any source matches; `POST /v1/aggregate` uses the most recently committed annotation per key and target across sources (span roll-ups count each span once); `GET /v1/annotations` and `kura_annotations` return one row per source. Raw batches are stored as `.kannot` v1 (trace and span targets only) or v2 (with thread targets); compaction and GDPR rewrites write v3, which also stores each annotation's commit position. All three versions stay readable.
 
 ## Step pattern reference
 
