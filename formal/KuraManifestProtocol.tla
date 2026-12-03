@@ -11,8 +11,8 @@
 \*   - Multi-generation reader pins (`Weak<Manifest>`) & read-only replica polling lag
 \*   - Safe non-recursive orphan GC over `runs/` AND `annotations/` with pre-delete fencing CAS
 \*
-\* Synced to commit: 067c478271090ef299d73e24cdb0b83725185c8e
-\* Covered-files digest (SHA-256): 741eaa8f5fca969292127507151298465c259028ab7e257df0266f6a6e526089
+\* Synced to commit: 7beea6e26feeeff70679bf56b289f7b5de8fc641
+\* Covered-files digest (SHA-256): e31f8b7e633b8fec9a19a560c252c64844182e82139f70f8020b9b8b24125fcb
 \*   (kura-engine/src/{catalog.rs, engine.rs, local_store.rs, store.rs}; machine-checked by
 \*   `uv run scripts/check_manifest_sync.py`, which recomputes the digest and must match SKILL.md)
 \* Model checker: everystate 0.4.2 (`everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla`)
