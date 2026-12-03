@@ -165,7 +165,7 @@ Each `sequence` element sets exactly one of `step` or `gap`:
 | Element field | Meaning |
 | :--- | :--- |
 | `step` | `SpanPredicate` (`agent`, `status`, `span_type`, `tool_name`, `model`, `name`, `min_duration_ms`, `max_duration_ms`, `min_input_tokens`, `min_cost_usd`; strings compare case-insensitively; `{}` matches any step). |
-| `min`, `max`, `or_more` | Consecutive repeats of `step`. `min` defaults to `1` (`0` makes the element optional), `max` defaults to `min`, and `"or_more": true` removes the upper bound. |
+| `min`, `max`, `or_more` | Consecutive repeats of `step`. `min` defaults to `1` (`0` makes the element optional), `max` defaults to `min` (or `1` when `min` is `0`), and `"or_more": true` removes the upper bound. |
 | `same_tool_as_prev` | The element's first step calls the same tool as the **last step matched by the preceding step element**. That element must be mandatory (`min >= 1`) and at most one `gap` may sit between the two. |
 | `same_input_as_prev` | Same rule, comparing `tool_io_hash` (the hash of the tool input/output payload). Set both for "same tool, same input". |
 | `repeat_same_tool`, `repeat_same_input` | Every repeat after the first has the same tool / `tool_io_hash` as the repeat before it. |

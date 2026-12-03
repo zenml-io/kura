@@ -46,7 +46,7 @@ fn step_pattern_schema(pred: &Value) -> Value {
                             }
                         },
                         "min": { "type": "integer", "default": 1, "description": "Minimum consecutive repeats of `step` (0 = optional)." },
-                        "max": { "type": "integer", "description": "Maximum repeats (default: same as min)." },
+                        "max": { "type": "integer", "description": "Maximum repeats (default: same as min, or 1 when min is 0)." },
                         "or_more": { "type": "boolean", "description": "No upper bound on repeats (min or more)." },
                         "same_tool_as_prev": { "type": "boolean", "description": "First step must call the same tool as the last step of the preceding step element (at most one gap between)." },
                         "same_input_as_prev": { "type": "boolean", "description": "Like same_tool_as_prev, comparing the tool input/output hash." },
