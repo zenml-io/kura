@@ -25,6 +25,8 @@ mod wire;
 mod dst;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gdpr_delete_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
