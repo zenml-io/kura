@@ -147,6 +147,10 @@ curl -s http://127.0.0.1:18095/v1/traces/query \
   }'
 ```
 
+Add `"within_ms": 300000` to count a `verify_cart` only if it started at most 5 minutes before the `submit_order`. With `must_precede: false` the query then finds every `submit_order` that had no `verify_cart` in the 5 minutes before it; with `must_precede: true` it finds traces where at least one `submit_order` had one.
+
+To ask this question of every new trace automatically, save it as a [rule](#check-every-new-trace-with-saved-rules).
+
 ### Ordered step patterns
 
 `step_pattern` matches an **ordered** sequence of steps inside one trace: "tool A failed → retried A → B → success", "the same call three times in a row", "submit without a verify before it". It runs on the same sidecars as the rest of `/v1/traces/query` (zero Parquet reads), combines with every other field (`window_start_ms`, `agent`, `limit`, `score_filter`, ...), and each hit carries a `step_match` naming the steps that matched.
@@ -468,6 +472,77 @@ Different sources never replace each other. If `human` scores `correctness` 0.9 
 - `score.correctness:<0.5` and `score.correctness:>0.8` both match the trace. Search, `POST /v1/traces/query` `score_filter`, and `POST /v1/threads/query` match when any source's effective annotation matches (and search unions matches across applicable span, trace, and thread targets).
 - `POST /v1/aggregate` `score_keys` and `label.<key>` group-bys use the most recently committed effective annotation **that carries the requested field** (numeric `score` or string `label`) for that key on the target, across sources (here 0.3; a later label-only annotation from another source leaves an earlier numeric score eligible). When a trace average rolls up span scores, each span counts once, with its most recent score.
 - `GET /v1/annotations` (query parameters: `trace_id`, `thread_id`, `key`) and the `kura_annotations` DuckDB view return one row per effective source, with `source` on every row. In DuckDB, add `WHERE source = '...'` to select one evaluator.
+
+## Check every new trace with saved rules
+
+A saved rule is a `POST /v1/traces/query` (or `POST /v1/threads/query`) body that Kura checks against every new trace and records as an annotation. There is no new query language: if a query finds the bad traces today, the same JSON becomes a rule.
+
+Example: "`send_email` is never called unless `get_approval` was called in the 5 minutes before it".
+
+```bash
+curl -s http://127.0.0.1:18095/v1/rules \
+  -H 'content-type: application/json' \
+  -d '{
+    "name": "approval-before-email",
+    "traces": {
+      "ordering": {
+        "first": { "tool_name": "get_approval" },
+        "second": { "tool_name": "send_email" },
+        "must_precede": false,
+        "within_ms": 300000
+      }
+    },
+    "match_means": "violation"
+  }'
+```
+
+What happens next, step by step:
+
+1. Kura stores the rule in `rules/CURRENT` (next to the manifest, never inside it) at `version: 1`. It survives restarts, and `--read-only` replicas can list it.
+2. A background task on the writer reads the [change feed](#follow-new-spans-with-the-change-feed). It notices every trace that receives spans.
+3. Once a trace has received no new spans for 30 s (`--rules-settled-ms`, or the rule's own `settled_for_ms`), Kura judges it with the same code that answers `POST /v1/traces/query`.
+4. Kura writes one annotation per rule and trace: `key: "rule:approval-before-email"`, `source: "kura-rule"`, `label: "violation"` or `"pass"`, `score: 1` or `0`, and a comment such as `v1 violation: ordering: tool_name=send_email without an earlier tool_name=get_approval within 300000 ms (step 4, span 01J...)`.
+
+Because verdicts are annotations, the rest of Kura sees them at once:
+
+- Find violations with `POST /v1/search` and `q: "label.rule:approval-before-email:violation"`.
+- Count them per agent with `POST /v1/aggregate` and `grain: "traces"`, `group_by: ["label.rule:approval-before-email", "agent"]`. `score_keys: ["rule:approval-before-email"]` gives the violation rate.
+- Kura does not send alerts, and `GET /v1/tail` streams spans, not annotations, so it never shows a verdict. To alert, poll `POST /v1/search` with `q: "label.rule:approval-before-email:violation"` (or `GET /v1/annotations?key=rule:approval-before-email`) and alert on new results.
+
+Rule fields:
+
+- `match_means: "violation"` means a matching trace breaks the rule. `match_means: "pass"` means a matching trace follows it, so a trace that does not match breaks it. For example, "a trace never contains a failed tool call" is `{"traces": {"no_node": {"status": "error", "span_type": "tool"}}, "match_means": "pass"}`.
+- `q` limits which traces the rule applies to, with the [search grammar](reference.md#search-query-grammar). A rule about refunds can set `q: "prompt:refund"`; traces without a matching span get no verdict at all.
+- `threads` instead of `traces` judges whole conversations (`POST /v1/threads/query` body); the verdict then targets the `thread_id`. A thread is judged again whenever one of its traces settles. A trace whose spans carry several `thread_id`s re-judges every one of those threads; spans with a blank `thread_id` belong to no thread.
+
+Try a rule before saving it. Dry-run judges every trace in a window and writes nothing:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/rules/dry-run \
+  -H 'content-type: application/json' \
+  -d '{"rule": {"traces": {"no_node": {"status": "error"}}, "match_means": "pass"}, "window_start_ms": 1764720000000}'
+```
+
+It returns `judged`, `violations` and `passes` counts plus up to `limit` verdicts with the step and span id that broke the rule (`include_passes: true` lists passes too). Pass `{"name": "approval-before-email"}` instead of `rule` to dry-run a saved rule.
+
+A new rule judges traces that arrive from now on. To judge traces you already have, backfill it; the call pages through traces with the same cursors as `POST /v1/traces/query`:
+
+```bash
+curl -s -X POST http://127.0.0.1:18095/v1/rules/approval-before-email/backfill \
+  -H 'content-type: application/json' -d '{"max_targets": 5000}'
+# => {"judged": 5000, "violations": 12, "written": 5000, "next_cursor": "kc1..."}
+# Send {"cursor": "kc1..."} next to continue.
+```
+
+How verdicts stay correct over time:
+
+- **Late spans.** If spans arrive after a trace was judged, Kura judges it again once it settles. The newer verdict replaces the older one, because both share the annotation identity `(trace, "rule:<name>", "kura-rule")` and [the later commit wins](#which-annotation-wins).
+- **No duplicates.** Kura writes a verdict only when its label or comment changed, and each batch carries an idempotency key made from its content and the id of the verdict it replaces. Judging the same rule version on the same spans twice writes nothing the second time, while a trace that goes `pass`, then `violation`, then `pass` again gets all three verdicts. The watcher and a backfill never write the same verdict twice: they take turns comparing and writing.
+- **Rule changes.** `PUT /v1/rules/{name}` with a changed definition bumps `version`. Traces judged after that get comments starting `v2`; run backfill to re-judge older traces. Re-sending an identical definition keeps the version. A verdict computed with an older version (say, a backfill that was still running when the `PUT` landed) is dropped instead of written, so it never replaces a newer version's verdict. `DELETE /v1/rules/{name}` stops judging; verdicts already written stay.
+- **Failover.** Only the writer judges traces, never a `--read-only` replica. It saves its position in the change feed to `rules/STATE` every few seconds, always before the oldest trace it has not finished. A new writer resumes from there, re-judges a few traces, and writes nothing new for the ones whose verdict did not change. The saved position never moves backwards. If a writer crashes before saving any position, the next one starts from the change-feed position recorded when the oldest rule was created, so traces from that gap are still judged.
+- **Compaction.** The verdict depends only on a trace's live spans, so it is the same before and after compaction and whichever copy of a re-sent span wins.
+
+All routes and fields: [Saved rules](reference.md#saved-rules) and [saved rule reference](reference.md#saved-rule-reference).
 
 ## Export eval datasets
 

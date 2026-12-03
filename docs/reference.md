@@ -40,6 +40,8 @@ Run `kura --help` to inspect the installed binary's options.
 | `--max-concurrent-ingests <N>` | — | `16` | Maximum concurrent ingest requests. |
 | `--max-concurrent-queries <N>` | `KURA_MAX_CONCURRENT_QUERIES` | `8` | Maximum concurrent heavy read queries (`1..=1024`; excess returns `429`). |
 | `--query-timeout-secs <S>` | `KURA_QUERY_TIMEOUT_SECS` | `30` | Per-query deadline in seconds (`1..=3600`; timeout returns `504`). |
+| `--rules-poll-ms <MS>` | `KURA_RULES_POLL_MS` | `1000` | Pause between passes of the [saved-rule](#saved-rule-reference) watcher on the writer. |
+| `--rules-settled-ms <MS>` | `KURA_RULES_SETTLED_MS` | `30000` | How long a trace must receive no new spans before saved rules judge it, for rules without their own `settled_for_ms`. |
 
 ## HTTP endpoints
 
@@ -60,7 +62,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | :--- | :---: | :--- |
 | `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return?, cursor?, sample? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. Returns `next_cursor` while more hits remain; `sample: { n, seed }` returns a [seeded sample](#paging-cursors-sampling-and-the-change-feed). |
 | `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
-| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
+| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering` (with optional `within_ms`), `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more threads remain. |
 | `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
 | `POST /v1/traces/variants` | read | Sidecar-only grouping of traces by step order, most common first, with optional deviations from a reference path. Body: `{ q?, window_start_ms?, window_end_ms?, sequence_by?, collapse_repeats?, max_steps?, limit?, examples?, rename_rules?, reference_sequence?, reference_trace_id?, deviation_limit? }`. See [trace variants](#trace-variants-reference). |
@@ -84,7 +86,21 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `GET /v1/duckdb/view.sql` | read | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. With `source=http` on a server that enforces tokens, the SQL starts with a DuckDB `CREATE OR REPLACE SECRET` that sends `Authorization: Bearer <KURA_READ_TOKEN>`; replace the placeholder with a real token. |
 | `GET /v1/runs` | read | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
 | `GET /v1/runs/{id}.parquet` | read | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
-| `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read`; the `kura_annotate` tool also needs `admin` (otherwise it returns an MCP tool error). |
+| `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read`; the `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` tools also need `admin` (otherwise they return an MCP tool error). |
+
+### Saved rules
+
+See [Check every new trace with saved rules](querying.md#check-every-new-trace-with-saved-rules) and the [saved rule reference](#saved-rule-reference).
+
+| Method & Path | Role | Description |
+| :--- | :---: | :--- |
+| `GET /v1/rules` | read | List saved rules: `{ "rules": [...] }`, sorted by name. |
+| `POST /v1/rules` | admin | Create a rule at version 1. Returns `201` with the stored rule, `409` if the name is taken. |
+| `POST /v1/rules/dry-run` | read | What a saved rule (`{ "name" }`) or an unsaved one (`{ "rule": {...} }`) would decide over `window_start_ms`..`window_end_ms`. Optional `limit` (default `100`, max `1000`) and `include_passes`. Returns counts for every judged trace plus the listed verdicts. Writes nothing. `404` when `name` names no saved rule. |
+| `GET /v1/rules/{name}` | read | One rule, or `404`. |
+| `PUT /v1/rules/{name}` | admin | Create or replace. A changed definition bumps `version`; re-sending the same definition keeps it. |
+| `DELETE /v1/rules/{name}` | admin | Delete a rule (`404` if missing). Verdicts it already wrote stay as annotations. |
+| `POST /v1/rules/{name}/backfill` | admin | Judge the rule over existing traces (or threads) and write the verdicts (`404` if missing). Body (all optional): `window_start_ms`, `window_end_ms`, `cursor`, `max_targets` (default `2000`, max `20000`; a call never judges more targets than that). Returns `{ judged, violations, passes, written, next_cursor? }`; pass `next_cursor` back as `cursor` with the same window to continue. |
 
 ### Admin, UI, and observability
 
@@ -104,11 +120,12 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 
 | Status | Meaning |
 | :--- | :--- |
+| `404 Not Found` | Unknown saved rule (`/v1/rules/{name}`), or an unknown trace, thread, or run file. |
 | `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, field length violation, malformed cursor or feed position, or a cursor sent with a different query. |
 | `401 Unauthorized` | Missing or unknown bearer token, more than one `Authorization` header, or off loopback with no tokens configured. |
 | `403 Forbidden` | Valid token whose role does not cover the route (for example an `ingest` token on `POST /v1/search`). |
 | `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica, or a method the route does not support (for example `GET /v1/search`). |
-| `409 Conflict` | Manifest CAS conflict on a non-ingest operation. |
+| `409 Conflict` | Manifest CAS conflict on a non-ingest operation, a rule name that already exists (`POST /v1/rules`), or `rules/CURRENT` changing under repeated concurrent edits. |
 | `412 Precondition Failed` | `If-Match` ETag mismatch on `/v1/annotations.parquet` (retry read). |
 | `429 Too Many Requests` | Read concurrency exceeded `--max-concurrent-queries` (includes `Retry-After: 1`). |
 | `503 Service Unavailable` | Storage unavailable, fenced out (`/v1/readyz`), ingest failover retry, or `/v1/tail` subscriber cap reached. |
@@ -254,6 +271,29 @@ Trace A is the baseline and trace B the candidate. Steps are aligned when their 
 
 **Cost.** Everything comes from the `routes` and `cols` sidecars; prompt, completion, and tool payloads are never read (only verifying a `q` phrase match can read Parquet text columns). A query may read at most 1,000,000 spans and select at most 250,000 traces (`400` beyond that), and runs under `--max-concurrent-queries` and `--query-timeout-secs` like every other query. Legacy runs without tree columns need `POST /v1/compact` first.
 
+## Saved rule reference
+
+A rule is stored configuration that reuses the existing query bodies. Fields of `POST /v1/rules` and `PUT /v1/rules/{name}`:
+
+| Field | Required | Description |
+| :--- | :---: | :--- |
+| `name` | yes (create) | 1–64 chars of `a-z`, `0-9`, `-`, `_`, `.`, starting with a letter or digit (`dry-run` is reserved). Verdicts use the key `rule:<name>`. |
+| `traces` | one of | A `POST /v1/traces/query` body without `window_start_ms`, `window_end_ms` and `cursor` (`limit` is ignored). |
+| `threads` | one of | A `POST /v1/threads/query` body with the same restrictions. Verdicts then target the thread. |
+| `match_means` | yes | `violation`: a matching trace breaks the rule. `pass`: a matching trace follows it, and an in-scope trace that does not match breaks it. |
+| `q` | no | [Search expression](#search-query-grammar). The rule applies only to traces (threads) with at least one span matching it. Only `q` decides scope; everything in the pattern, including `agent`, decides the verdict. |
+| `settled_for_ms` | no | Idle time before this rule judges a trace; defaults to `--rules-settled-ms` (30 s). Max 7 days. |
+| `enabled` | no | Default `true`. A disabled rule is stored but never judged automatically. |
+| `description` | no | Free text (max 1024 bytes). |
+
+Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the definition), `created_at_ms`, `updated_at_ms`, and `created_feed_ms` (the change-feed position when the rule was first saved; a watcher with no saved position starts there). Rule lookups, pattern checks, dry-runs and backfills run under `--max-concurrent-queries` and `--query-timeout-secs`.
+
+**Verdict annotation.** One per rule and target: `key: "rule:<name>"`, `source: "kura-rule"`, `label: "pass"` or `"violation"`, `score: 0` or `1` (so `score_keys: ["rule:<name>"]` in `POST /v1/aggregate` gives the violation rate), and a `comment` such as `v3 violation: ordering: tool_name=send_email without an earlier tool_name=get_approval within 300000 ms (step 4, span 01J...)`. The violating span is named in the comment, not in `span_id`, so every verdict for a trace has the same identity and a newer one always replaces the older one ([which annotation wins](querying.md#which-annotation-wins)). A trace outside `q` gets no verdict.
+
+**Settled.** A trace is settled for a rule once its newest span was ingested (server time, as in `GET /v1/changes?settled_for_ms=`) at least `settled_for_ms` ago. New spans for a judged trace make the watcher judge it again once it settles; the verdict is rewritten only if its label or comment changed.
+
+**`ordering.within_ms`.** In `POST /v1/traces/query` and in rules, an earlier `first` span only counts if it started at most `within_ms` before the `second` span started (`second.start_time_ms - first.start_time_ms <= within_ms`). With `must_precede: true` the trace matches when some `second` has such a `first`; with `must_precede: false` it matches when some `second` has none.
+
 ## Parquet span schema
 
 Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in DuckDB and `GET /v1/traces/{id}?detail=true`):
@@ -285,7 +325,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 12 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+All 17 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
 
 - `kura_stats` (`{}`)
 - `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample? }`)
@@ -299,3 +339,8 @@ All 12 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, e
 - `kura_trace_variants` (same body as [`POST /v1/traces/variants`](#trace-variants-reference); `by` is an alias for `sequence_by`)
 - `kura_annotate` (`{ trace_id?, span_id?, thread_id?, key, score?, label?, comment?, source?, idempotency_key? }`)
 - `kura_duckdb_view_sql` (`{ source?, base_url?, view? }`)
+- `kura_list_rules` (`{ name? }`)
+- `kura_dry_run_rule` (`{ name? | rule?, window_start_ms?, window_end_ms?, limit?, include_passes? }`)
+- `kura_save_rule` (`{ rule, backfill? }`; `admin`)
+- `kura_delete_rule` (`{ name }`; `admin`)
+- `kura_backfill_rule` (`{ name, window_start_ms?, window_end_ms?, cursor?, max_targets? }`; `admin`)

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::model::SpanPredicate;
+use crate::model::{OrderingRule, SpanPredicate};
 use crate::run::{ColsSidecar, RoutesSidecar};
 
 pub(crate) struct LoadedRun {
@@ -150,6 +150,39 @@ pub(crate) trait StepAttrs {
     fn tool_io_hash(&self) -> u64;
 }
 
+impl<T: StepAttrs + ?Sized> StepAttrs for &T {
+    fn agent(&self) -> &str {
+        (**self).agent()
+    }
+    fn status(&self) -> &str {
+        (**self).status()
+    }
+    fn span_type(&self) -> &str {
+        (**self).span_type()
+    }
+    fn tool_name(&self) -> &str {
+        (**self).tool_name()
+    }
+    fn model(&self) -> &str {
+        (**self).model()
+    }
+    fn name(&self) -> &str {
+        (**self).name()
+    }
+    fn duration_ms(&self) -> i64 {
+        (**self).duration_ms()
+    }
+    fn input_tokens(&self) -> i32 {
+        (**self).input_tokens()
+    }
+    fn cost_usd(&self) -> f64 {
+        (**self).cost_usd()
+    }
+    fn tool_io_hash(&self) -> u64 {
+        (**self).tool_io_hash()
+    }
+}
+
 /// One sidecar row viewed through `StepAttrs`.
 #[derive(Copy, Clone)]
 pub(crate) struct SpanView<'a> {
@@ -216,4 +249,43 @@ pub(crate) fn span_matches_pred(runs: &[LoadedRun], s: CompactSpanRef, p: &SpanP
 #[inline]
 pub(crate) fn step_sort_key(start_time_ms: i64, depth: usize, span_hash: u64) -> (i64, usize, u64) {
     (start_time_ms, depth, span_hash)
+}
+
+/// Where an `OrderingRule` holds inside one trace, as step indexes in step order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OrderingOutcome {
+    /// First `second` step with a qualifying earlier `first` step.
+    pub(crate) preceded: Option<usize>,
+    /// First `second` step without a qualifying earlier `first` step.
+    pub(crate) unpreceded: Option<usize>,
+}
+
+impl OrderingOutcome {
+    /// The step that makes the rule match: `preceded` for `must_precede: true`, else `unpreceded`.
+    pub(crate) fn matched_step(&self, rule: &OrderingRule) -> Option<usize> {
+        if rule.must_precede { self.preceded } else { self.unpreceded }
+    }
+}
+
+/// Evaluate `rule` over `(step, start_time_ms)` pairs in step order. An earlier `first` step
+/// qualifies when it sits at a strictly earlier position and, with `within_ms` set, started at
+/// most `within_ms` before the `second` step. Steps are sorted by start time, so the latest
+/// earlier `first` is always the closest one and is the only one that needs checking.
+pub(crate) fn ordering_outcome<S: StepAttrs>(steps: impl IntoIterator<Item = (S, i64)>, rule: &OrderingRule) -> OrderingOutcome {
+    let mut out = OrderingOutcome::default();
+    let mut last_first: Option<i64> = None;
+    for (i, (s, start)) in steps.into_iter().enumerate() {
+        if pred_matches(&s, &rule.second) {
+            let close = |f: i64| rule.within_ms.is_none_or(|w| u64::try_from(start.saturating_sub(f)).map_or(true, |gap| gap <= w));
+            if last_first.is_some_and(close) {
+                out.preceded.get_or_insert(i);
+            } else {
+                out.unpreceded.get_or_insert(i);
+            }
+        }
+        if pred_matches(&s, &rule.first) {
+            last_first = Some(start);
+        }
+    }
+    out
 }

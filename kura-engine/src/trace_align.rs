@@ -16,12 +16,61 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::TraceStepSummary;
 
 /// Default DP budget: 4M cells (16 MB of `i32`), exact for middles up to about 2000 x 2000 steps.
 pub(crate) const MAX_ALIGN_CELLS: usize = 4_000_000;
 /// Maximum number of run-length operations returned in `edit_script`.
 pub(crate) const MAX_EDIT_SCRIPT_OPS: usize = 500;
+
+/// Request for `POST /v1/traces/diff` (compare two run trajectories step-by-step).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceDiffRequest {
+    pub trace_a: String,
+    pub trace_b: String,
+    /// Also align the two step lists (LCS over step signatures) and return `alignment`.
+    #[serde(default)]
+    pub align: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceStepSummary {
+    pub step_index: usize,
+    pub span_id: String,
+    pub agent: String,
+    pub name: String,
+    pub span_type: String,
+    pub tool_name: Option<String>,
+    pub status: String,
+    pub model: Option<String>,
+    pub duration_ms: i64,
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub cost_usd: f64,
+    pub tool_io_hash: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceDiffResponse {
+    pub trace_a: String,
+    pub trace_b: String,
+    pub first_divergence_step: Option<usize>,
+    pub divergence_reason: Option<String>,
+    pub tool_sequence_a: Vec<String>,
+    pub tool_sequence_b: Vec<String>,
+    pub tools_added: Vec<String>,
+    pub tools_removed: Vec<String>,
+    pub delta_spans: i64,
+    pub delta_duration_ms: i64,
+    pub delta_input_tokens: i64,
+    pub delta_output_tokens: i64,
+    pub delta_cost_usd: f64,
+    pub steps_a: Vec<TraceStepSummary>,
+    pub steps_b: Vec<TraceStepSummary>,
+    /// Present only when the request set `"align": true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<TraceAlignment>,
+}
 
 /// One run of the edit script that turns trajectory A into trajectory B.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

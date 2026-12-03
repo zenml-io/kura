@@ -34,6 +34,11 @@ mod pagesize;
 mod par_decode;
 mod parquet_guard;
 mod query;
+mod rules;
+mod rules_eval;
+mod rules_http;
+mod rules_mcp;
+mod rules_watch;
 mod run;
 mod search;
 mod sidecar_guard;
@@ -81,6 +86,12 @@ mod paging_tests;
 #[cfg(test)]
 mod ref_model;
 #[cfg(test)]
+mod rules_diff_tests;
+#[cfg(test)]
+mod rules_regress_tests;
+#[cfg(test)]
+mod rules_tests;
+#[cfg(test)]
 mod step_pattern_engine_tests;
 #[cfg(test)]
 mod step_pattern_tests;
@@ -116,6 +127,9 @@ pub use model::{
 };
 pub use export::ExportPage;
 pub use paged_search::{PagedSearchRequest, PagedSearchResponse};
+pub use rules::{MatchMeans, RuleSpec, SavedRule, DEFAULT_SETTLED_FOR_MS, VERDICT_SOURCE};
+pub use rules_eval::{RuleBackfillRequest, RuleBackfillResponse, RuleDryRunRequest, RuleDryRunResponse, RuleVerdict};
+pub use rules_watch::{RuleWatcher, RuleWatcherConfig};
 pub use step_pattern::{AbsentRule, GapSpec, MatchedStep, StepElement, StepMatch, StepPattern};
 pub use store::S3Config;
 pub use trace_align::{AlignDivergence, AlignOp, TraceAlignment};

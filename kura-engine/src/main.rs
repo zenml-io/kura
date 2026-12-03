@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use kura_engine::auth::AuthConfig;
-use kura_engine::{Config, Kura, S3Config};
+use kura_engine::{Config, Kura, RuleWatcher, RuleWatcherConfig, S3Config};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -83,6 +83,13 @@ struct Cli {
     tokens_file: Option<PathBuf>,
     #[arg(long, default_value_t = 2)]
     s3_max_retries: usize,
+    /// Pause between saved-rule watcher passes on the writer (ms).
+    #[arg(long, env = "KURA_RULES_POLL_MS", default_value_t = 1_000)]
+    rules_poll_ms: u64,
+    /// How long a trace must receive no new spans before saved rules judge it, unless a rule
+    /// sets its own `settled_for_ms` (ms).
+    #[arg(long, env = "KURA_RULES_SETTLED_MS", default_value_t = kura_engine::DEFAULT_SETTLED_FOR_MS)]
+    rules_settled_ms: u64,
 }
 
 #[tokio::main]
@@ -147,16 +154,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(kura_engine::auth::Authenticator::prepare(&auth_cfg)?)
     };
     let engine = Arc::new(Kura::open(cfg).await?);
-    if cli.mcp_stdio {
-        kura_engine::mcp::serve_stdio(engine).await?;
+    // Saved rules are judged on the writer only; `spawn` returns `None` on a `--read-only` replica.
+    let watcher_cfg = RuleWatcherConfig {
+        poll_ms: cli.rules_poll_ms,
+        default_settled_for_ms: cli.rules_settled_ms,
+        ..RuleWatcherConfig::default()
+    };
+    let watcher = RuleWatcher::spawn(&engine, watcher_cfg);
+    let res = if cli.mcp_stdio {
+        kura_engine::mcp::serve_stdio(engine).await
     } else {
         kura_engine::server::serve_with_prepared_auth(
             engine,
             &cli.listen,
             prepared_auth.expect("prepared auth loaded for HTTP mode"),
         )
-        .await?;
+        .await
+    };
+    if let Some(w) = watcher {
+        w.stop().await;
     }
+    res?;
     Ok(())
 }
 

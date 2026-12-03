@@ -121,6 +121,13 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     ("GET", "/v1/changes", Access::Read),
     ("GET", "/v1/search/count-by-agent", Access::Read),
     ("GET", "/v1/search/spans", Access::Read),
+    ("GET", "/v1/rules", Access::Read),
+    ("POST", "/v1/rules", Access::Admin),
+    ("POST", "/v1/rules/dry-run", Access::Read),
+    ("GET", "/v1/rules/{name}", Access::Read),
+    ("PUT", "/v1/rules/{name}", Access::Admin),
+    ("DELETE", "/v1/rules/{name}", Access::Admin),
+    ("POST", "/v1/rules/{name}/backfill", Access::Admin),
 ];
 
 /// Look up the access class for a matched route. axum answers `HEAD` on a `GET` route with the
@@ -732,6 +739,14 @@ impl<S: Clone + Send + Sync + 'static> RouteTable<S> {
 
     pub fn head<H: Handler<T, S>, T: 'static>(self, path: &'static str, h: H) -> Self {
         self.add(Method::HEAD, path, axum::routing::head(h))
+    }
+
+    pub fn put<H: Handler<T, S>, T: 'static>(self, path: &'static str, h: H) -> Self {
+        self.add(Method::PUT, path, axum::routing::put(h))
+    }
+
+    pub fn delete<H: Handler<T, S>, T: 'static>(self, path: &'static str, h: H) -> Self {
+        self.add(Method::DELETE, path, axum::routing::delete(h))
     }
 
     pub fn inventory(&self) -> &[(Method, &'static str)] {

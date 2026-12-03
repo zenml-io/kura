@@ -17,7 +17,7 @@ use crate::run::{hash_opt_text64, hash_span_id64, load_cols, load_routes, ColsSi
 use crate::step_pattern::CompiledStepPattern;
 use crate::store::RunIo;
 use crate::trace_align::{align_steps, MAX_ALIGN_CELLS};
-use crate::traj_span::{span_matches_pred, step_sort_key, CompactSpanRef, LoadedRun};
+use crate::traj_span::{ordering_outcome, span_matches_pred, step_sort_key, CompactSpanRef, LoadedRun, SpanView};
 
 const MAX_TRAJECTORY_SCAN_SPANS: usize = 500_000;
 
@@ -255,6 +255,34 @@ pub(crate) async fn execute_trace_pattern_query(
     req: &TracePatternQuery,
     now_ms: i64,
 ) -> Result<TracePatternResponse> {
+    let limit = req.limit.clamp(1, 500);
+    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::TraceQuery, req, req.cursor.as_deref(), now_ms)?;
+    // Later pages judge `open` traces against page 1's clock.
+    let TraceScan { mut hits, traces_scanned, .. } = scan_trace_patterns(io, manifest, annotations, req, pager.now_ms, None).await?;
+    hits.sort_by(|a, b| b.start_time_ms.cmp(&a.start_time_ms).then_with(|| a.trace_id.cmp(&b.trace_id)));
+    let total_matched_traces = hits.len();
+    let next_cursor = pager.page(&mut hits, limit, |h| (h.start_time_ms, h.trace_id.as_str()))?;
+    Ok(TracePatternResponse { total_matched_traces, traces_scanned, hits, next_cursor })
+}
+
+/// One unpaged trace pattern scan: every matching trace plus every trace it judged.
+pub(crate) struct TraceScan {
+    pub(crate) hits: Vec<TracePatternHit>,
+    pub(crate) traces_scanned: usize,
+    /// Traces with live spans inside the window (or in `only`) that were judged, matched or not.
+    pub(crate) considered: Vec<TraceId>,
+}
+
+/// Judge traces against `req` without paging. With `only`, judge exactly those traces (runs are
+/// pruned by their trace Bloom filters, so the cost follows the set, not the store).
+pub(crate) async fn scan_trace_patterns(
+    io: &RunIo,
+    manifest: &Manifest,
+    annotations: &[Annotation],
+    req: &TracePatternQuery,
+    now_ms: i64,
+    only: Option<&HashSet<TraceId>>,
+) -> Result<TraceScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
@@ -275,9 +303,6 @@ pub(crate) async fn execute_trace_pattern_query(
             }
         }
     }
-    let limit = req.limit.clamp(1, 500);
-    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::TraceQuery, req, req.cursor.as_deref(), now_ms)?;
-    let now_ms = pager.now_ms; // later pages judge `open` traces against page 1's clock
     let need_tree = req.root.is_some()
         || req.any_child.is_some()
         || req.min_depth.is_some()
@@ -308,9 +333,12 @@ pub(crate) async fn execute_trace_pattern_query(
     let mut primary_runs = Vec::new();
     let mut secondary_runs = Vec::new();
     for run in &manifest.live_runs {
+        if only.is_some_and(|set| !set.iter().any(|&t| run.may_contain_trace(t))) {
+            continue;
+        }
         let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
             && req.window_end_ms.map_or(true, |we| run.min_start_ms <= we);
-        if overlaps || !has_window {
+        if overlaps || !has_window || only.is_some() {
             primary_runs.push(run);
         } else {
             secondary_runs.push(run);
@@ -340,6 +368,9 @@ pub(crate) async fn execute_trace_pattern_query(
         let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
         let run_idx = loaded_runs.len() as u32;
         for &(tid, ref intervals) in &routes.traces {
+            if only.is_some_and(|set| !set.contains(&tid)) {
+                continue;
+            }
             // Superseded copies are dropped first: a stale copy must neither make its trace a
             // candidate (its winner may sit outside the window) nor use up the scan budget.
             let live = live_ords(intervals, n_rows, mask, run_idx);
@@ -416,6 +447,7 @@ pub(crate) async fn execute_trace_pattern_query(
 
     let traces_scanned = traces.len();
     let mut hits: Vec<TracePatternHit> = Vec::new();
+    let mut considered = Vec::new();
 
     for (tid, mut spans) in traces {
         if spans.is_empty() {
@@ -447,6 +479,7 @@ pub(crate) async fn execute_trace_pattern_query(
                 continue;
             }
         }
+        considered.push(tid);
 
         if let Some(ref agent_filter) = req.agent {
             if !spans
@@ -615,35 +648,13 @@ pub(crate) async fn execute_trace_pattern_query(
         };
 
         // 7. Ordering check (`first` before `second`, or `second` WITHOUT prior `first`)
+        // `within_ms` limits how long before `second` a qualifying `first` may have started.
         if let Some(ref ord_rule) = req.ordering {
-            let first_pos = spans
-                .iter()
-                .position(|&s| span_matches_pred(&loaded_runs, s, &ord_rule.first));
-            let second_positions: Vec<usize> = spans
-                .iter()
-                .enumerate()
-                .filter(|&(_, &s)| span_matches_pred(&loaded_runs, s, &ord_rule.second))
-                .map(|(i, _)| i)
-                .collect();
-            if ord_rule.must_precede {
-                let ok = match first_pos {
-                    Some(fp) => second_positions.iter().any(|&sp| sp > fp),
-                    None => false,
-                };
-                if !ok {
-                    continue;
-                }
-                reasons.push("ordering_preceded".into());
-            } else {
-                // Violation mode: `second` occurred without any earlier `first`!
-                let violated = second_positions
-                    .iter()
-                    .any(|&sp| first_pos.map_or(true, |fp| fp >= sp));
-                if !violated {
-                    continue;
-                }
-                reasons.push("ordering_violated".into());
+            let steps = spans.iter().map(|&s| (SpanView { runs: &loaded_runs, span: s }, s.start_time_ms(&loaded_runs)));
+            if ordering_outcome(steps, ord_rule).matched_step(ord_rule).is_none() {
+                continue;
             }
+            reasons.push(if ord_rule.must_precede { "ordering_preceded" } else { "ordering_violated" }.into());
         }
 
         // 8. Loop detection (same tool + same tool_io_hash repeated consecutively)
@@ -732,20 +743,7 @@ pub(crate) async fn execute_trace_pattern_query(
         });
     }
 
-    hits.sort_by(|a, b| {
-        b.start_time_ms
-            .cmp(&a.start_time_ms)
-            .then_with(|| a.trace_id.cmp(&b.trace_id))
-    });
-    let total_matched_traces = hits.len();
-    let next_cursor = pager.page(&mut hits, limit, |h| (h.start_time_ms, h.trace_id.as_str()))?;
-
-    Ok(TracePatternResponse {
-        total_matched_traces,
-        traces_scanned,
-        hits,
-        next_cursor,
-    })
+    Ok(TraceScan { hits, traces_scanned, considered })
 }
 
 /// Execute session / thread frustration & swarm-label queries (`POST /v1/threads/query`) with zero Parquet reads.
@@ -755,6 +753,29 @@ pub(crate) async fn execute_thread_pattern_query(
     annotations: &[Annotation],
     req: &ThreadPatternQuery,
 ) -> Result<ThreadPatternResponse> {
+    let limit = req.limit.clamp(1, 500);
+    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::ThreadQuery, req, req.cursor.as_deref(), 0)?;
+    let mut hits = scan_thread_patterns(io, manifest, annotations, req, None).await?.hits;
+    hits.sort_by(|a, b| b.last_start_ms.cmp(&a.last_start_ms).then_with(|| a.thread_id.cmp(&b.thread_id)));
+    let total_matched_threads = hits.len();
+    let next_cursor = pager.page(&mut hits, limit, |h| (h.last_start_ms, h.thread_id.as_str()))?;
+    Ok(ThreadPatternResponse { total_matched_threads, hits, next_cursor })
+}
+
+/// One unpaged thread pattern scan: matching threads plus every thread judged (in the window).
+pub(crate) struct ThreadScan {
+    pub(crate) hits: Vec<ThreadPatternHit>,
+    pub(crate) considered: Vec<String>,
+}
+
+/// Judge threads against `req` without paging; with `only`, judge exactly those threads.
+pub(crate) async fn scan_thread_patterns(
+    io: &RunIo,
+    manifest: &Manifest,
+    annotations: &[Annotation],
+    req: &ThreadPatternQuery,
+    only: Option<&HashSet<String>>,
+) -> Result<ThreadScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
@@ -766,8 +787,6 @@ pub(crate) async fn execute_thread_pattern_query(
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
-    let limit = req.limit.clamp(1, 500);
-    let pager = crate::cursor::SortedPager::new(crate::cursor::CursorKind::ThreadQuery, req, req.cursor.as_deref(), 0)?;
     let eff_anns = effective_annotations(annotations);
     let mut ann_by_thread: HashMap<String, Vec<Annotation>> = HashMap::new();
     let mut ann_by_trace: HashMap<TraceId, Vec<Annotation>> = HashMap::new();
@@ -797,9 +816,12 @@ pub(crate) async fn execute_thread_pattern_query(
     let mut primary_runs = Vec::new();
     let mut secondary_runs = Vec::new();
     for run in &manifest.live_runs {
+        if only.is_some_and(|set| !set.iter().any(|th| run.may_contain_thread(th))) {
+            continue;
+        }
         let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
             && req.window_end_ms.map_or(true, |we| run.min_start_ms <= we);
-        if overlaps || !has_window {
+        if overlaps || !has_window || only.is_some() {
             primary_runs.push(run);
         } else {
             secondary_runs.push(run);
@@ -901,7 +923,7 @@ pub(crate) async fn execute_thread_pattern_query(
             ));
         }
         let routes = load_routes(io, run).await?;
-        accumulate_run(&mut threads, &cols, &routes, dd.mask(run), None, &mut scanned_spans)?;
+        accumulate_run(&mut threads, &cols, &routes, dd.mask(run), only, &mut scanned_spans)?;
     }
 
     // Phase 2: complete multi-run candidate threads across non-overlapping runs via Bloom pruning.
@@ -943,12 +965,8 @@ pub(crate) async fn execute_thread_pattern_query(
     }
 
     let mut hits = Vec::new();
+    let mut considered = Vec::new();
     for (thread_id, acc) in threads {
-        if let Some(ref af) = req.agent {
-            if !acc.agent.eq_ignore_ascii_case(af) {
-                continue;
-            }
-        }
         if let Some(ws) = req.window_start_ms {
             if acc.latest_ts < ws {
                 continue;
@@ -956,6 +974,12 @@ pub(crate) async fn execute_thread_pattern_query(
         }
         if let Some(we) = req.window_end_ms {
             if acc.earliest_ts > we {
+                continue;
+            }
+        }
+        considered.push(thread_id.clone());
+        if let Some(ref af) = req.agent {
+            if !acc.agent.eq_ignore_ascii_case(af) {
                 continue;
             }
         }
@@ -1011,19 +1035,7 @@ pub(crate) async fn execute_thread_pattern_query(
         });
     }
 
-    hits.sort_by(|a, b| {
-        b.last_start_ms
-            .cmp(&a.last_start_ms)
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
-    });
-    let total_matched_threads = hits.len();
-    let next_cursor = pager.page(&mut hits, limit, |h| (h.last_start_ms, h.thread_id.as_str()))?;
-
-    Ok(ThreadPatternResponse {
-        total_matched_threads,
-        hits,
-        next_cursor,
-    })
+    Ok(ThreadScan { hits, considered })
 }
 
 fn spans_to_steps(spans: Vec<Span>) -> Vec<TraceStepSummary> {

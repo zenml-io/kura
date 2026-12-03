@@ -97,7 +97,7 @@ pub struct ChangesResponse {
 }
 
 /// Feed position of every row of `run`, in ordinal order.
-async fn read_feed_keys(io: &RunIo, run: &RunRef, routes: &RoutesSidecar) -> Result<Vec<FeedPos>> {
+pub(crate) async fn read_feed_keys(io: &RunIo, run: &RunRef, routes: &RoutesSidecar) -> Result<Vec<FeedPos>> {
     let stamps = match load_cols(io, run).await? {
         Some(c) => c.feed_ms.clone(),
         None => Vec::new(),

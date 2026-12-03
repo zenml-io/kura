@@ -9,7 +9,7 @@ Kura is a single-binary storage and query engine for AI agent traces. It writes 
 ## Guides
 
 - [Send traces to Kura](instrumentation.md) — Instrument Python and OpenTelemetry agents, map GenAI and OpenInference attributes, track multi-turn threads, and use the JSON batch API.
-- [Query, analyze, and export traces](querying.md) — Search text and metadata, compute sidecar rollups, find agent failure patterns and trajectory diffs, tail live spans over SSE, attach evaluator annotations, export eval datasets, and query live runs from DuckDB.
+- [Query, analyze, and export traces](querying.md) — Search text and metadata, compute sidecar rollups, find agent failure patterns and trajectory diffs, tail live spans over SSE, attach evaluator annotations, check every new trace with saved rules, export eval datasets, and query live runs from DuckDB.
 - [Connect coding agents over MCP](mcp.md) — Wire Claude Code, Cursor, Codex, or a custom MCP client into Kura using `--mcp-stdio` or HTTP `POST /mcp`.
 - [Operate Kura in production](operations.md) — Deploy against S3, scale reads with `--read-only` replicas, configure NVMe caching, lock down access with `ingest` / `read` / `admin` tokens and the access log, tune query guardrails, run content-aware retention and GDPR deletes, and monitor `/metrics`.
 - [Import Kura traces into Kitaru](kitaru-importer.md) — Turn a Kura JSONL export or a filtered live query into Kitaru sessions with `examples/kura_kitaru_importer.py`: session grouping, stable ids, field mapping, repeated spans, annotations, and the register commands.

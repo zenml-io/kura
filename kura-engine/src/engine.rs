@@ -477,6 +477,8 @@ pub struct Kura {
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
     pub(crate) feed: Arc<crate::feed::FeedStamper>,
+    /// Serialises saved-rule verdict compare-and-write (`rules_eval::write_verdicts`).
+    pub(crate) rule_verdict_lock: Mutex<()>,
     pub(crate) cfg: Config,
 }
 
@@ -727,6 +729,7 @@ impl Kura {
             shutdown_tx,
             shutdown,
             feed: Arc::default(),
+            rule_verdict_lock: Mutex::new(()),
             cfg,
         }
     }
@@ -4777,6 +4780,7 @@ mod tests {
                     first: SpanPredicate { tool_name: Some("verify".into()), ..Default::default() },
                     second: SpanPredicate { tool_name: Some("submit".into()), ..Default::default() },
                     must_precede: false,
+                    within_ms: None,
                 }),
                 ..Default::default()
             })
@@ -5010,11 +5014,11 @@ mod tests {
         .await
         .is_none());
 
-        // tools/list returns all 12 tools
+        // tools/list returns all 17 tools (12 core + 5 saved-rule tools)
         let list = handle_rpc_value(&engine, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
 
         // tools/call -> kura_annotate -> kura_search with score filter -> kura_get_trace!
         let ann = handle_rpc_value(
