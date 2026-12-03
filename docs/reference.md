@@ -96,11 +96,11 @@ See [Check every new trace with saved rules](querying.md#check-every-new-trace-w
 | :--- | :---: | :--- |
 | `GET /v1/rules` | read | List saved rules: `{ "rules": [...] }`, sorted by name. |
 | `POST /v1/rules` | admin | Create a rule at version 1. Returns `201` with the stored rule, `409` if the name is taken. |
-| `POST /v1/rules/dry-run` | read | What a saved rule (`{ "name" }`) or an unsaved one (`{ "rule": {...} }`) would decide over `window_start_ms`..`window_end_ms`. Optional `limit` (default `100`, max `1000`) and `include_passes`. Returns counts for every judged trace plus the listed verdicts. Writes nothing. |
+| `POST /v1/rules/dry-run` | read | What a saved rule (`{ "name" }`) or an unsaved one (`{ "rule": {...} }`) would decide over `window_start_ms`..`window_end_ms`. Optional `limit` (default `100`, max `1000`) and `include_passes`. Returns counts for every judged trace plus the listed verdicts. Writes nothing. `404` when `name` names no saved rule. |
 | `GET /v1/rules/{name}` | read | One rule, or `404`. |
 | `PUT /v1/rules/{name}` | admin | Create or replace. A changed definition bumps `version`; re-sending the same definition keeps it. |
 | `DELETE /v1/rules/{name}` | admin | Delete a rule (`404` if missing). Verdicts it already wrote stay as annotations. |
-| `POST /v1/rules/{name}/backfill` | admin | Judge the rule over existing traces (or threads) and write the verdicts. Body (all optional): `window_start_ms`, `window_end_ms`, `cursor`, `max_targets` (default `2000`, max `20000`). Returns `{ judged, violations, passes, written, next_cursor? }`; pass `next_cursor` back as `cursor` with the same window to continue. |
+| `POST /v1/rules/{name}/backfill` | admin | Judge the rule over existing traces (or threads) and write the verdicts (`404` if missing). Body (all optional): `window_start_ms`, `window_end_ms`, `cursor`, `max_targets` (default `2000`, max `20000`; a call never judges more targets than that). Returns `{ judged, violations, passes, written, next_cursor? }`; pass `next_cursor` back as `cursor` with the same window to continue. |
 
 ### Admin, UI, and observability
 
@@ -286,7 +286,7 @@ A rule is stored configuration that reuses the existing query bodies. Fields of 
 | `enabled` | no | Default `true`. A disabled rule is stored but never judged automatically. |
 | `description` | no | Free text (max 1024 bytes). |
 
-Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the definition), `created_at_ms` and `updated_at_ms`.
+Stored rules also carry `version` (1 on create, +1 whenever `PUT` changes the definition), `created_at_ms`, `updated_at_ms`, and `created_feed_ms` (the change-feed position when the rule was first saved; a watcher with no saved position starts there). Rule lookups, pattern checks, dry-runs and backfills run under `--max-concurrent-queries` and `--query-timeout-secs`.
 
 **Verdict annotation.** One per rule and target: `key: "rule:<name>"`, `source: "kura-rule"`, `label: "pass"` or `"violation"`, `score: 0` or `1` (so `score_keys: ["rule:<name>"]` in `POST /v1/aggregate` gives the violation rate), and a `comment` such as `v3 violation: ordering: tool_name=send_email without an earlier tool_name=get_approval within 300000 ms (step 4, span 01J...)`. The violating span is named in the comment, not in `span_id`, so every verdict for a trace has the same identity and a newer one always replaces the older one ([which annotation wins](querying.md#which-annotation-wins)). A trace outside `q` gets no verdict.
 

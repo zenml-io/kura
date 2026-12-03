@@ -1,13 +1,14 @@
 //! Exactness of saved rules: a small independent reference evaluator compared with the real one
 //! on random traces and random rules (absence, ordering with `within_ms`, `any_node`, `sequence`,
-//! tool loops, `q` scoping, both `match_means`), verdicts unchanged by compaction, and
-//! re-evaluation after late spans converging to one final verdict whatever the arrival order.
+//! tool loops, `q` scoping, both `match_means`), thread rules and the `any_child` witness against
+//! the same reference, verdicts unchanged by compaction, and re-evaluation after late spans
+//! converging to one final verdict whatever the arrival order.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::model::{Span, SpanPredicate, TraceId};
+use crate::model::{Span, SpanPredicate, ThreadId, TraceId};
 use crate::rules::{rule_from_spec, MatchMeans, RuleSpec, SavedRule};
 use crate::rules_eval::{RuleDryRunRequest, RuleVerdict, Scope};
 use crate::rules_tests::{fresh, ingest, open, span, spec, tick, T0};
@@ -309,4 +310,47 @@ async fn late_span_reevaluation_converges_for_any_arrival_order() {
     }
     let ids: HashMap<String, usize> = traces.iter().map(|t| (t[0].trace_id.to_ulid_string(), t.len())).collect();
     assert!(finals[0].keys().all(|(_, t)| t.as_ref().is_some_and(|t| ids.contains_key(t))));
+}
+
+#[tokio::test]
+async fn thread_rules_and_any_child_witnesses_match_the_reference() {
+    let mut rng = Rng(0x7e4d);
+    let (store, clock) = fresh();
+    let k = open(&store, &clock, false).await;
+    // 40 random traces spread over 8 conversations.
+    let mut traces: BTreeMap<u128, Vec<Span>> = BTreeMap::new();
+    for t in 1..=40u128 {
+        let th = ThreadId(format!("conv-{}", rng.below(8)));
+        let mut sp = random_trace(&mut rng, t);
+        sp.iter_mut().for_each(|s| s.thread_id = th.clone());
+        traces.insert(t, sp);
+    }
+    ingest(&k, traces.values().flatten().cloned().collect()).await;
+    let all: HashSet<TraceId> = traces.keys().map(|&t| TraceId(t)).collect();
+
+    // Thread rule: a conversation needs at least 3 traces.
+    let mut per_thread: BTreeMap<String, usize> = BTreeMap::new();
+    traces.values().for_each(|sp| *per_thread.entry(sp[0].thread_id.0.clone()).or_default() += 1);
+    let want: BTreeMap<String, String> = per_thread.iter().map(|(th, &n)| (th.clone(), if n >= 3 { "pass" } else { "violation" }.to_string())).collect();
+    let threads = k.threads_of(&k.catalog.pin(), &all).await.unwrap();
+    assert_eq!(threads, per_thread.keys().cloned().collect::<HashSet<_>>(), "threads_of finds every conversation");
+    let rule = rule_from_spec("min3", spec("min3", json!({"threads": {"min_traces": 3}, "match_means": "pass"})), T0).unwrap();
+    let got: BTreeMap<String, String> = k.judge_rule(&rule, Scope::Threads(&threads), true).await.unwrap().into_iter().map(|v| (v.thread_id.unwrap(), v.verdict)).collect();
+    assert_eq!(got, want);
+
+    // `any_child` witness: the first child (a span with a parent) in step order that failed.
+    let rule = rule_from_spec("hidden", spec("hidden", json!({"traces": {"any_child": {"status": "error"}}, "match_means": "violation"})), T0).unwrap();
+    let by_ulid: HashMap<String, u128> = traces.keys().map(|&t| (TraceId(t).to_ulid_string(), t)).collect();
+    let mut named = 0;
+    for v in k.judge_rule(&rule, Scope::Traces(&all), true).await.unwrap() {
+        let st = ref_steps(&traces[&by_ulid[v.trace_id.as_ref().unwrap()]]);
+        let culprit = st.iter().position(|s| s.parent_span_id.is_some() && s.status == "error");
+        assert_eq!(v.is_violation(), culprit.is_some(), "{v:?}");
+        if let Some(i) = culprit {
+            assert_eq!((v.step, v.span_id.clone()), (Some(i), Some(st[i].span_id.to_ulid_string())), "{v:?}");
+            assert!(v.comment.contains(&format!("(step {i}, span {})", st[i].span_id.to_ulid_string())), "{}", v.comment);
+            named += 1;
+        }
+    }
+    assert!(named >= 5, "only {named} violations named a culprit");
 }

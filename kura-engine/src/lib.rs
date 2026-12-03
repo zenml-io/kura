@@ -88,6 +88,8 @@ mod ref_model;
 #[cfg(test)]
 mod rules_diff_tests;
 #[cfg(test)]
+mod rules_regress_tests;
+#[cfg(test)]
 mod rules_tests;
 #[cfg(test)]
 mod step_pattern_engine_tests;

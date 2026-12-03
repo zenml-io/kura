@@ -25,6 +25,9 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         },
         "required": ["match_means"]
     });
+    // `kura_save_rule` needs a name; a dry-run of an unsaved definition does not.
+    let mut named_rule = rule.clone();
+    named_rule["required"] = json!(["name", "match_means"]);
     vec![
         json!({
             "name": "kura_list_rules",
@@ -53,7 +56,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": { "rule": rule, "backfill": { "type": "boolean", "default": false } },
+                "properties": { "rule": named_rule, "backfill": { "type": "boolean", "default": false } },
                 "required": ["rule"]
             }
         }),

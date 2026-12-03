@@ -507,13 +507,13 @@ Because verdicts are annotations, the rest of Kura sees them at once:
 
 - Find violations with `POST /v1/search` and `q: "label.rule:approval-before-email:violation"`.
 - Count them per agent with `POST /v1/aggregate` and `grain: "traces"`, `group_by: ["label.rule:approval-before-email", "agent"]`. `score_keys: ["rule:approval-before-email"]` gives the violation rate.
-- Kura does not send alerts. Poll the search above, or subscribe to `GET /v1/tail?q=...`, and alert from there.
+- Kura does not send alerts, and `GET /v1/tail` streams spans, not annotations, so it never shows a verdict. To alert, poll `POST /v1/search` with `q: "label.rule:approval-before-email:violation"` (or `GET /v1/annotations?key=rule:approval-before-email`) and alert on new results.
 
 Rule fields:
 
 - `match_means: "violation"` means a matching trace breaks the rule. `match_means: "pass"` means a matching trace follows it, so a trace that does not match breaks it. For example, "a trace never contains a failed tool call" is `{"traces": {"no_node": {"status": "error", "span_type": "tool"}}, "match_means": "pass"}`.
 - `q` limits which traces the rule applies to, with the [search grammar](reference.md#search-query-grammar). A rule about refunds can set `q: "prompt:refund"`; traces without a matching span get no verdict at all.
-- `threads` instead of `traces` judges whole conversations (`POST /v1/threads/query` body); the verdict then targets the `thread_id`. A thread is judged again whenever one of its traces settles.
+- `threads` instead of `traces` judges whole conversations (`POST /v1/threads/query` body); the verdict then targets the `thread_id`. A thread is judged again whenever one of its traces settles. A trace whose spans carry several `thread_id`s re-judges every one of those threads; spans with a blank `thread_id` belong to no thread.
 
 Try a rule before saving it. Dry-run judges every trace in a window and writes nothing:
 
@@ -537,9 +537,9 @@ curl -s -X POST http://127.0.0.1:18095/v1/rules/approval-before-email/backfill \
 How verdicts stay correct over time:
 
 - **Late spans.** If spans arrive after a trace was judged, Kura judges it again once it settles. The newer verdict replaces the older one, because both share the annotation identity `(trace, "rule:<name>", "kura-rule")` and [the later commit wins](#which-annotation-wins).
-- **No duplicates.** Kura writes a verdict only when its label or comment changed, and each batch carries an idempotency key made from its content. Judging the same rule version on the same spans twice writes nothing the second time.
-- **Rule changes.** `PUT /v1/rules/{name}` with a changed definition bumps `version`. Traces judged after that get comments starting `v2`; run backfill to re-judge older traces. Re-sending an identical definition keeps the version. `DELETE /v1/rules/{name}` stops judging; verdicts already written stay.
-- **Failover.** Only the writer judges traces, never a `--read-only` replica. It saves its position in the change feed to `rules/STATE` every few seconds, always before the oldest trace it has not finished. A new writer resumes from there, re-judges a few traces, and writes nothing new for the ones whose verdict did not change.
+- **No duplicates.** Kura writes a verdict only when its label or comment changed, and each batch carries an idempotency key made from its content and the id of the verdict it replaces. Judging the same rule version on the same spans twice writes nothing the second time, while a trace that goes `pass`, then `violation`, then `pass` again gets all three verdicts. The watcher and a backfill never write the same verdict twice: they take turns comparing and writing.
+- **Rule changes.** `PUT /v1/rules/{name}` with a changed definition bumps `version`. Traces judged after that get comments starting `v2`; run backfill to re-judge older traces. Re-sending an identical definition keeps the version. A verdict computed with an older version (say, a backfill that was still running when the `PUT` landed) is dropped instead of written, so it never replaces a newer version's verdict. `DELETE /v1/rules/{name}` stops judging; verdicts already written stay.
+- **Failover.** Only the writer judges traces, never a `--read-only` replica. It saves its position in the change feed to `rules/STATE` every few seconds, always before the oldest trace it has not finished. A new writer resumes from there, re-judges a few traces, and writes nothing new for the ones whose verdict did not change. The saved position never moves backwards. If a writer crashes before saving any position, the next one starts from the change-feed position recorded when the oldest rule was created, so traces from that gap are still judged.
 - **Compaction.** The verdict depends only on a trace's live spans, so it is the same before and after compaction and whichever copy of a re-sent span wins.
 
 All routes and fields: [Saved rules](reference.md#saved-rules) and [saved rule reference](reference.md#saved-rule-reference).

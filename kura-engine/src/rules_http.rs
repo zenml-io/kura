@@ -1,5 +1,8 @@
 //! HTTP routes for saved rules (`/v1/rules`). Roles live in `auth::ROUTE_POLICY`: listing,
-//! reading and dry-run need `read`; create, replace, delete and backfill need `admin`.
+//! reading and dry-run need `read`; create, replace, delete and backfill need `admin`. Rule
+//! lookups, pattern checks, dry-runs and backfills run under the query guard
+//! (`--max-concurrent-queries`, `--query-timeout-secs`); naming a rule that does not exist is a
+//! `404` on every route.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -70,15 +73,16 @@ async fn delete(State(state): State<ServerState>, Path(name): Path<String>) -> H
 
 async fn dry_run(State(state): State<ServerState>, body: Bytes) -> HttpResult {
     let req: RuleDryRunRequest = parse(&body, "dry-run request")?;
-    let resp = state.engine.dry_run_rule(&req).await.map_err(map_err)?;
-    Ok(Json(resp).into_response())
+    match state.engine.dry_run_rule_opt(&req).await.map_err(map_err)? {
+        Some(resp) => Ok(Json(resp).into_response()),
+        None => Err(not_found(req.name.as_deref().unwrap_or_default())),
+    }
 }
 
 async fn backfill(State(state): State<ServerState>, Path(name): Path<String>, body: Bytes) -> HttpResult {
     let req: RuleBackfillRequest = parse(&body, "backfill request")?;
-    if state.engine.get_rule(&name).await.map_err(map_err)?.is_none() {
-        return Err(not_found(&name));
+    match state.engine.backfill_rule_opt(&name, &req).await.map_err(map_err)? {
+        Some(resp) => Ok(Json(resp).into_response()),
+        None => Err(not_found(&name)),
     }
-    let resp = state.engine.backfill_rule(&name, &req).await.map_err(map_err)?;
-    Ok(Json(resp).into_response())
 }

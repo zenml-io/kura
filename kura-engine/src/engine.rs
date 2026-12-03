@@ -477,6 +477,8 @@ pub struct Kura {
     shutdown_tx: watch::Sender<bool>,
     shutdown: Arc<AtomicBool>,
     pub(crate) feed: Arc<crate::feed::FeedStamper>,
+    /// Serialises saved-rule verdict compare-and-write (`rules_eval::write_verdicts`).
+    pub(crate) rule_verdict_lock: Mutex<()>,
     pub(crate) cfg: Config,
 }
 
@@ -727,6 +729,7 @@ impl Kura {
             shutdown_tx,
             shutdown,
             feed: Arc::default(),
+            rule_verdict_lock: Mutex::new(()),
             cfg,
         }
     }

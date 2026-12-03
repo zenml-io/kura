@@ -112,7 +112,7 @@ curl -s http://127.0.0.1:18095/mcp \
 Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
 - Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
-- The eleven read tools work with a `read` token.
+- The thirteen read tools (every tool except the four below) work with a `read` token.
 - `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
 - `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` change rules or write verdicts, so they need `admin` too. `kura_list_rules` and `kura_dry_run_rule` only need `read`.
 - On a loopback listener with no tokens configured, everything is allowed without a token.

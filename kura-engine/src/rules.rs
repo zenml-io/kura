@@ -100,6 +100,11 @@ pub struct SavedRule {
     pub enabled: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Change-feed horizon when the rule was first saved. Every row committed after that has a
+    /// larger stamp, so a watcher that starts with no `rules/STATE` (say, after a crash before its
+    /// first checkpoint) reads from the oldest enabled rule's value and skips no trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_feed_ms: Option<i64>,
 }
 
 impl SavedRule {
@@ -187,6 +192,7 @@ pub(crate) fn rule_from_spec(name: &str, spec: RuleSpec, now_ms: i64) -> Result<
         enabled: spec.enabled,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        created_feed_ms: None,
     })
 }
 
@@ -222,6 +228,10 @@ impl Kura {
         }
         let key = self.io.prefixed_key(RULES_KEY);
         for _ in 0..CAS_ATTEMPTS {
+            // A writer fenced out by a newer one must not change rules behind its back.
+            if self.is_fenced_out() {
+                return Err(KuraError::ManifestConflict(format!("this writer was fenced out; {RULES_KEY} is not changed")));
+            }
             let (mut doc, etag) = self.load_rules_doc().await?;
             let out = match f(&mut doc, self.catalog.now_ms())? {
                 Edit::Keep(out) => return Ok(out),
@@ -253,7 +263,8 @@ impl Kura {
     pub async fn create_rule(&self, spec: RuleSpec) -> Result<SavedRule> {
         let name = spec.name.clone().ok_or_else(|| KuraError::InvalidInput("rule `name` is required".into()))?;
         let candidate = rule_from_spec(&name, spec, self.catalog.now_ms())?;
-        self.check_rule_pattern(&candidate).await?;
+        self.run_guarded_query(self.check_rule_pattern(&candidate)).await?;
+        let feed = crate::feed::feed_horizon(&self.catalog.pin());
         self.edit_rules(|doc, now| {
             if doc.rules.iter().any(|r| r.name == name) {
                 return Err(KuraError::ManifestConflict(format!("rule '{name}' already exists; use PUT /v1/rules/{name} to change it")));
@@ -261,7 +272,7 @@ impl Kura {
             if doc.rules.len() >= MAX_RULES {
                 return Err(KuraError::InvalidInput(format!("at most {MAX_RULES} rules can be saved")));
             }
-            let rule = SavedRule { created_at_ms: now, updated_at_ms: now, ..candidate.clone() };
+            let rule = SavedRule { created_at_ms: now, updated_at_ms: now, created_feed_ms: Some(feed), ..candidate.clone() };
             doc.rules.push(rule.clone());
             Ok(Edit::Write(rule))
         })
@@ -274,18 +285,20 @@ impl Kura {
             return Err(KuraError::InvalidInput("body `name` must match the rule name in the path".into()));
         }
         let candidate = rule_from_spec(name, spec, self.catalog.now_ms())?;
-        self.check_rule_pattern(&candidate).await?;
+        self.run_guarded_query(self.check_rule_pattern(&candidate)).await?;
+        let feed = crate::feed::feed_horizon(&self.catalog.pin());
         self.edit_rules(|doc, now| {
             let count = doc.rules.len();
             match doc.rules.iter_mut().find(|r| r.name == name) {
                 Some(old) if old.definition() == candidate.definition() => Ok(Edit::Keep(old.clone())),
                 Some(old) => {
-                    *old = SavedRule { version: old.version + 1, created_at_ms: old.created_at_ms, updated_at_ms: now, ..candidate.clone() };
+                    let (version, created_at_ms, created_feed_ms) = (old.version + 1, old.created_at_ms, old.created_feed_ms.or(Some(feed)));
+                    *old = SavedRule { version, created_at_ms, updated_at_ms: now, created_feed_ms, ..candidate.clone() };
                     Ok(Edit::Write(old.clone()))
                 }
                 None if count >= MAX_RULES => Err(KuraError::InvalidInput(format!("at most {MAX_RULES} rules can be saved"))),
                 None => {
-                    let rule = SavedRule { created_at_ms: now, updated_at_ms: now, ..candidate.clone() };
+                    let rule = SavedRule { created_at_ms: now, updated_at_ms: now, created_feed_ms: Some(feed), ..candidate.clone() };
                     doc.rules.push(rule.clone());
                     Ok(Edit::Write(rule))
                 }

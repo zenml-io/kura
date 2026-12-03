@@ -241,7 +241,8 @@ fn tool_definitions() -> Value {
                         "properties": {
                             "first": pred,
                             "second": pred,
-                            "must_precede": { "type": "boolean", "default": true }
+                            "must_precede": { "type": "boolean", "default": true },
+                            "within_ms": { "type": "integer", "minimum": 0 }
                         },
                         "required": ["first", "second"]
                     },

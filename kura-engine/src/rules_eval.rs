@@ -16,8 +16,18 @@
 //!
 //! **Repeat safety.** A verdict is written only when the effective annotation for that target
 //! and rule differs in label or comment, and every batch carries an idempotency key derived from
-//! its content. The comment is a pure function of the rule version and the trace's live spans,
-//! so judging the same rule version on the same spans twice writes nothing the second time.
+//! its content plus the `id` of each target's current verdict. The comment is a pure function of
+//! the rule version and the trace's live spans, so judging the same rule version on the same spans
+//! twice writes nothing the second time. Including the current verdict's `id` matters for a trace
+//! that goes `pass -> violation -> pass`: the second `pass` has the same content as the first, but
+//! the `violation` in between has a new `id`, so the key differs and the write is not mistaken for
+//! a retry of the first one. A retry before the commit still sees the same `id` and the same key.
+//!
+//! **Concurrent writers.** `write_verdicts` holds `Kura::rule_verdict_lock` from reading the
+//! current verdicts to committing the new ones, so two overlapping evaluations (the watcher and a
+//! backfill) cannot both see a verdict missing and both write it. Under the same lock it re-reads
+//! `rules/CURRENT` and drops verdicts from a rule version that is no longer the saved one, so a
+//! slow `v1` backfill can never replace a `v2` verdict written while it ran.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -30,6 +40,7 @@ use crate::model::{Annotation, AnnotationInput, KuraError, Result, Span, SpanPre
 use crate::paged_search::ExactQuery;
 use crate::rules::{rule_from_spec, MatchMeans, RuleSpec, SavedRule, VERDICT_SOURCE};
 use crate::run::{hash_span_id64, load_routes};
+use crate::rules::RulesDoc;
 use crate::store::RunIo;
 use crate::traj_span::{ordering_outcome, pred_matches, StepAttrs};
 use crate::trajectory::{scan_thread_patterns, scan_trace_patterns};
@@ -253,6 +264,7 @@ fn describe(p: &SpanPredicate) -> String {
 /// The step that explains a verdict, and why. `None` when the pattern has no single culprit.
 fn witness(pattern: &TracePatternQuery, matched: bool, hit: Option<&TracePatternHit>, steps: &[Span]) -> (Option<usize>, String) {
     let first = |p: &SpanPredicate| steps.iter().position(|s| pred_matches(s, p));
+    let first_child = |p: &SpanPredicate| steps.iter().position(|s| s.parent_span_id.is_some() && pred_matches(s, p));
     let within = |o: &crate::model::OrderingRule| o.within_ms.map(|w| format!(" within {w} ms")).unwrap_or_default();
     if matched {
         if let Some(ref o) = pattern.ordering {
@@ -263,6 +275,11 @@ fn witness(pattern: &TracePatternQuery, matched: bool, hit: Option<&TracePattern
         if let Some(last) = hit.and_then(|h| h.step_match.as_ref()).and_then(|m| m.steps.last()) {
             let hash = u64::from_str_radix(&last.span_hash, 16).ok();
             return (steps.iter().position(|s| Some(hash_span_id64(s.span_id)) == hash), "step_pattern matched".into());
+        }
+        if let Some(ref p) = pattern.any_child {
+            // A child is any span with a parent (an orphan counts too), as in `POST /v1/traces/query`.
+            let root = pattern.root.as_ref().map(|r| format!("root {} with ", describe(r))).unwrap_or_default();
+            return (first_child(p), format!("any_child: {root}child {}", describe(p)));
         }
         if let Some(ref p) = pattern.any_node {
             return (first(p), format!("any_node: {} present", describe(p)));
@@ -278,6 +295,11 @@ fn witness(pattern: &TracePatternQuery, matched: bool, hit: Option<&TracePattern
     if let Some(ref p) = pattern.any_node {
         if first(p).is_none() {
             return (None, format!("any_node: no {} span", describe(p)));
+        }
+    }
+    if let Some(ref p) = pattern.any_child {
+        if first_child(p).is_none() {
+            return (None, format!("any_child: no {} child span", describe(p)));
         }
     }
     if let Some(ref o) = pattern.ordering {
@@ -391,11 +413,20 @@ pub struct RuleBackfillResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Stable idempotency key for one verdict batch: identical content gives an identical key.
-fn batch_key(inputs: &[AnnotationInput]) -> String {
+/// Whether `thread_id` can be a verdict's target as it is: `add_annotations` rejects a blank id
+/// or one over 256 bytes and trims spaces (which would point the verdict at another thread). One
+/// bad id must not fail a whole watcher tick again and again, so such threads get no verdict.
+pub(crate) fn valid_thread_target(thread_id: &str) -> bool {
+    !thread_id.is_empty() && thread_id.len() <= 256 && thread_id.trim() == thread_id
+}
+
+/// Stable idempotency key for one verdict batch: each item's content plus the `id` of the verdict
+/// it replaces (`""` when there was none). A retry before the commit gives the same key; the same
+/// content written again after an intervening verdict (`pass -> violation -> pass`) does not.
+fn batch_key(inputs: &[(String, AnnotationInput)]) -> String {
     let mut h = blake3::Hasher::new();
-    for i in inputs {
-        for part in [i.trace_id.as_deref(), i.thread_id.as_deref(), Some(i.key.as_str()), i.label.as_deref(), i.comment.as_deref()] {
+    for (prev_id, i) in inputs {
+        for part in [Some(prev_id.as_str()), i.trace_id.as_deref(), i.thread_id.as_deref(), Some(i.key.as_str()), i.label.as_deref(), i.comment.as_deref()] {
             h.update(part.unwrap_or("").as_bytes());
             h.update(&[0]);
         }
@@ -414,48 +445,64 @@ impl Kura {
         judge(&self.io, &snap, &[], rule, scope, now).await.map(|_| ())
     }
 
-    /// Judge `rule` over `scope` on the current snapshot (no query guard; callers add one).
+    /// Judge `rule` over `scope` on the current snapshot (no query guard).
+    #[cfg(test)]
     pub(crate) async fn judge_rule(&self, rule: &SavedRule, scope: Scope<'_>, explain: bool) -> Result<Vec<RuleVerdict>> {
-        let snap = self.catalog.pin();
-        let anns = crate::catalog::load_all_annotations(&self.io, &snap).await?;
-        let judged = judge(&self.io, &snap, &anns, rule, scope, self.catalog.now_ms()).await?;
-        finish(&self.io, &snap, rule, judged, explain).await
+        self.judge_rule_at(&self.catalog.pin(), self.catalog.now_ms(), rule, scope, explain).await
+    }
+
+    /// Judge `rule` over `scope` on the given snapshot, so a caller that picked its targets from
+    /// that snapshot judges exactly the spans it looked at.
+    pub(crate) async fn judge_rule_at(&self, snap: &Manifest, now_ms: i64, rule: &SavedRule, scope: Scope<'_>, explain: bool) -> Result<Vec<RuleVerdict>> {
+        let anns = crate::catalog::load_all_annotations(&self.io, snap).await?;
+        let judged = judge(&self.io, snap, &anns, rule, scope, now_ms).await?;
+        finish(&self.io, snap, rule, judged, explain).await
     }
 
     /// Write the verdicts whose effective annotation differs; returns how many were written.
+    /// Verdicts from a rule version that is no longer saved, and thread verdicts for an id that
+    /// is not a valid annotation target (`valid_thread_target`), are dropped.
     pub(crate) async fn write_verdicts(&self, items: &[(SavedRule, RuleVerdict)]) -> Result<usize> {
         if items.is_empty() {
             return Ok(0);
         }
+        let _serial = self.rule_verdict_lock.lock().await;
+        // Read after taking the lock: a PUT that lands before this point wins over these verdicts.
+        let (RulesDoc { rules: saved, .. }, _) = self.load_rules_doc().await?;
+        let live: HashMap<&str, (u64, i64)> = saved.iter().map(|r| (r.name.as_str(), (r.version, r.created_at_ms))).collect();
         let snap = self.catalog.pin();
-        let current: HashMap<(Option<String>, Option<String>, String), (Option<String>, Option<String>)> =
-            effective_annotations(&crate::catalog::load_all_annotations(&self.io, &snap).await?)
-                .into_iter()
-                .filter(|a| a.source.eq_ignore_ascii_case(VERDICT_SOURCE) && a.span_id.is_none())
-                .map(|a| ((a.trace_id, a.thread_id, a.key.to_ascii_lowercase()), (a.label, a.comment)))
-                .collect();
-        let inputs: Vec<AnnotationInput> = items
+        type Current = (String, Option<String>, Option<String>);
+        let current: HashMap<(Option<String>, Option<String>, String), Current> = effective_annotations(&crate::catalog::load_all_annotations(&self.io, &snap).await?)
+            .into_iter()
+            .filter(|a| a.source.eq_ignore_ascii_case(VERDICT_SOURCE) && a.span_id.is_none())
+            .map(|a| ((a.trace_id, a.thread_id, a.key.to_ascii_lowercase()), (a.id, a.label, a.comment)))
+            .collect();
+        let inputs: Vec<(String, AnnotationInput)> = items
             .iter()
-            .filter(|(rule, v)| {
-                let id = (v.trace_id.clone(), v.thread_id.clone(), rule.verdict_key().to_ascii_lowercase());
-                current.get(&id) != Some(&(Some(v.verdict.clone()), Some(v.comment.clone())))
-            })
-            .map(|(rule, v)| AnnotationInput {
-                trace_id: v.trace_id.clone(),
-                span_id: None,
-                thread_id: v.thread_id.clone(),
-                key: rule.verdict_key(),
-                score: Some(if v.is_violation() { 1.0 } else { 0.0 }),
-                label: Some(v.verdict.clone()),
-                comment: Some(v.comment.clone()),
-                source: VERDICT_SOURCE.into(),
-                idempotency_key: None,
+            .filter(|(rule, v)| live.get(rule.name.as_str()) == Some(&(rule.version, rule.created_at_ms)) && v.thread_id.as_deref().is_none_or(valid_thread_target))
+            .filter_map(|(rule, v)| {
+                let prev = current.get(&(v.trace_id.clone(), v.thread_id.clone(), rule.verdict_key().to_ascii_lowercase()));
+                if prev.is_some_and(|(_, label, comment)| label.as_deref() == Some(v.verdict.as_str()) && comment.as_deref() == Some(v.comment.as_str())) {
+                    return None;
+                }
+                let input = AnnotationInput {
+                    trace_id: v.trace_id.clone(),
+                    span_id: None,
+                    thread_id: v.thread_id.clone(),
+                    key: rule.verdict_key(),
+                    score: Some(if v.is_violation() { 1.0 } else { 0.0 }),
+                    label: Some(v.verdict.clone()),
+                    comment: Some(v.comment.clone()),
+                    source: VERDICT_SOURCE.into(),
+                    idempotency_key: None,
+                };
+                Some((prev.map(|p| p.0.clone()).unwrap_or_default(), input))
             })
             .collect();
         let mut written = 0;
         for chunk in inputs.chunks(ANNOTATION_BATCH) {
             let key = batch_key(chunk);
-            let batch = chunk.iter().cloned().map(|i| AnnotationInput { idempotency_key: Some(key.clone()), ..i }).collect();
+            let batch = chunk.iter().map(|(_, i)| AnnotationInput { idempotency_key: Some(key.clone()), ..i.clone() }).collect();
             written += self.add_annotations(batch).await?.annotations_added;
         }
         Ok(written)
@@ -463,16 +510,16 @@ impl Kura {
 
     /// Dry-run: what a saved or unsaved rule would decide over a window. Writes nothing.
     pub async fn dry_run_rule(&self, req: &RuleDryRunRequest) -> Result<RuleDryRunResponse> {
-        let rule = match (&req.name, &req.rule) {
-            (Some(name), None) => self.get_rule(name).await?.ok_or_else(|| KuraError::InvalidInput(format!("no saved rule named '{name}'")))?,
-            (None, Some(spec)) => {
-                let name = spec.name.clone().unwrap_or_else(|| "draft".into());
-                let rule = rule_from_spec(&name, spec.clone(), self.catalog.now_ms())?;
-                self.check_rule_pattern(&rule).await?;
-                rule
-            }
-            _ => return Err(KuraError::InvalidInput("dry-run needs exactly one of `name` (a saved rule) or `rule` (an unsaved definition)".into())),
-        };
+        let name = req.name.as_deref().unwrap_or_default();
+        self.dry_run_rule_opt(req).await?.ok_or_else(|| KuraError::InvalidInput(format!("no saved rule named '{name}'")))
+    }
+
+    /// Dry-run, with `None` when `name` names no saved rule (HTTP answers `404`). The rule lookup,
+    /// the pattern check and the scan all run under the query guard.
+    pub(crate) async fn dry_run_rule_opt(&self, req: &RuleDryRunRequest) -> Result<Option<RuleDryRunResponse>> {
+        if req.name.is_some() == req.rule.is_some() {
+            return Err(KuraError::InvalidInput("dry-run needs exactly one of `name` (a saved rule) or `rule` (an unsaved definition)".into()));
+        }
         if let (Some(s), Some(e)) = (req.window_start_ms, req.window_end_ms) {
             if s > e {
                 return Err(KuraError::InvalidInput(format!("window_start_ms ({s}) must be <= window_end_ms ({e})")));
@@ -480,6 +527,19 @@ impl Kura {
         }
         let limit = req.limit.unwrap_or(DEFAULT_DRY_RUN_LIMIT).clamp(1, MAX_DRY_RUN_LIMIT);
         self.run_guarded_query(async {
+            let rule = match (&req.name, &req.rule) {
+                (Some(name), _) => match self.get_rule(name).await? {
+                    Some(rule) => rule,
+                    None => return Ok(None),
+                },
+                (None, Some(spec)) => {
+                    let name = spec.name.clone().unwrap_or_else(|| "draft".into());
+                    let rule = rule_from_spec(&name, spec.clone(), self.catalog.now_ms())?;
+                    self.check_rule_pattern(&rule).await?;
+                    rule
+                }
+                (None, None) => unreachable!("checked above"),
+            };
             let snap = self.catalog.pin();
             let anns = crate::catalog::load_all_annotations(&self.io, &snap).await?;
             let judged = judge(&self.io, &snap, &anns, &rule, Scope::Window(req.window_start_ms, req.window_end_ms), self.catalog.now_ms()).await?;
@@ -490,7 +550,7 @@ impl Kura {
             let truncated = listed.len() > limit;
             listed.truncate(limit);
             let verdicts = finish(&self.io, &snap, &rule, listed, true).await?;
-            Ok(RuleDryRunResponse { rule: rule.name.clone(), version: rule.version, judged: judged_n, violations, passes: judged_n - violations, verdicts, truncated })
+            Ok(Some(RuleDryRunResponse { rule: rule.name.clone(), version: rule.version, judged: judged_n, violations, passes: judged_n - violations, verdicts, truncated }))
         })
         .await
     }
@@ -498,29 +558,39 @@ impl Kura {
     /// Backfill: judge a saved rule over existing traces (or threads) page by page, using the
     /// `POST /v1/traces/query` (`/v1/threads/query`) paging cursors, and write the verdicts.
     pub async fn backfill_rule(&self, name: &str, req: &RuleBackfillRequest) -> Result<RuleBackfillResponse> {
+        self.backfill_rule_opt(name, req).await?.ok_or_else(|| KuraError::InvalidInput(format!("no saved rule named '{name}'")))
+    }
+
+    /// Backfill, with `None` when no rule is saved under `name` (HTTP answers `404`). Judges and
+    /// writes at most `max_targets` targets: every page asks for no more than the budget left.
+    pub(crate) async fn backfill_rule_opt(&self, name: &str, req: &RuleBackfillRequest) -> Result<Option<RuleBackfillResponse>> {
         if self.cfg.read_only {
             return Err(KuraError::ReadOnly("read-only replica cannot write rule verdicts".into()));
         }
-        let rule = self.get_rule(name).await?.ok_or_else(|| KuraError::InvalidInput(format!("no saved rule named '{name}'")))?;
         let budget = req.max_targets.unwrap_or(DEFAULT_BACKFILL_TRACES).clamp(1, MAX_BACKFILL_TRACES);
         self.run_guarded_query(async {
+            let Some(rule) = self.get_rule(name).await? else { return Ok(None) };
             let mut resp = RuleBackfillResponse { rule: rule.name.clone(), version: rule.version, judged: 0, violations: 0, passes: 0, written: 0, next_cursor: None };
             let mut cursor = req.cursor.clone();
-            let page_size = PAGE.min(budget);
             let mut paged = 0usize;
             loop {
+                let page_size = PAGE.min(budget.saturating_sub(paged));
+                // One snapshot per page: the page's targets are judged on the spans that listed them.
+                let snap = self.catalog.pin();
+                let now = self.catalog.now_ms();
+                let anns = crate::catalog::load_all_annotations(&self.io, &snap).await?;
                 let (verdicts, next) = if rule.traces.is_some() {
                     let page = TracePatternQuery { window_start_ms: req.window_start_ms, window_end_ms: req.window_end_ms, limit: page_size, cursor: cursor.clone(), ..Default::default() };
-                    let res = self.query_traces_unguarded(&page).await?;
+                    let res = crate::trajectory::execute_trace_pattern_query(&self.io, &snap, &anns, &page, now).await?;
                     let ids: HashSet<TraceId> = res.hits.iter().map(|h| TraceId::parse(&h.trace_id)).collect::<Result<_>>()?;
                     paged += ids.len();
-                    (self.judge_rule(&rule, Scope::Traces(&ids), true).await?, res.next_cursor)
+                    (self.judge_rule_at(&snap, now, &rule, Scope::Traces(&ids), true).await?, res.next_cursor)
                 } else {
                     let page = ThreadPatternQuery { window_start_ms: req.window_start_ms, window_end_ms: req.window_end_ms, limit: page_size, cursor: cursor.clone(), ..Default::default() };
-                    let res = self.query_threads_unguarded(&page).await?;
+                    let res = crate::trajectory::execute_thread_pattern_query(&self.io, &snap, &anns, &page).await?;
                     let ids: HashSet<String> = res.hits.into_iter().map(|h| h.thread_id).collect();
                     paged += ids.len();
-                    (self.judge_rule(&rule, Scope::Threads(&ids), true).await?, res.next_cursor)
+                    (self.judge_rule_at(&snap, now, &rule, Scope::Threads(&ids), true).await?, res.next_cursor)
                 };
                 resp.judged += verdicts.len();
                 resp.violations += verdicts.iter().filter(|v| v.is_violation()).count();
@@ -533,27 +603,37 @@ impl Kura {
             }
             resp.passes = resp.judged - resp.violations;
             resp.next_cursor = cursor;
-            Ok(resp)
+            Ok(Some(resp))
         })
         .await
     }
 
-    /// Threads of the given traces (each trace's root span thread), for thread rules.
-    pub(crate) async fn threads_of(&self, traces: &HashSet<TraceId>) -> Result<HashSet<String>> {
-        let snap = self.catalog.pin();
-        let scan = scan_trace_patterns(&self.io, &snap, &[], &TracePatternQuery::default(), self.catalog.now_ms(), Some(traces)).await?;
-        Ok(scan.hits.into_iter().map(|h| h.thread_id).filter(|t| !t.is_empty()).collect())
-    }
-
-    async fn query_traces_unguarded(&self, req: &TracePatternQuery) -> Result<crate::model::TracePatternResponse> {
-        let snap = self.catalog.pin();
-        let anns = crate::catalog::load_all_annotations(&self.io, &snap).await?;
-        crate::trajectory::execute_trace_pattern_query(&self.io, &snap, &anns, req, self.catalog.now_ms()).await
-    }
-
-    async fn query_threads_unguarded(&self, req: &ThreadPatternQuery) -> Result<crate::model::ThreadPatternResponse> {
-        let snap = self.catalog.pin();
-        let anns = crate::catalog::load_all_annotations(&self.io, &snap).await?;
-        crate::trajectory::execute_thread_pattern_query(&self.io, &snap, &anns, req).await
+    /// Every distinct `thread_id` among the live spans of `traces` in `snap`, for thread rules. A
+    /// trace can carry spans from more than one thread; all of them are judged. Ids that cannot be
+    /// an annotation target (`valid_thread_target`: blank, padded, too long) are skipped.
+    pub(crate) async fn threads_of(&self, snap: &Manifest, traces: &HashSet<TraceId>) -> Result<HashSet<String>> {
+        let dd = crate::dedup::superseded(&self.io, snap).await?;
+        let mut out = HashSet::new();
+        for run in snap.live_runs.iter().filter(|r| traces.iter().any(|&t| r.may_contain_trace(t))) {
+            let routes = load_routes(&self.io, run).await?;
+            let n_rows = u32::try_from(run.row_count).unwrap_or(u32::MAX);
+            let mut live = roaring::RoaringBitmap::new();
+            for t in traces {
+                if let Ok(i) = routes.traces.binary_search_by_key(t, |(x, _)| *x) {
+                    for &(lo, hi) in &routes.traces[i].1 {
+                        live.insert_range(lo.min(n_rows)..hi.min(n_rows));
+                    }
+                }
+            }
+            if let Some(m) = dd.mask(run) {
+                live -= m;
+            }
+            for (th, lo, hi) in routes.threads.iter().filter(|(th, lo, hi)| lo < hi && valid_thread_target(th)) {
+                if live.range_cardinality(*lo..*hi) > 0 {
+                    out.insert(th.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 }
