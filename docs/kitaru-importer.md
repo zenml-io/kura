@@ -177,8 +177,11 @@ Why only metadata, and why off by default:
 - Kura annotations change after import ("latest wins" by commit order), but a Kitaru session is never updated by a re-import. Imported scores are a snapshot from import time and can go stale, so the user should ask for them knowingly.
 - It costs one extra request per thread and per trace.
 
+The reverse direction, Kitaru evaluation scores written into Kura as annotations, is [kitaru-writeback.md](kitaru-writeback.md). It relies on the `external_id` and `kura.grouping` metadata described in decisions 1 and 2.
+
 ## Known gaps and follow-ups
 
 - `POST /v1/export` with an empty or missing `q` (and no `trace_ids`) returns no traces, although the search grammar says an empty `q` matches all spans. The importer always sends a time window, so it is not affected, but a hand-run export needs a filter such as `start:>=0`.
 - Very large threads are held in memory by `fetch` until the whole selection is read (see decision 4).
+- The other direction (Kitaru scores back to Kura as annotations, Kitaru checks as Kura saved rules) is in [kitaru-writeback.md](kitaru-writeback.md).
 - Phase 2, once Kura is public: turn this script into `plugins/packages/kura-importer/` in the Kitaru repo, following its importer skill.

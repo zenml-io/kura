@@ -194,7 +194,7 @@ Send real gzipped OpenTelemetry traces from Python (`opentelemetry-sdk`):
 uv run examples/otel_agent_demo.py --endpoint http://127.0.0.1:8080/v1/traces
 ```
 
-Move traces into Kitaru as sessions with the importer script [examples/kura_kitaru_importer.py](examples/kura_kitaru_importer.py), from a JSONL export or a filtered live query: see [docs/kitaru-importer.md](docs/kitaru-importer.md).
+Move traces into Kitaru as sessions with the importer script [examples/kura_kitaru_importer.py](examples/kura_kitaru_importer.py), from a JSONL export or a filtered live query: see [docs/kitaru-importer.md](docs/kitaru-importer.md). Send Kitaru's scores back as Kura annotations ([examples/kura_kitaru_writeback.py](examples/kura_kitaru_writeback.py)) and turn Kitaru's tool-order checks into Kura saved rules ([examples/kura_kitaru_rules.py](examples/kura_kitaru_rules.py)): see [docs/kitaru-writeback.md](docs/kitaru-writeback.md).
 
 Run complex text + metadata searches (`POST /v1/search`) or query live runs directly from **DuckDB** with zero ETL:
 

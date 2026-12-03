@@ -434,6 +434,18 @@ wheels = [
 ]
 
 [[package]]
+name = "kitaru-evaluator"
+version = "0.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "kitaru" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8d/6a/1a0b3286a9cee8b8f7390dcc1e149b95ded3089594431f32390238abdb5b/kitaru_evaluator-0.3.1.tar.gz", hash = "sha256:95905075d7c6489746fdbe41247e7f5aca64355446ebd61d705750f90be16f88", size = 20907, upload-time = "2026-11-30T15:01:37.002Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/8a/e4365a6aaa86a703095e39dd5807a5066ccb6faa7f102a6b267354963cb1/kitaru_evaluator-0.3.1-py3-none-any.whl", hash = "sha256:bf01f5d66727d49e7aa960e6e47a14675bc7be38581f035e8c791f87445dbd0f", size = 20671, upload-time = "2026-11-30T15:01:35.878Z" },
+]
+
+[[package]]
 name = "kura-bench"
 version = "0.1.0"
 source = { editable = "." }
@@ -452,6 +464,7 @@ dependencies = [
 [package.optional-dependencies]
 dev = [
     { name = "kitaru" },
+    { name = "kitaru-evaluator" },
     { name = "pytest" },
 ]
 
@@ -463,6 +476,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.4.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "kitaru", marker = "extra == 'dev'", specifier = ">=0.27.0" },
+    { name = "kitaru-evaluator", marker = "extra == 'dev'", specifier = ">=0.3.1" },
     { name = "opentelemetry-proto", specifier = ">=1.28.0" },
     { name = "protobuf", specifier = ">=5.28.0" },
     { name = "psutil", specifier = ">=6.1.0" },
