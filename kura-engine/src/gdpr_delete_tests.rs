@@ -404,19 +404,27 @@ async fn zero_match_delete_preserves_revoked_run_ids_above_cap() {
     assert_eq!(del.spans_deleted, 1);
     assert!(!del.purged_immediately);
 
-    // Pad `revoked_run_ids` to 4,097 entries (with `revoked_id` oldest at index 0), simulating a
-    // bulk delete that exceeded the 4,096 prune cap while a reader pin kept the retired run alive.
+    // Pad `revoked_run_ids` (and matching `retired_runs` entries so pruning cannot drop them as
+    // already-purged) to 4,097 entries with `revoked_id` oldest at index 0, simulating a bulk
+    // delete that exceeded the 4,096 prune cap while a reader pin kept the retired runs alive.
     let path = ObjPath::from(CURRENT_KEY);
     let raw = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
     let mut manifest: crate::catalog::Manifest = serde_json::from_slice(&raw).unwrap();
     assert_eq!(manifest.revoked_run_ids.first().map(String::as_str), Some(revoked_id.as_str()));
+    let retired_template = manifest.retired_runs[0].clone();
     for i in 0..4_096 {
-        manifest.revoked_run_ids.push(format!("01ZZZEXTRA{i:016}"));
+        let extra_id = format!("01ZZZEXTRA{i:016}");
+        manifest.retired_runs.push(crate::catalog::RetiredRunEntry {
+            id: extra_id.clone(),
+            object_key: format!("{PREFIX}/runs/{extra_id}.krun"),
+            ..retired_template.clone()
+        });
+        manifest.revoked_run_ids.push(extra_id);
     }
     let body = serde_json::to_vec(&manifest).unwrap();
     store.inner.put(&path, PutPayload::from_bytes(Bytes::from(body))).await.unwrap();
 
-    // Writer B inherits the retired run and all 4,097 revocations, then runs a zero-match delete.
+    // Writer B inherits the retired runs and all 4,097 revocations, then runs a zero-match delete.
     let b = open(&store, false).await;
     let _pin_b = b.pin_manifest();
     assert!(
@@ -429,9 +437,11 @@ async fn zero_match_delete_preserves_revoked_run_ids_above_cap() {
     assert_eq!(zero.spans_deleted, 0);
     assert!(zero.generation > before_gen);
 
-    // Zero-match fence must NOT prune `revoked_run_ids`: the pinned revoked run stays unreadable.
+    // Zero-match fence must NOT prune `revoked_run_ids`: all 4,097 survive and the pinned run stays unreadable.
+    let after = b.pin_manifest();
+    assert_eq!(after.revoked_run_ids.len(), 4_097);
     assert!(
-        b.pin_manifest().revoked_run_ids.contains(&revoked_id),
+        after.revoked_run_ids.contains(&revoked_id),
         "zero-match fence dropped an active revocation"
     );
     assert!(
