@@ -61,6 +61,7 @@ const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
     ("HEAD", "/v1/runs/{run_file}", 200, [U, F, A, A]),
     ("GET", "/v1/duckdb/view.sql", 200, [U, F, A, A]),
     ("GET", "/v1/traces/{trace_id}", 200, [U, F, A, A]),
+    ("GET", "/v1/traces/{trace_id}/spans/{span_id}/field", 200, [U, F, A, A]),
     ("GET", "/v1/threads/{thread_id}", 200, [U, F, A, A]),
     ("POST", "/v1/spans/filter", 200, [U, F, A, A]),
     ("POST", "/v1/search", 200, [U, F, A, A]),
@@ -174,12 +175,15 @@ pub(crate) fn span_json(trace_id: &str, thread_id: &str, agent: &str) -> Value {
 /// Data the matrix requests point at, so allowed calls return `200` instead of `404`.
 struct Fixture {
     trace_id: String,
+    span_id: String,
     thread_id: &'static str,
 }
 
 async fn seed(addr: SocketAddr) -> Fixture {
-    let fx = Fixture { trace_id: ulid::Ulid::new().to_string(), thread_id: "th-matrix" };
-    let batch = json!({"spans": [span_json(&fx.trace_id, fx.thread_id, "matrixbot")]});
+    let trace_id = ulid::Ulid::new().to_string();
+    let span = span_json(&trace_id, "th-matrix", "matrixbot");
+    let fx = Fixture { span_id: span["span_id"].as_str().unwrap().to_string(), trace_id, thread_id: "th-matrix" };
+    let batch = json!({"spans": [span]});
     let (status, resp) = send(addr, "POST", "/v1/ingest", Some(ADMIN), Some(&batch.to_string()), true).await;
     assert_eq!(status, 200, "seed ingest: {resp}");
     let (status, resp) = send(addr, "POST", "/v1/rules", Some(ADMIN), Some(&matrix_rule(MATRIX_RULE).to_string()), true).await;
@@ -236,7 +240,7 @@ fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
 }
 
 async fn matrix_path(addr: SocketAddr, method: &str, route: &str, fx: &Fixture) -> String {
-    let mut path = route.replace("{trace_id}", &fx.trace_id).replace("{thread_id}", fx.thread_id).replace("{name}", MATRIX_RULE);
+    let mut path = route.replace("{trace_id}", &fx.trace_id).replace("{thread_id}", fx.thread_id).replace("{span_id}", &fx.span_id).replace("{name}", MATRIX_RULE);
     if method == "DELETE" {
         // Each allowed `DELETE` removes its own throwaway rule, so the fixture rule survives.
         let name = fresh_rule_name();
@@ -249,6 +253,7 @@ async fn matrix_path(addr: SocketAddr, method: &str, route: &str, fx: &Fixture) 
     }
     match route {
         "/v1/search/count-by-agent" | "/v1/search/spans" => format!("{path}?q=agent:matrixbot"),
+        "/v1/traces/{trace_id}/spans/{span_id}/field" => format!("{path}?field=attributes_json"),
         _ => path,
     }
 }

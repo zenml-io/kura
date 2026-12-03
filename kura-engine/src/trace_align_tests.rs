@@ -14,6 +14,7 @@ fn step(spec: &str) -> TraceStepSummary {
     let is_llm = name == "llm";
     TraceStepSummary {
         step_index: 0,
+        step: 1,
         span_id: String::new(),
         agent: "agent".into(),
         name: if is_llm { "llm.chat".into() } else { format!("tool.{name}") },

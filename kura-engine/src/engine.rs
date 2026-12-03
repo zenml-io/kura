@@ -5014,11 +5014,11 @@ mod tests {
         .await
         .is_none());
 
-        // tools/list returns all 17 tools (12 core + 5 saved-rule tools)
+        // tools/list returns all 18 tools (13 core + 5 saved-rule tools)
         let list = handle_rpc_value(&engine, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
 
         // tools/call -> kura_annotate -> kura_search with score filter -> kura_get_trace!
         let ann = handle_rpc_value(

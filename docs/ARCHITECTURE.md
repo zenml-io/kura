@@ -38,7 +38,7 @@ GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late
 GET|HEAD /v1/annotations.parquet Cached Zstd Parquet snapshot of effective live annotations with strong ETag + If-Match/Range support for DuckDB's `kura_annotations` view (auth off loopback)
 POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes; auth off loopback)
 GET|POST /v1/rules (+ /{name}, /dry-run, /{name}/backfill)  Saved rules: stored trace/thread pattern queries kept in `rules/CURRENT` (own ETag CAS, never in the manifest); the writer judges every settled trace from the change feed and writes `rule:<name>` pass/violation annotations (progress in `rules/STATE`)
-POST /mcp                       Built-in MCP JSON-RPC 2.0 server (17 tools including `kura_aggregate`, `kura_changes`, `kura_trace_variants` and the saved-rule tools; also available via `--mcp-stdio`)
+POST /mcp                       Built-in MCP JSON-RPC 2.0 server (18 byte-budgeted tools including `kura_aggregate`, `kura_changes`, `kura_trace_variants`, `kura_get_span_field` and the saved-rule tools; also available via `--mcp-stdio`)
 GET  /v1/threads                Recent threads list (sidecar-only, zero Parquet reads; supports ?limit=&agent=&status=)
 GET  /v1/traces/{trace_id}      NDJSON stream of spans (accepts ULID or 32-char OTel hex; ?detail=true for all 22 columns)
 GET  /v1/threads/{thread_id}    NDJSON stream of thread spans ordered (turn_index, start_time_ms, span_id; ?detail=true)

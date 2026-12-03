@@ -27,6 +27,12 @@ mod index;
 mod infix;
 mod local_store;
 pub mod mcp;
+mod mcp_budget;
+mod mcp_diff;
+mod mcp_hints;
+mod mcp_lists;
+mod mcp_schema;
+mod mcp_spans;
 mod metrics;
 mod model;
 mod paged_search;
@@ -42,6 +48,10 @@ mod rules_watch;
 mod run;
 mod search;
 mod sidecar_guard;
+mod span_field;
+mod span_render;
+mod span_wire;
+mod step_order;
 mod step_pattern;
 pub mod server;
 mod store;
@@ -79,6 +89,10 @@ mod fuzz_tests;
 mod gdpr_delete_tests;
 #[cfg(test)]
 mod grace_timer_tests;
+#[cfg(test)]
+mod mcp_budget_tests;
+#[cfg(test)]
+mod mcp_budget_regress_tests;
 #[cfg(test)]
 mod paging_feed_tests;
 #[cfg(test)]

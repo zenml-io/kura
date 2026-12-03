@@ -124,6 +124,10 @@ pub struct MatchedStep {
     pub element: usize,
     /// 0-based position of the span in the trace's step order (all spans, before `among`).
     pub step_index: usize,
+    /// 1-based step number (`step_index + 1`), the same number `kura_get_trace` and
+    /// `POST /v1/traces/diff` give this span (see `step_order.rs`).
+    #[serde(default)]
+    pub step: usize,
     /// 16-hex-digit `span_hash` from the `cols` sidecar (blake3 prefix of the span id).
     pub span_hash: String,
     pub start_time_ms: i64,
@@ -449,6 +453,7 @@ impl CompiledStepPattern {
                 MatchedStep {
                     element,
                     step_index: origin[row],
+                    step: origin[row] + 1,
                     span_hash: format!("{:016x}", span.span_hash(runs)),
                     start_time_ms: span.start_time_ms(runs),
                 }

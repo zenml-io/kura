@@ -114,6 +114,7 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     ("HEAD", "/v1/runs/{run_file}", Access::Read),
     ("GET", "/v1/duckdb/view.sql", Access::Read),
     ("GET", "/v1/traces/{trace_id}", Access::Read),
+    ("GET", "/v1/traces/{trace_id}/spans/{span_id}/field", Access::Read),
     ("GET", "/v1/threads/{thread_id}", Access::Read),
     ("POST", "/v1/spans/filter", Access::Read),
     ("POST", "/v1/search", Access::Read),

@@ -225,13 +225,13 @@ Each hit adds one witness (the steps consumed by `step` elements, in order):
 ```json
 "step_match": {
   "steps": [
-    { "element": 0, "step_index": 2, "span_hash": "9c1f4e0a77b3d215", "start_time_ms": 1767225600200 },
-    { "element": 2, "step_index": 4, "span_hash": "03ab5d91c2e86f40", "start_time_ms": 1767225600400 }
+    { "element": 0, "step_index": 2, "step": 3, "span_hash": "9c1f4e0a77b3d215", "start_time_ms": 1767225600200 },
+    { "element": 2, "step_index": 4, "step": 5, "span_hash": "03ab5d91c2e86f40", "start_time_ms": 1767225600400 }
   ]
 }
 ```
 
-`step_index` is the 0-based position of the span in the trace's step order: spans sorted by `start_time_ms`, then tree depth (a parent before its children), then `span_hash`. See [the step pattern reference](reference.md#step-pattern-reference) for every field, the limits, and the matching guarantees.
+`step_index` is the 0-based position of the span in the trace's step order: spans sorted by `start_time_ms`, then tree depth (a parent before its children), then `span_hash`. `step` is the same position counted from 1: the [step number](reference.md#step-numbers) that `POST /v1/traces/diff` and the MCP `kura_get_trace` tool show for that span, before and after compaction. See [the step pattern reference](reference.md#step-pattern-reference) for every field, the limits, and the matching guarantees.
 
 ### In-flight or stalled traces
 
@@ -299,7 +299,7 @@ Kura matches up the steps of both runs (longest common subsequence over `span_ty
 }
 ```
 
-Read it as: the first three steps are identical, then run B is missing `verify`, and the `submit` step that follows exists in both runs but with a different status. `index_a` / `index_b` index `steps_a` / `steps_b` in the same response. See [the aligned diff reference](reference.md#aligned-trace-diff-reference) for every `kind` and the cost bound on long traces.
+Every entry of `steps_a` and `steps_b` also carries `step`, the span's 1-based [step number](reference.md#step-numbers) (`step_index + 1`); MCP `kura_get_trace` shows the same numbers. Read it as: the first three steps are identical, then run B is missing `verify`, and the `submit` step that follows exists in both runs but with a different status. `index_a` / `index_b` index `steps_a` / `steps_b` in the same response. See [the aligned diff reference](reference.md#aligned-trace-diff-reference) for every `kind` and the cost bound on long traces.
 
 ### Group traces by step order (variants)
 
@@ -375,6 +375,12 @@ Stream all spans in one trace or thread as newline-delimited JSON (NDJSON). Both
 ```bash
 curl -s "http://127.0.0.1:18095/v1/traces/<trace_id>?detail=true"
 curl -s "http://127.0.0.1:18095/v1/threads/thread-pr-review-482?detail=true"
+```
+
+Read one byte range of one long field (for example the part of a 2 MB prompt that an MCP cut notice left out). `offset` counts UTF-8 bytes; follow `next_offset` until it is `null`:
+
+```bash
+curl -s "http://127.0.0.1:18095/v1/traces/<trace_id>/spans/<span_id>/field?field=prompt&offset=4096&length=65536"
 ```
 
 List recent threads without reading Parquet payloads:

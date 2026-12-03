@@ -703,7 +703,12 @@ impl Parser {
     }
 }
 
+/// Parse a search query; errors name the offending token and show a valid form (`mcp_hints.rs`).
 pub(crate) fn parse_query(q: &str, now_ms: i64) -> Result<Expr> {
+    parse_query_inner(q, now_ms).map_err(|e| crate::mcp_hints::search_hint(q, e))
+}
+
+fn parse_query_inner(q: &str, now_ms: i64) -> Result<Expr> {
     if q.len() > MAX_SEARCH_QUERY_BYTES {
         return Err(KuraError::InvalidInput(format!(
             "search query length {} exceeds {MAX_SEARCH_QUERY_BYTES}-byte limit",
@@ -1231,18 +1236,11 @@ fn eval_annotation_predicate(
         }
     }
     if !span_specific.is_empty() {
-        let Some(cols) = cols else {
+        let Some(cols) = cols.filter(|c| c.has_tree_cols) else {
             return Err(KuraError::InvalidInput(
-                "legacy runs require POST /v1/compact before running span-level annotation search"
-                    .into(),
+                "legacy runs require POST /v1/compact before running span-level annotation search".into(),
             ));
         };
-        if !cols.has_tree_cols {
-            return Err(KuraError::InvalidInput(
-                "legacy runs require POST /v1/compact before running span-level annotation search"
-                    .into(),
-            ));
-        }
         for (tid, hashes) in &span_specific {
             if let Ok(pos) = routes.traces.binary_search_by_key(tid, |(t, _)| *t) {
                 for &(lo, hi) in &routes.traces[pos].1 {

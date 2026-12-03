@@ -419,6 +419,17 @@ fn find_score_with_id(list: &[Annotation], key_lower: &str) -> Option<(f64, u64)
         .and_then(|a| a.score.map(|v| (v, hash_str64(&a.id))))
 }
 
+/// Cost in whole pico-USD. Integer sums give the same total in any order, so `sum_cost_usd`
+/// (and a `sort_by: sum_cost_usd` ranking, and offset cursors over it) is identical before and
+/// after compaction reorders the spans.
+fn pico_usd(cost: f64) -> i128 {
+    if cost.is_finite() { (cost * 1e12).round() as i128 } else { 0 }
+}
+
+fn usd(pico: i128) -> f64 {
+    pico as f64 / 1e12
+}
+
 struct GroupAccum {
     count: u64,
     error_count: u64,
@@ -427,7 +438,7 @@ struct GroupAccum {
     rng_state: u64,
     sum_input_tokens: i64,
     sum_output_tokens: i64,
-    sum_cost_usd: f64,
+    sum_cost_pico: i128,
     score_sums: Vec<(f64, u64)>,
     seen_score_anns: Vec<HashSet<u64>>,
 }
@@ -442,7 +453,7 @@ impl GroupAccum {
             rng_state: 0x243f_6a88_85a3_08d3,
             sum_input_tokens: 0,
             sum_output_tokens: 0,
-            sum_cost_usd: 0.0,
+            sum_cost_pico: 0,
             score_sums: vec![(0.0, 0); n_scores],
             seen_score_anns: (0..n_scores).map(|_| HashSet::new()).collect(),
         }
@@ -454,7 +465,7 @@ impl GroupAccum {
         is_error: bool,
         in_tok: i64,
         out_tok: i64,
-        cost: f64,
+        cost_pico: i128,
         scores: &[Option<(f64, u64)>],
     ) {
         self.count += 1;
@@ -475,9 +486,7 @@ impl GroupAccum {
         }
         self.sum_input_tokens = self.sum_input_tokens.saturating_add(in_tok.max(0));
         self.sum_output_tokens = self.sum_output_tokens.saturating_add(out_tok.max(0));
-        if cost.is_finite() {
-            self.sum_cost_usd += cost;
-        }
+        self.sum_cost_pico = self.sum_cost_pico.saturating_add(cost_pico);
         for (i, sc) in scores.iter().enumerate() {
             if let Some((v, ann_hash)) = sc {
                 if v.is_finite() {
@@ -510,7 +519,7 @@ impl GroupAccum {
             avg_duration_ms: (self.sum_duration_ms as f64) / denom,
             sum_tokens,
             avg_tokens: (sum_tokens as f64) / denom,
-            avg_cost_usd: self.sum_cost_usd / denom,
+            avg_cost_usd: usd(self.sum_cost_pico) / denom,
         }
     }
 
@@ -546,7 +555,7 @@ impl GroupAccum {
             sum_output_tokens: self.sum_output_tokens,
             sum_tokens: metrics.sum_tokens,
             avg_tokens: metrics.avg_tokens,
-            sum_cost_usd: self.sum_cost_usd,
+            sum_cost_usd: usd(self.sum_cost_pico),
             avg_cost_usd: metrics.avg_cost_usd,
             avg_scores,
         }
@@ -928,7 +937,7 @@ pub(crate) async fn execute_aggregate_query(
                         is_error_status(status),
                         i64::from(cols.input_tokens[idx]),
                         i64::from(cols.output_tokens[idx]),
-                        cols.cost_usd[idx],
+                        pico_usd(cols.cost_usd[idx]),
                         &score_buf,
                     );
                 }
@@ -1013,7 +1022,7 @@ pub(crate) async fn execute_aggregate_query(
                 has_error: bool,
                 sum_in: i64,
                 sum_out: i64,
-                sum_cost: f64,
+                sum_cost: i128,
             }
             let mut traces: HashMap<TraceId, TraceRollup> = HashMap::new();
 
@@ -1117,7 +1126,7 @@ pub(crate) async fn execute_aggregate_query(
                         has_error: false,
                         sum_in: 0,
                         sum_out: 0,
-                        sum_cost: 0.0,
+                        sum_cost: 0,
                     });
                     if entry.thread_id.is_empty() && !th.is_empty() {
                         entry.thread_id = th.to_string();
@@ -1176,9 +1185,7 @@ pub(crate) async fn execute_aggregate_query(
                     entry.sum_out = entry
                         .sum_out
                         .saturating_add(i64::from(cols.output_tokens[idx]).max(0));
-                    if cols.cost_usd[idx].is_finite() {
-                        entry.sum_cost += cols.cost_usd[idx];
-                    }
+                    entry.sum_cost = entry.sum_cost.saturating_add(pico_usd(cols.cost_usd[idx]));
                 }
             }
 
@@ -1329,7 +1336,7 @@ pub(crate) async fn execute_aggregate_query(
                 has_error: bool,
                 sum_in: i64,
                 sum_out: i64,
-                sum_cost: f64,
+                sum_cost: i128,
                 trace_ids: HashSet<TraceId>,
             }
             let mut threads: HashMap<String, ThreadRollup> = HashMap::new();
@@ -1433,7 +1440,7 @@ pub(crate) async fn execute_aggregate_query(
                             has_error: false,
                             sum_in: 0,
                             sum_out: 0,
-                            sum_cost: 0.0,
+                            sum_cost: 0,
                             trace_ids: HashSet::new(),
                         });
                     if ts < entry.earliest_ts {
@@ -1492,9 +1499,7 @@ pub(crate) async fn execute_aggregate_query(
                     entry.sum_out = entry
                         .sum_out
                         .saturating_add(i64::from(cols.output_tokens[idx]).max(0));
-                    if cols.cost_usd[idx].is_finite() {
-                        entry.sum_cost += cols.cost_usd[idx];
-                    }
+                    entry.sum_cost = entry.sum_cost.saturating_add(pico_usd(cols.cost_usd[idx]));
                 }
             }
 
@@ -1592,25 +1597,29 @@ pub(crate) async fn execute_aggregate_query(
             .error_rate
             .total_cmp(&a.3.error_rate)
             .then_with(|| b.2.count.cmp(&a.2.count))
-            .then_with(|| a.1.cmp(&b.1)),
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0)),
         SortBy::P95DurationMs => b
             .3
             .p95_duration_ms
             .cmp(&a.3.p95_duration_ms)
             .then_with(|| b.2.count.cmp(&a.2.count))
-            .then_with(|| a.1.cmp(&b.1)),
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0)),
         SortBy::SumCostUsd => b
             .2
-            .sum_cost_usd
-            .total_cmp(&a.2.sum_cost_usd)
+            .sum_cost_pico
+            .cmp(&a.2.sum_cost_pico)
             .then_with(|| b.2.count.cmp(&a.2.count))
-            .then_with(|| a.1.cmp(&b.1)),
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0)),
         SortBy::SumTokens => b
             .3
             .sum_tokens
             .cmp(&a.3.sum_tokens)
             .then_with(|| b.2.count.cmp(&a.2.count))
-            .then_with(|| a.1.cmp(&b.1)),
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0)),
     });
     ranked.truncate(limit);
 
