@@ -22,7 +22,9 @@ use crate::metrics::Metrics;
 use crate::s3_mock::{MockS3, PutBehavior, BUCKET};
 use crate::store::RunIo;
 
-const CHECKS: [&str; 4] = ["create-only", "cas-race", "read-after-write", "list-after-write"];
+const CHECKS: [&str; 5] = ["create-only", "cas-race", "read-after-write", "list-after-write", "cleanup"];
+/// The four store behaviours, without the `cleanup` row.
+const STORE_CHECKS: &[&str] = CHECKS.split_at(4).0;
 
 fn passed(report: &CheckReport, id: &str) -> bool {
     report.checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no check {id}")).passed
@@ -31,8 +33,8 @@ fn passed(report: &CheckReport, id: &str) -> bool {
 fn assert_all_pass(report: &CheckReport) {
     assert!(report.passed(), "{}", report.render_table());
     assert_eq!(report.checks.iter().map(|c| c.id).collect::<Vec<_>>(), CHECKS);
-    assert!(report.cleanup.leftover.is_empty(), "{:?}", report.cleanup);
-    assert!(report.cleanup.removed >= 6, "{:?}", report.cleanup);
+    assert!(report.cleanup.ok(), "{:?}", report.cleanup);
+    assert_eq!(report.cleanup.removed, 6, "exactly the probe keys: {:?}", report.cleanup);
     assert!(report.race.winners_per_round.iter().all(|w| *w == 1));
 }
 
@@ -65,6 +67,17 @@ async fn local_data_dir_passes_and_leaves_no_probe_files() {
     assert!(!dir.path().join("kura").exists(), "probe directories left behind");
     let table = report.render_table();
     assert!(table.contains("cas-race") && table.contains("result: PASS"), "{table}");
+}
+
+#[tokio::test]
+async fn local_data_dir_keeps_directories_that_existed_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe_root = dir.path().join("kura/_kura_check_store");
+    std::fs::create_dir_all(&probe_root).unwrap();
+    let report = run(&CheckStoreArgs { data_dir: Some(dir.path().to_path_buf()), ..args(4, 1) }).await.unwrap();
+    assert_all_pass(&report);
+    assert!(probe_root.is_dir(), "pre-existing prefix directories must survive");
+    assert_eq!(std::fs::read_dir(&probe_root).unwrap().count(), 0, "this run's own probe directory is removed");
 }
 
 #[tokio::test]
@@ -105,7 +118,7 @@ async fn locked_http_bucket_fails_every_write_check_without_hanging() {
     let io = mock.run_io(0);
     let report = run_with_io(&io, "mock".into(), "_kura_check_store/L", 4, 1).await;
     assert!(!report.passed());
-    for id in CHECKS {
+    for &id in STORE_CHECKS {
         assert!(!passed(&report, id), "{id} must fail on a locked bucket: {}", report.render_table());
     }
     assert!(report.checks[0].detail.contains("409 Conflict"), "{}", report.checks[0].detail);
@@ -143,6 +156,48 @@ async fn store_whose_list_misses_new_keys_fails_list_after_write_and_is_still_cl
     assert!(passed(&report, "create-only") && passed(&report, "cas-race") && passed(&report, "read-after-write"));
     let left: Vec<_> = store.inner.list(None).collect::<Vec<_>>().await;
     assert!(left.is_empty(), "cleanup must delete the keys it wrote even when LIST hides them: {left:?}");
+}
+
+#[tokio::test]
+async fn store_that_ignores_if_match_but_409s_concurrent_writers_fails_the_race() {
+    // Every racing loser gets 409 until it gives up (the winner holds the key longer than Kura's
+    // whole 409 backoff), so each round has exactly one winner; only the stale-ETag PUT after the
+    // round shows that the store never compares `If-Match`.
+    let mock = MockS3::start(PutBehavior::IgnoreIfMatchConflictWhileBusy { hold_ms: 500 }).await;
+    let report = run_with_io(&mock.run_io(0), "mock".into(), "_kura_check_store/I", 4, 1).await;
+    assert_eq!(report.race.winners_per_round, [1], "{}", report.render_table());
+    assert!(!passed(&report, "cas-race"), "{}", report.render_table());
+    assert!(report.checks[1].detail.contains("stale pre-round ETag was STORED"), "{}", report.checks[1].detail);
+    assert_eq!(report.race.stale_etag_refused, 0);
+    assert!(!report.passed());
+}
+
+#[tokio::test]
+async fn bucket_that_denies_delete_fails_cleanup_and_the_whole_run() {
+    let mock = MockS3::start(PutBehavior::Compliant).await;
+    mock.deny_deletes();
+    let report = run(&CheckStoreArgs { s3_endpoint: format!("http://{}", mock.addr), ..args(4, 1) }).await.unwrap();
+    for &id in STORE_CHECKS {
+        assert!(passed(&report, id), "{id}: {}", report.render_table());
+    }
+    assert!(!passed(&report, "cleanup") && !report.passed(), "{}", report.render_table());
+    assert_eq!((report.cleanup.removed, report.cleanup.errors.len(), report.cleanup.leftover.len()), (0, 6, 6), "{:?}", report.cleanup);
+    let table = report.render_table();
+    assert!(table.contains("s3:DeleteObject") && table.contains("result: FAIL"), "{table}");
+}
+
+#[tokio::test]
+async fn password_in_the_endpoint_url_never_reaches_any_output() {
+    const PW: &str = "Sup3rS3cretPw";
+    let err = run(&CheckStoreArgs { s3_endpoint: format!("http://kurauser:{PW}@127.0.0.1:1"), ..args(2, 1) }).await.unwrap_err();
+    assert!(!err.contains(PW) && err.contains("list"), "{err}");
+    // A store whose every PUT and DELETE fails puts request errors (with URLs) into the report.
+    let mock = MockS3::start(PutBehavior::FixedStatus(500)).await;
+    mock.deny_deletes();
+    let report = run(&CheckStoreArgs { s3_endpoint: format!("http://kurauser:{PW}@{}", mock.addr), ..args(2, 1) }).await.unwrap();
+    let (table, json) = (report.render_table(), serde_json::to_string(&report).unwrap());
+    assert!(!report.passed() && table.contains("***@"), "{table}");
+    assert!(!table.contains(PW) && !json.contains(PW), "{table}\n{json}");
 }
 
 #[test]

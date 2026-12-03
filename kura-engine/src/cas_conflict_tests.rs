@@ -88,6 +88,18 @@ async fn http_create_409_is_not_mistaken_for_already_exists() {
 }
 
 #[tokio::test]
+async fn http_create_412_whose_body_quotes_409_is_still_precondition_failed() {
+    // A 412 on `If-None-Match: *` whose error body happens to contain the 409 status text must not
+    // be read as "conflict, retry": the run already exists, and retrying would only waste requests.
+    let body = "Server returned non-2xx status code: 409 Conflict: quoted by a proxy";
+    let mock = MockS3::start(PutBehavior::FixedStatusWithMessage(412, body)).await;
+    let io = mock.run_io(0);
+    let key = io.prefixed_key("runs/01ARZ3NDEKTSV4RRFFQ69G5FAV.krun");
+    assert_eq!(io.put_if_absent(&key, Bytes::from_static(b"r")).await.unwrap(), CasOutcome::PreconditionFailed);
+    assert_eq!(mock.put_statuses(), [(412, 1)].into_iter().collect(), "one request, not retried as a 409");
+}
+
+#[tokio::test]
 async fn object_store_retries_if_match_409_itself_before_reporting_conflict() {
     let mock = MockS3::start(PutBehavior::FixedStatus(409)).await;
     let io = mock.run_io(2);

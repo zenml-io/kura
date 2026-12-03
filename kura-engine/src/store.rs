@@ -609,16 +609,19 @@ fn settle(key: &str, outcome: PutOutcome) -> Result<CasOutcome> {
     }
 }
 
-/// True when `err` (or an error it wraps) is an HTTP `409 Conflict` answer. object_store 0.12.5
-/// formats that status as `... status code: 409 Conflict: <body>` (`client::retry::RequestError`,
-/// whose type is not public); `cas_conflict_tests` pin this against a real HTTP server.
+/// True when `err` is an HTTP `409 Conflict` answer. object_store 0.12.5 wraps the answer to
+/// `If-None-Match: *` as `AlreadyExists` for 409 (directly around the `RetryError`) AND for
+/// 412/304 (around an inner `Precondition` / `NotModified`), so an inner `Precondition` or
+/// `NotModified` anywhere in the chain means "not a 409". Otherwise the status is only in the
+/// text of the private `client::retry::RequestError`, which starts with
+/// `Server returned non-2xx status code: 409 Conflict:`; we match that prefix on each error in
+/// the chain on its own, never a substring, so a response BODY that quotes the phrase cannot
+/// turn a 412 into a 409. `cas_conflict_tests` pin both against a real HTTP server.
 pub(crate) fn is_http_conflict(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cur = Some(err);
-    while let Some(e) = cur {
-        if e.to_string().contains("status code: 409 Conflict") {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
+    const PREFIX: &str = "Server returned non-2xx status code: 409 Conflict:";
+    let chain = || std::iter::successors(Some(err), |e| e.source());
+    let precondition = |e: &(dyn std::error::Error + 'static)| {
+        matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. }))
+    };
+    !chain().skip(1).any(precondition) && chain().any(|e| e.to_string().starts_with(PREFIX))
 }

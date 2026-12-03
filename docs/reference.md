@@ -16,7 +16,7 @@ Run `kura --help` to inspect the installed binary's options.
 | `--s3-access-key <KEY>` | `KURA_S3_ACCESS_KEY` | `kuraadmin` | S3 access key ID. |
 | `--s3-secret-key <SECRET>` | `KURA_S3_SECRET_KEY` | `kurabenchpassword` | S3 secret access key. |
 | `--s3-prefix <PREFIX>` | `KURA_S3_PREFIX` | `kura` | Key prefix inside the bucket (`<prefix>/CURRENT`, `<prefix>/runs/`, `<prefix>/annotations/`). |
-| `--s3-max-retries <N>` | — | `2` | S3 retry attempts on transient errors (object_store also retries `409 Conflict` on `If-Match` this many times; Kura then retries a `409` up to 4 more times itself). |
+| `--s3-max-retries <N>` | — | `2` | S3 retry attempts on transient errors. object_store also retries `409 Conflict` on `If-Match` this many times, inside each of Kura's 4 attempts (3 Kura retries), so a persistent `409` costs `4 * (1 + N)` requests: 12 at the default, failing after roughly 1.5 to 2.7 s. See [storage answers](operations.md#how-kura-handles-each-storage-answer). |
 | `--cache-mb <MB>` | — | `512` | In-memory byte-range and sidecar cache budget in MiB. |
 | `--disk-cache-dir <PATH>` | `KURA_DISK_CACHE_DIR` | unset | Optional NVMe persistent cache directory (S3 mode only). |
 | `--disk-cache-mb <MB>` | — | `2048` | Maximum NVMe cache size in MiB. |
@@ -47,16 +47,16 @@ Run `kura --help` to inspect the installed binary's options.
 
 ### `kura check-store`
 
-`kura check-store` checks an object store (or a `--data-dir`) for what Kura's `CURRENT` protocol needs, then exits: `0` if every check passes, `1` if any fails, `2` if it could not run. Without a subcommand `kura` runs the server as above. See [Verify your object store](operations.md#verify-your-object-store-kura-check-store).
+`kura check-store` checks an object store (or a `--data-dir`) for what Kura's `CURRENT` protocol needs, then exits: `0` if every check passes (including `cleanup`, which needs `DeleteObject`), `1` if any fails, `2` if it could not run or a server flag was typed before `check-store`. Without a subcommand `kura` runs the server as above. See [Verify your object store](operations.md#verify-your-object-store-kura-check-store).
 
 | Flag | Environment variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--s3-endpoint`, `--s3-bucket`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `KURA_S3_*` | as for the server | The bucket and prefix to check. Probe objects go under `<prefix>/_kura_check_store/<ulid>/` and are deleted afterwards. |
+| `--s3-endpoint`, `--s3-bucket`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `KURA_S3_*` | as for the server | The bucket and prefix to check. Probe objects go under `<prefix>/_kura_check_store/<ulid>/`; exactly those keys are deleted afterwards. A `user:password@` in the endpoint is printed as `***@`. |
 | `--s3-max-retries <N>` | — | `0` | Retries object_store makes on its own (5xx, timeouts, `409` on `If-Match`) before Kura's own `409` retries; `0` shows every raw `409`. |
 | `--data-dir <PATH>` | `KURA_DATA_DIR` | unset | Check a local data directory instead (takes its writer lock). |
 | `--concurrency <N>` | — | `16` | Concurrent `If-Match` writers per race round (`2..=256`). |
 | `--rounds <N>` | — | `5` | Race rounds (`1..=100`). |
-| `--json` | — | `false` | Print the report as JSON (`checks`, `race` counts of `412` / `409` answers, `cleanup`). |
+| `--json` | — | `false` | Print the report as JSON (`checks`, `race` counts of `412` / `409` answers and stale-ETag refusals, `cleanup` with `removed`, `leftover` and `errors`). |
 
 ## HTTP endpoints
 

@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kura_engine::auth::AuthConfig;
 use kura_engine::{Config, Kura, PromotedAttrs, RuleWatcher, RuleWatcherConfig, S3Config};
 use tracing_subscriber::EnvFilter;
@@ -22,7 +24,7 @@ struct Cli {
     s3_region: String,
     #[arg(long, env = "KURA_S3_ACCESS_KEY", default_value = "kuraadmin")]
     s3_access_key: String,
-    #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword")]
+    #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword", hide_env_values = true)]
     s3_secret_key: String,
     #[arg(long, env = "KURA_S3_PREFIX", default_value = "kura")]
     s3_prefix: String,
@@ -112,6 +114,32 @@ enum Command {
     CheckStore(kura_engine::check_store::CheckStoreArgs),
 }
 
+/// Parse the command line. A server flag typed BEFORE a subcommand (`kura --data-dir /x
+/// check-store`) is a usage error (exit 2): the subcommand has its own flags, so the server flag
+/// would be silently dropped and `check-store` would probe the default endpoint instead. Only
+/// flags typed on the command line count; `KURA_*` environment variables set for the server stay
+/// allowed (which is why this is not clap's `args_conflicts_with_subcommands`).
+fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut cmd = Cli::command();
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    if let Some(sub) = matches.subcommand_name() {
+        let typed: Vec<String> = cmd
+            .get_arguments()
+            .filter(|a| matches.value_source(a.get_id().as_str()) == Some(ValueSource::CommandLine))
+            .map(|a| format!("--{}", a.get_long().unwrap_or(a.get_id().as_str())))
+            .collect();
+        if !typed.is_empty() {
+            let msg = format!("{} must come after `{sub}`, not before it (e.g. `kura {sub} {}`)", typed.join(", "), typed[0]);
+            return Err(cmd.error(ErrorKind::ArgumentConflict, msg));
+        }
+    }
+    Cli::from_arg_matches(&matches)
+}
+
 /// `kura check-store`: print the report and exit 0 (all pass), 1 (a check failed) or 2 (could not run).
 async fn check_store(args: kura_engine::check_store::CheckStoreArgs) -> ! {
     match kura_engine::check_store::run(&args).await {
@@ -142,7 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     if let Some(Command::CheckStore(args)) = cli.command {
         check_store(args).await;
     }
@@ -225,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use clap::CommandFactory;
 
-    use super::Cli;
+    use super::{parse_cli, Cli, Command};
 
     /// Server flags keep working without a subcommand; `check-store` takes its own flags.
     #[test]
@@ -244,9 +272,31 @@ mod tests {
     #[test]
     fn token_flags_hide_env_values_in_help() {
         let cmd = Cli::command();
-        for id in ["admin_token", "read_token", "ingest_token"] {
+        for id in ["admin_token", "read_token", "ingest_token", "s3_secret_key"] {
             let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
             assert!(arg.is_hide_env_values_set(), "--{id} must set hide_env_values");
         }
+    }
+
+    /// A server flag before `check-store` would be dropped and the default endpoint probed
+    /// instead, so it is refused; the same flag after the subcommand, or set through `KURA_*`
+    /// environment variables, works.
+    #[test]
+    fn server_flags_before_a_subcommand_are_refused_but_env_vars_are_not() {
+        for argv in [&["kura", "--s3-bucket", "b", "check-store"][..], &["kura", "--data-dir", "/tmp/x", "check-store"]] {
+            let err = parse_cli(argv).unwrap_err();
+            assert_eq!((err.kind(), err.exit_code()), (clap::error::ErrorKind::ArgumentConflict, 2), "{argv:?}");
+            assert!(err.to_string().contains("must come after `check-store`"), "{err}");
+        }
+        let cli = parse_cli(["kura", "check-store", "--data-dir", "/tmp/x"]).unwrap();
+        let Some(Command::CheckStore(args)) = cli.command else { panic!("subcommand") };
+        assert_eq!(args.data_dir.as_deref(), Some(std::path::Path::new("/tmp/x")));
+        // The only test in this binary that touches the environment; the others pass every
+        // KURA_S3_BUCKET-backed flag they assert on explicitly.
+        unsafe { std::env::set_var("KURA_S3_BUCKET", "b") };
+        let cli = parse_cli(["kura", "check-store"]);
+        unsafe { std::env::remove_var("KURA_S3_BUCKET") };
+        let Some(Command::CheckStore(args)) = cli.unwrap().command else { panic!("subcommand") };
+        assert_eq!(args.s3_bucket, "b");
     }
 }

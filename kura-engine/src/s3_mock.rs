@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,8 +27,13 @@ pub(crate) enum PutBehavior {
     /// Like AWS S3 under concurrent conditional writes on one key: while one conditional PUT is
     /// being applied (it holds the key for `hold_ms`), every other one gets `409 Conflict`.
     ConflictWhileBusy { hold_ms: u64 },
+    /// A broken store: `ConflictWhileBusy`, but `If-Match` is never compared, so any request that
+    /// finds the key idle is stored, whatever ETag it names.
+    IgnoreIfMatchConflictWhileBusy { hold_ms: u64 },
     /// Every conditional PUT gets this status (409 for a locked bucket, 412, 500, ...).
     FixedStatus(u16),
+    /// Every conditional PUT gets this status with this text as the S3 error `<Message>`.
+    FixedStatusWithMessage(u16, &'static str),
 }
 
 struct Obj {
@@ -42,6 +47,7 @@ pub(crate) struct MockS3 {
     next_etag: AtomicU64,
     behavior: Mutex<PutBehavior>,
     put_statuses: Mutex<BTreeMap<u16, u32>>,
+    deny_delete: AtomicBool,
     pub(crate) addr: SocketAddr,
 }
 
@@ -55,6 +61,7 @@ impl MockS3 {
             next_etag: AtomicU64::new(1),
             behavior: Mutex::new(behavior),
             put_statuses: Mutex::new(BTreeMap::new()),
+            deny_delete: AtomicBool::new(false),
             addr: listener.local_addr().unwrap(),
         });
         let app = axum::Router::new().fallback(handle).with_state(mock.clone());
@@ -64,6 +71,11 @@ impl MockS3 {
 
     pub(crate) fn set_behavior(&self, behavior: PutBehavior) {
         *self.behavior.lock().unwrap() = behavior;
+    }
+
+    /// Answer every DELETE with `403 AccessDenied` (a key without `s3:DeleteObject`).
+    pub(crate) fn deny_deletes(&self) {
+        self.deny_delete.store(true, Ordering::SeqCst);
     }
 
     /// How many conditional PUTs got each HTTP status so far.
@@ -102,7 +114,11 @@ impl MockS3 {
         if conditional {
             match behavior {
                 PutBehavior::FixedStatus(code) => return self.refuse(code),
-                PutBehavior::ConflictWhileBusy { hold_ms } => {
+                PutBehavior::FixedStatusWithMessage(code, message) => {
+                    self.count(code);
+                    return error_response_with(code, "PreconditionFailed", message);
+                }
+                PutBehavior::ConflictWhileBusy { hold_ms } | PutBehavior::IgnoreIfMatchConflictWhileBusy { hold_ms } => {
                     if !self.busy.lock().unwrap().insert(key.clone()) {
                         return self.refuse(409);
                     }
@@ -114,6 +130,7 @@ impl MockS3 {
         let res = {
             let mut objects = self.objects.lock().unwrap();
             let current = objects.get(&key).map(|o| o.etag.clone());
+            let if_match = if_match.filter(|_| !matches!(behavior, PutBehavior::IgnoreIfMatchConflictWhileBusy { .. }));
             let refused = match (&if_match, &if_none_match, &current) {
                 (_, Some(_), Some(_)) => Some(412),
                 (Some(_), _, None) => Some(404),
@@ -129,7 +146,7 @@ impl MockS3 {
                 }
             }
         };
-        if matches!(behavior, PutBehavior::ConflictWhileBusy { .. }) && conditional {
+        if matches!(behavior, PutBehavior::ConflictWhileBusy { .. } | PutBehavior::IgnoreIfMatchConflictWhileBusy { .. }) && conditional {
             self.busy.lock().unwrap().remove(&key);
         }
         match res {
@@ -192,6 +209,7 @@ async fn handle(State(mock): State<Arc<MockS3>>, method: Method, uri: Uri, heade
         Method::GET => mock.get(&key, false),
         Method::HEAD => mock.get(&key, true),
         Method::PUT => mock.put(key, &headers, body).await,
+        Method::DELETE if mock.deny_delete.load(Ordering::SeqCst) => error_response(403, "AccessDenied"),
         Method::DELETE => {
             mock.objects.lock().unwrap().remove(&key);
             Response::builder().status(204).body(Body::empty()).unwrap()
@@ -201,7 +219,11 @@ async fn handle(State(mock): State<Arc<MockS3>>, method: Method, uri: Uri, heade
 }
 
 fn error_response(code: u16, s3_code: &str) -> Response {
-    let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{s3_code}</Code><Message>mock</Message></Error>");
+    error_response_with(code, s3_code, "mock")
+}
+
+fn error_response_with(code: u16, s3_code: &str, message: &str) -> Response {
+    let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{s3_code}</Code><Message>{message}</Message></Error>");
     Response::builder()
         .status(StatusCode::from_u16(code).unwrap())
         .header("Content-Type", "application/xml")

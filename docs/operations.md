@@ -47,7 +47,7 @@ kura \
 
 ### Verify your object store (`kura check-store`)
 
-`kura check-store` probes a bucket (or a `--data-dir`) for the four behaviours Kura's `CURRENT` protocol depends on. It takes the same `--s3-*` flags and `KURA_S3_*` environment variables as the server, writes only under `<prefix>/_kura_check_store/<ulid>/`, and deletes every probe object afterwards, pass or fail. It exits `0` only if every check passes, `1` if any check fails, and `2` if it could not run at all (a first LIST under the probe prefix fails: bad credentials or an unreachable endpoint; or a `--data-dir` locked by a running writer). In `--data-dir` mode it leaves only the `.kura.lock` file and `.tmp/` directory every Kura writer creates.
+`kura check-store` probes a bucket (or a `--data-dir`) for the four behaviours Kura's `CURRENT` protocol depends on. It takes the same `--s3-*` flags and `KURA_S3_*` environment variables as the server; the flags go after `check-store` (`kura --s3-bucket b check-store` is refused with exit `2`, because the flag would otherwise be dropped and the default endpoint probed). It writes only six fixed keys under `<prefix>/_kura_check_store/<ulid>/` and afterwards deletes exactly those keys, pass or fail; it never deletes anything a LIST returns. A fifth row, `cleanup`, fails if any probe key could not be deleted or is still there afterwards (for example a key without `s3:DeleteObject`): Kura itself must delete objects for orphan GC, compaction reclaim and GDPR purge. It exits `0` only if every row passes, `1` if any row fails, and `2` if it could not run at all (a first LIST under the probe prefix fails: bad credentials or an unreachable endpoint; or a `--data-dir` locked by a running writer). In `--data-dir` mode it removes only the directories it created; it leaves the `.kura.lock` file and `.tmp/` directory every Kura writer creates. Credentials written into `--s3-endpoint` (`https://user:password@host`) are replaced by `***` in the report and in error messages.
 
 ```bash
 # Against the bucket you plan to deploy on (same env vars as the server):
@@ -70,18 +70,19 @@ probe prefix: kura/_kura_check_store/01M8YZEB0VWGWSZVBXWKT9EESZ
 
 check              result detail
 create-only        PASS   second create refused with 412; first payload intact
-cas-race           PASS   5 rounds x 16 writers; winners per round [1, 1, 1, 1, 1]; losers: 75 x 412, 0 gave up after 409; 0 x 409 retried
+cas-race           PASS   5 rounds x 16 writers; winners per round [1, 1, 1, 1, 1]; losers: 75 x 412, 0 gave up after 409; 0 x 409 retried; stale-ETag PUT refused with 412 in 5/5 rounds
 read-after-write   PASS   GET and HEAD after create and after update return the new bytes and ETag
 list-after-write   PASS   each of 3 new keys was listed straight after its write
+cleanup            PASS   deleted the 6 probe keys; HEAD and LIST confirm none is left
 
-cleanup: removed 6 probe object(s)
 result: PASS
 ```
 
 | Check | What it does | What breaks in Kura if it fails |
 | :--- | :--- | :--- |
 | `create-only` | Creates a key with `If-None-Match: *`, then tries again with different bytes. The second write must be refused and the first bytes must survive. | Two writers could both create `CURRENT`, or an upload could overwrite an immutable run. |
-| `cas-race` | Each round, `--concurrency` writers (default 16) send `If-Match` PUTs with the same ETag at the same moment, for `--rounds` rounds (default 5). Exactly one may win per round, and the stored bytes and ETag must be the winner's. Losers must get `412 Precondition Failed`, or `409 Conflict` that Kura retries (the report counts both). | Two writers both believe their `CURRENT` update won: split brain, lost writes. |
+| `cas-race` | Each round, `--concurrency` writers (default 16) send `If-Match` PUTs with the same ETag at the same moment, for `--rounds` rounds (default 5). Exactly one may win per round, and the stored bytes and ETag must be the winner's. Losers must get `412 Precondition Failed`, or `409 Conflict` that Kura retries (the report counts both). After each round, with no writer in flight, one more PUT names the ETag from before the round; it must get `412` and leave the winner's bytes alone. Without this step, a store that never compares `If-Match` but answers every concurrent writer with `409` would show one winner per round and pass. | Two writers both believe their `CURRENT` update won: split brain, lost writes. A writer holding an old ETag (one that was fenced out) could overwrite `CURRENT`. |
+| `cleanup` | Deletes the six probe keys by name, then checks with a HEAD per key and a LIST of the probe prefix that none is left. | Orphan GC, compaction and GDPR purge cannot delete objects: storage grows, and erased data stays in the bucket. |
 | `read-after-write` | GET and HEAD straight after a create and after a conditional update must return the new bytes and ETag. | After a failed or ambiguous `CURRENT` write, Kura reads `CURRENT` to find out what happened; a stale read leads it to the wrong conclusion. |
 | `list-after-write` | LIST straight after each of three creates must show the new key. | Orphan garbage collection lists `runs/` and `annotations/`; a store that hides new keys makes its view of what exists wrong. |
 
@@ -93,7 +94,7 @@ Kura sends every write to `CURRENT` as a conditional `PUT` and reacts to the sto
 
 - **Stored:** the change is committed.
 - **`412 Precondition Failed`:** someone changed `CURRENT` first. Kura reads `CURRENT`, checks the owner's fence nonce first, and then adopts its own earlier commit, retries on top of its own newer state, or stops because another writer took over.
-- **`409 Conflict`** (reported for S3 while another conditional write on the same key is in flight, and for a locked R2 bucket): the store refused the request without writing it. object_store's S3 client first retries a `409` on `If-Match` itself (`--s3-max-retries` times). Then Kura re-sends the same request up to 4 times with a short random backoff (20, 40, 80 ms plus jitter). If it still gets `409`, the call fails with a storage error after under a second; it never hangs and never treats the write as done. `kura_s3_put_conflicts_total` counts these answers.
+- **`409 Conflict`** (reported for S3 while another conditional write on the same key is in flight, and for a locked R2 bucket): the store refused the request without writing it. The two retry loops multiply. Kura sends each write up to `CONFLICT_ATTEMPTS` = 4 times (3 Kura retries), sleeping 20, 40 and 80 ms plus up to the same again of random jitter in between. On `If-Match`, each of those attempts is itself up to `1 + --s3-max-retries` requests, because object_store's S3 client retries a `409` on its own first (sleeping 100 ms, then 100 to 200 ms). At the default `--s3-max-retries 2` a write to a locked bucket makes `4 * (1 + 2) = 12` requests and sleeps 0.94 to 1.48 s in total, so it fails after roughly 1.5 to 2.7 s depending on request latency. On `If-None-Match: *` object_store does not retry a `409`, so it is 4 requests and under 0.3 s of sleep. Either way the call then fails with a storage error; it never hangs and never treats the write as done. `kura_s3_put_conflicts_total` counts the `409`s Kura's own loop sees, one per attempt, after object_store's internal retries: one count on `If-Match` can stand for `1 + --s3-max-retries` `409`s on the wire. One of object_store's earlier internal retries may have got an ambiguous `5xx` or timeout before the final `409`, so a write that ends in `409` on every attempt may still have landed; Kura therefore treats it like a timeout and reads `CURRENT` to find out (next item).
 - **Timeout, lost response, `5xx`, auth error:** the write may or may not have landed. Kura reads `CURRENT` to find out; if it cannot tell, the call fails as "uncertain" and the uploaded data is kept so a retry with the same `batch_id` is safe.
 
 ### Object store compatibility
@@ -102,10 +103,10 @@ Only stores marked **Verified** have passed Kura's tests. Everything else may wo
 
 | Store | Status | What was tested |
 | :--- | :--- | :--- |
-| Local disk (`--data-dir`, `LocalCasStore`) | **Verified** (2026-12-03, Kura `main` + issue #22 branch) | `kura check-store --data-dir` passes; the crash-after-every-write suite, seeded fault simulation and TLA+ conform traces all run on this backend. |
+| Local disk (`--data-dir`, `LocalCasStore`) | **Verified** (2026-12-03, Kura `main` + issue #22 branch) | `kura check-store --data-dir` passes, and the crash-after-every-write suite runs on this backend (and on `InMemory`). The seeded fault simulation (DST) and the TLA+ conform traces run on `object_store`'s `InMemory` store behind `FaultyCasStore`, not on this backend. |
 | VersityGW (local S3 gateway, `deploy/docker-compose.bench.yml`) | **Verified** for Kura's benchmark and fault suite (image `versity/versitygw:latest`, unpinned) | All S3 benchmark, OTLP, stress and fault-injection runs in this repo use it. `kura check-store` has not yet been recorded against a pinned version. |
 | AWS S3 | Unverified | Reported to support `If-Match` / `If-None-Match` and to answer racing conditional writes with `409` (from vendor documentation summaries, not yet confirmed); Kura retries `409`. Not yet run against the real service. |
-| Cloudflare R2 | Unverified | Reported to support conditional writes and to answer `409` for a locked bucket (not yet confirmed); Kura retries `409` and then reports a storage error. Not yet run against the real service. |
+| Cloudflare R2 | Unverified | Kura's read path has been benchmarked on R2 ([REAL_OBJECT_STORE.md](REAL_OBJECT_STORE.md)). Reported to support conditional writes and to answer `409` for a locked bucket (not yet confirmed); Kura retries `409` and then reports a storage error. The four `kura check-store` properties stay unverified until someone runs it against R2 with credentials. |
 | Google Cloud Storage (S3-compatible XML API) | Unverified | Its native API uses generation numbers, not ETags; `If-Match` behaviour through the S3 interface is unconfirmed. |
 | MinIO | Unverified | Whether a conditional write is all-or-nothing across a multi-node cluster is not documented. Run `kura check-store` against your own cluster layout. |
 
@@ -305,7 +306,7 @@ Scrape `/metrics` for key operational signals. When tokens are enforced, `/metri
 | `kura_query_timeouts_total` | counter | Spike means queries exceeded `--query-timeout-secs`. |
 | `kura_wal_runs` | gauge | Unbounded growth means background compaction is falling behind ingest rate. |
 | `kura_s3_range_gets_total`, `kura_s3_range_bytes_total` | counter | Unexpected jump indicates cache thrashing (`--cache-mb` or `--disk-cache-mb` too small). |
-| `kura_s3_put_conflicts_total` | counter | `409 Conflict` answers to conditional PUTs (retried in place). A steady rate means the bucket is locked or something else writes the same keys. |
+| `kura_s3_put_conflicts_total` | counter | `409 Conflict` answers Kura's own retry loop saw on conditional PUTs (one per attempt; on `If-Match` each count comes after object_store's own `--s3-max-retries` retries of that `409`). A steady rate means the bucket is locked or something else writes the same keys. |
 | `kura_cache_hits_total{tier="decoded\|ram\|nvme"}` | counter | Tracks cache effectiveness across all three tiers. |
 | `kura_live_runs`, `kura_total_rows`, `kura_storage_bytes` | gauge | Capacity and storage growth tracking. |
 
