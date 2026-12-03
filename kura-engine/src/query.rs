@@ -97,6 +97,11 @@ pub(crate) async fn execute_filter_query(
         .await?;
 
     let mut merged: Vec<MetadataRow> = results.into_iter().flatten().collect();
+    for run in &manifest.live_runs {
+        if let Some(rows) = dd.readd_rows(run) {
+            merged.extend(crate::dedup::readd_filter_rows(io, run, rows, filter).await?);
+        }
+    }
     merged.sort_by(|a, b| {
         b.start_time_ms
             .cmp(&a.start_time_ms)

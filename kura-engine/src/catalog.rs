@@ -1065,7 +1065,9 @@ impl Catalog {
                 spans_accepted: run_ref.row_count as usize,
                 object_bytes: run_ref.object_bytes,
             };
-            next.live_runs.push(run_ref.clone());
+            // Commit-order tie-break key for span dedup: the generation this CAS writes (recomputed
+            // on every SameOwnerAdvanced retry, like `AnnotationRunRef.commit_gen`).
+            next.live_runs.push(RunRef { commit_gen: next.generation, ..run_ref.clone() });
             self.prune_manifest_retired(&mut next);
             if let Some(ref bid) = batch_id {
                 next.recent_receipts.push_back(BatchReceipt {
@@ -1206,6 +1208,10 @@ impl Catalog {
         replaced_ids: &[String],
         new_runs: Vec<RunRef>,
     ) -> Result<u64> {
+        // When span dedup dropped every input row, `new_runs` is empty and no output id can prove a
+        // lost / 412 CAS landed, so the CAS records this unique op id in `CURRENT.recent_ops`.
+        // Compactions with outputs skip it so they never shorten the annotation idempotency window.
+        let op_id = format!("compact:{}", Ulid::new());
         let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
@@ -1262,14 +1268,24 @@ impl Catalog {
             let mut next = gate.manifest.clone();
             next.generation = next_gen;
             next.live_runs = next_live;
+            if new_ids.is_empty() {
+                next.version = MANIFEST_FORMAT_VERSION;
+                next.record_op(op_id.clone());
+            }
             self.prune_manifest_retired(&mut next);
             next.retired_runs.extend(new_retired_entries);
             let body = encode_manifest(&next)?;
 
+            // Never vacuous: with no outputs, only our op id (and every input gone) proves the CAS
+            // landed. Treating an empty output list as present would install retired keys for
+            // inputs that are still live in `CURRENT`, and reclaim would then delete them.
             let all_new_present = |m: &Manifest| -> bool {
-                new_ids
-                    .iter()
-                    .all(|id| m.live_runs.iter().any(|r| r.id == *id))
+                if new_ids.is_empty() {
+                    m.recent_ops.iter().any(|x| x == &op_id)
+                        && replaced_ids.iter().all(|id| m.live_runs.iter().all(|r| r.id != *id))
+                } else {
+                    new_ids.iter().all(|id| m.live_runs.iter().any(|r| r.id == *id))
+                }
             };
 
             match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
@@ -1913,6 +1929,8 @@ mod tests {
             fts: Extent { offset: 75, len: 25 },
             fts_dict_len: 0,
             cols: None,
+            commit_gen: 0,
+            deduped: true,
         }
     }
 

@@ -4,7 +4,7 @@ Kura replaces Postgres with a single `CURRENT` manifest file stored on S3 (or lo
 
 We verify Kura's coordination protocol with **three complementary checks**:
 
-1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **16,788,589 states generated, 3,289,541 distinct states, depth 25, 0 errors in 34s on 2 workers, 2.77 GB**); two larger configs run locally (the largest checks 16.2M distinct states). See [How to Run](#how-to-run).
+1. **Exhaustive TLA+ model checking** ([`formal/KuraManifestProtocol.tla`](../formal/KuraManifestProtocol.tla)) using `everystate 0.4.2` — explores every possible interleaving of writers, network timeouts, delayed PUTs, compaction, retention, late annotations, GDPR deletes (including the zero-match fencing CAS), reader pins, replicas, and orphan GC within finite bounds. Four configs run in CI, each under 4.5 GB peak memory (main config: **17,486,441 states generated, 3,442,548 distinct states, depth 25, 0 errors in 40s on 2 workers, 2.44 GB**); two larger configs run locally (the largest checks 19.2M distinct states). See [How to Run](#how-to-run).
 2. **Seeded Deterministic Simulation Testing (`FaultyCasStore` + `FakeClock`)** ([`kura-engine/src/dst.rs`](../kura-engine/src/dst.rs), [`dst_workloads.rs`](../kura-engine/src/dst_workloads.rs), [`dst_conform.rs`](../kura-engine/src/dst_conform.rs)) — runs the **real Rust `Kura` and `Catalog` code** under hostile injected faults (dropped responses *after* S3 commits, delayed in-flight conditional PUTs, transient 503s, writer failover/crash-restart, and hostile fenced-writer attacks), and cross-checks recorded execution traces directly against `formal/KuraManifestProtocol.tla` via `everystate conform`.
 3. **Crash after every storage write** ([`kura-engine/src/crash_tests.rs`](../kura-engine/src/crash_tests.rs), [`crash_harness.rs`](../kura-engine/src/crash_harness.rs), [`crash_checks.rs`](../kura-engine/src/crash_checks.rs)) — kills the real writer right after (or right before) each single storage write of seven fixed workloads, in S3 mode and `--data-dir` mode, then reopens it and compares what it serves with a plain in-memory reference. See [Crash After Every Storage Write](#crash-after-every-storage-write).
 
@@ -127,6 +127,17 @@ Each mutation below was applied to a scratch copy (model) or the working tree (R
 
 As a check on the conform trace itself, removing the six `Zm*` actions from the spec makes `everystate conform` reject the exported trace (exit `20`), so the trace really exercises the zero-match fence.
 
+### Zero-output compaction (span dedup, issue #9)
+
+Span dedup lets compaction drop every row of its inputs: a WAL run whose only span has a newer copy in another live run compacts to nothing, so `publish_compaction` publishes no output run. Its reconcile used to ask "are all new runs live?", which is vacuously true for an empty list. So when the `CURRENT` PUT failed before landing, or got a 412, the writer believed the compaction had committed. It then retired the input locally while `CURRENT` still listed it, and `reclaim_drained_retired` deleted a live run.
+
+The fix: a zero-output compaction records a unique `compact:{ulid}` op id in `CURRENT.recent_ops`, and its reconcile counts as committed only when that op id is there and every input has left `live_runs`. The model now has a client re-send (`WalResendUpload`, a WAL batch that also carries an earlier batch's payload), a zero-output compaction (`CompactDropAll`, allowed only when every input payload has a copy in another live run) and a compaction PUT that fails without landing (`CompactPutFailed`).
+
+| # | Mutation | Checker | Result |
+|---|---|---|---|
+| M6 | Model: zero-output `CompactReconcile` treats an empty output list as present (the pre-fix `publish_compaction`) | `everystate` `.core` | exit `12`, `NoDanglingCurrentRef` violated in 11 states: `WalUpload(A, w2)` → publish → `WalResendUpload(A, w1, w2)` → publish → `CompactDropAll(A, {w2})` → `CompactPutFailed(A)` → `CompactReconcile(A)` retires the still-live `w2` → `GraceExpire` → `ReclaimDrained(A)` deletes it |
+| R6 | Rust: the zero-output `present` closure returns `true` | `cargo test dedup_regress_tests` | `zero_output_compaction_whose_put_never_lands_keeps_its_input` and `zero_output_compaction_after_412_retries_and_commits` fail |
+
 ---
 
 ## Crash After Every Storage Write
@@ -202,17 +213,17 @@ KURA_CRASH_ITERS=1 KURA_CRASH_OP=4 KURA_CRASH_MODE=applied cargo test --manifest
 ```bash
 # 1. Exhaustive TLA+ model checks (everystate 0.4.2). CI configs, 2 workers, measured with
 #    /usr/bin/time -l on an ARM64 laptop (peak RSS must stay <= 4.5 GB for a 7 GB CI runner):
-#    main (every feature, 2 writers):  16.79M generated / 3.29M distinct, depth 25, 34s, 2.77 GB
-#    .annotations (1 writer, deep):     8.37M generated / 2.23M distinct, depth 26, 16s, 1.54 GB
-#    .spans (2 writers, two rewrites): 26.12M generated / 4.68M distinct, depth 27, 49s, 3.81 GB
-#    .core (pre-annotation scope):      9.66M generated / 1.82M distinct, depth 25, 18s, 1.48 GB
+#    main (every feature, 2 writers):  17.49M generated / 3.44M distinct, depth 25, 40s, 2.44 GB
+#    .annotations (1 writer, deep):     8.37M generated / 2.23M distinct, depth 26, 18s, 1.28 GB
+#    .spans (2 writers, two rewrites): 29.77M generated / 5.39M distinct, depth 27, 66s, 4.15 GB
+#    .core (pre-annotation scope):     17.21M generated / 3.29M distinct, depth 25, 42s, 2.29 GB
 for c in "" .annotations .spans .core; do
   /usr/bin/time -l everystate -workers 2 -deadlock \
     -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
 done
 #    Local-only deep configs, 4 workers (too big for CI):
-#    .deep (previous main bounds):          71.61M generated / 14.02M distinct, depth 30, 81s, 6.41 GB
-#    .annotations_deep (2 lost responses):  64.90M generated / 16.22M distinct, depth 30, 68s, 8.68 GB
+#    .deep (previous main bounds):          96.33M generated / 19.17M distinct, depth 30, 133s, 12.92 GB
+#    .annotations_deep (2 lost responses):  64.90M generated / 16.22M distinct, depth 30, 79s, 8.53 GB
 for c in .deep .annotations_deep; do
   everystate -workers 4 -deadlock -config formal/KuraManifestProtocol$c.cfg formal/KuraManifestProtocol.tla
 done

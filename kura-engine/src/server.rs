@@ -253,18 +253,19 @@ async fn handle_healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
 }
 
+/// Zero I/O: a fenced flag and the pinned generation (never `stats()`, which may read sidecars).
 async fn handle_readyz(State(state): State<ServerState>) -> Response {
-    let st = state.engine.stats().await;
+    let generation = state.engine.generation();
     if state.engine.is_fenced_out() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"status": "fenced_out", "generation": st.generation})),
+            Json(serde_json::json!({"status": "fenced_out", "generation": generation})),
         )
             .into_response();
     }
     (
         StatusCode::OK,
-        Json(serde_json::json!({"status": "ready", "generation": st.generation})),
+        Json(serde_json::json!({"status": "ready", "generation": generation})),
     )
         .into_response()
 }

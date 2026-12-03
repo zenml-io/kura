@@ -207,6 +207,31 @@ fn max_growing_token_streak(runs: &[LoadedRun], sorted_spans: &[CompactSpanRef])
     best
 }
 
+/// Rows of one trace in one run, minus superseded copies in `mask`.
+fn live_ords(
+    intervals: &[(u32, u32)],
+    n_rows: usize,
+    mask: Option<&roaring::RoaringBitmap>,
+    run_idx: u32,
+) -> Vec<CompactSpanRef> {
+    let mut out = Vec::new();
+    for &(lo, hi) in intervals {
+        let (start, end) = ((lo as usize).min(n_rows) as u32, (hi as usize).min(n_rows) as u32);
+        out.extend(
+            (start..end)
+                .filter(|&ord| mask.is_none_or(|m| !m.contains(ord)))
+                .map(|ord| CompactSpanRef { run_idx, ord }),
+        );
+    }
+    out
+}
+
+fn scan_limit_error() -> KuraError {
+    KuraError::InvalidInput(format!(
+        "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
+    ))
+}
+
 /// Execute tree-aware, sequence, loop, stuck-agent, open-trace, cost, and score trace queries (`POST /v1/traces/query`).
 pub(crate) async fn execute_trace_pattern_query(
     io: &RunIo,
@@ -298,26 +323,17 @@ pub(crate) async fn execute_trace_pattern_query(
         let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
         let run_idx = loaded_runs.len() as u32;
         for &(tid, ref intervals) in &routes.traces {
-            let entry = traces.entry(tid).or_default();
-            for &(lo, hi) in intervals {
-                let start = (lo as usize).min(n_rows);
-                let end = (hi as usize).min(n_rows);
-                scanned_spans += end.saturating_sub(start);
-                if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
-                    return Err(KuraError::InvalidInput(format!(
-                        "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
-                    )));
-                }
-                for ord in start..end {
-                    if mask.is_some_and(|m| m.contains(ord as u32)) {
-                        continue;
-                    }
-                    entry.push(CompactSpanRef {
-                        run_idx,
-                        ord: ord as u32,
-                    });
-                }
+            // Superseded copies are dropped first: a stale copy must neither make its trace a
+            // candidate (its winner may sit outside the window) nor use up the scan budget.
+            let live = live_ords(intervals, n_rows, mask, run_idx);
+            if live.is_empty() {
+                continue;
             }
+            scanned_spans += live.len();
+            if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                return Err(scan_limit_error());
+            }
+            traces.entry(tid).or_default().extend(live);
         }
         loaded_runs.push(LoadedRun {
             cols,
@@ -366,26 +382,12 @@ pub(crate) async fn execute_trace_pattern_query(
             let ord_thread_idx = build_ordinal_thread_indices(&routes, n_rows);
             let run_idx = loaded_runs.len() as u32;
             for (tid, intervals) in present {
-                let entry = traces.entry(tid).or_default();
-                for (lo, hi) in intervals {
-                    let start = (lo as usize).min(n_rows);
-                    let end = (hi as usize).min(n_rows);
-                    scanned_spans += end.saturating_sub(start);
-                    if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
-                        return Err(KuraError::InvalidInput(format!(
-                            "trace pattern query exceeded {MAX_TRAJECTORY_SCAN_SPANS}-span scan limit; narrow window_start_ms/window_end_ms"
-                        )));
-                    }
-                    for ord in start..end {
-                        if mask.is_some_and(|m| m.contains(ord as u32)) {
-                            continue;
-                        }
-                        entry.push(CompactSpanRef {
-                            run_idx,
-                            ord: ord as u32,
-                        });
-                    }
+                let live = live_ords(&intervals, n_rows, mask, run_idx);
+                scanned_spans += live.len();
+                if scanned_spans > MAX_TRAJECTORY_SCAN_SPANS {
+                    return Err(scan_limit_error());
                 }
+                traces.entry(tid).or_default().extend(live);
             }
             loaded_runs.push(LoadedRun {
                 cols,

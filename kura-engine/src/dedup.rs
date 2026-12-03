@@ -8,15 +8,19 @@
 //! Winner rule, compared in this order (highest wins):
 //! 1. `arrival_time_ms` (the later arrival wins),
 //! 2. `end_time_ms` (so a "span ended" copy beats a "span started" copy sent in the same ms),
-//! 3. commit order: within one batch the later position wins; across runs a WAL run beats every
-//!    compacted run, later-committed WAL runs beat earlier ones, and between two compacted runs
-//!    the newer run id (ULID) wins; inside one run the higher row ordinal wins.
+//! 3. commit order: within one batch the later position wins; across runs the higher
+//!    `RunRef::commit_gen` wins (the `CURRENT` generation that published the rows; rewrites and
+//!    compaction outputs keep the newest generation of their sources, so a rewrite never changes
+//!    a winner), then a WAL run beats a compacted run, then the later WAL publish (position in
+//!    `live_runs`), then the newer run id (ULID); inside one run the higher row ordinal wins.
+//!    `commit_gen` is `0` on runs from before span dedup, so among those the old order applies.
 //!
 //! Where repeats are removed:
 //! - [`dedup_batch`] drops repeats inside one ingest batch before its WAL run is written, and
 //!   inside one compaction batch before the merged run is written.
 //! - [`superseded`] finds losing copies that sit in *different* live runs (which compaction may
-//!   never merge) and returns per-run row masks. Read paths subtract those masks. It reads only
+//!   never merge), plus repeats inside one legacy run (`RunRef::deduped == false`, written before
+//!   span dedup), and returns per-run row masks. Read paths subtract those masks. It reads only
 //!   the `routes` and `cols` sidecars of runs whose trace-id ranges overlap, groups rows of
 //!   traces present in 2+ runs by their 64-bit `span_hash`, and reads the exact `span_id`,
 //!   `end_time_ms` and `arrival_time_ms` columns from Parquet ONLY for rows whose hashes collide,
@@ -37,7 +41,10 @@ use serde::Serialize;
 
 use crate::catalog::Manifest;
 use crate::index::FtsIndex;
-use crate::model::{AgentCount, KuraError, Result, Span, SpanId, ThreadId, ThreadSummary, TraceId};
+use crate::model::{
+    AgentCount, KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId, ThreadSummary,
+    TraceId,
+};
 use crate::query::select_overlapping_row_groups;
 use crate::run::{
     build_row_selection, build_thread_summaries_from_spans, column_chunk_window,
@@ -84,8 +91,12 @@ pub(crate) fn dedup_batch(spans: Vec<Span>) -> Vec<Span> {
 pub(crate) struct Superseded {
     /// run id -> row ordinals of losing copies in that run.
     masks: HashMap<String, RoaringBitmap>,
-    /// run id -> identities whose winner sits in a different run (for row-ordinal-free sidecars).
+    /// run id -> identities with no visible copy in that run's row-ordinal-free sidecars (the
+    /// `filter` sidecar): the winner sits in another run, or it is a legacy in-run repeat.
     losers: HashMap<String, HashSet<SpanKey>>,
+    /// run id -> row ordinals of winners of legacy in-run repeats. Their keys are in `losers` (the
+    /// sidecar cannot tell copies apart), so callers re-add these rows from Parquet.
+    readd: HashMap<String, Vec<u32>>,
     total: u64,
 }
 
@@ -108,6 +119,11 @@ impl Superseded {
 
     pub(crate) fn loser_ids(&self, run: &RunRef) -> Option<&HashSet<SpanKey>> {
         self.losers.get(&run.id)
+    }
+
+    /// Winner row ordinals of legacy in-run repeats in `run` (see `readd`).
+    pub(crate) fn readd_rows(&self, run: &RunRef) -> Option<&[u32]> {
+        self.readd.get(&run.id).map(Vec::as_slice)
     }
 }
 
@@ -138,7 +154,8 @@ fn cell_for(m: &Manifest) -> SupersededCell {
 
 /// Losing copies for `m.live_runs` (computed once per live-run set, then shared).
 pub(crate) async fn superseded(io: &RunIo, m: &Manifest) -> Result<Arc<Superseded>> {
-    if m.live_runs.len() < 2 {
+    // Runs built since span dedup hold no in-run repeats, so a single such run needs no work.
+    if m.live_runs.len() < 2 && m.live_runs.iter().all(|r| r.deduped) {
         return Ok(Arc::default());
     }
     let cell = cell_for(m);
@@ -148,20 +165,21 @@ pub(crate) async fn superseded(io: &RunIo, m: &Manifest) -> Result<Arc<Supersede
 }
 
 /// Commit-order rank of each run (higher = committed later), see the module docs.
-fn run_ranks(runs: &[RunRef]) -> Vec<(bool, usize, &str)> {
+fn run_ranks(runs: &[RunRef]) -> Vec<(u64, bool, usize, &str)> {
     let mut wal_pos = 0usize;
     runs.iter()
         .map(|r| {
             let is_wal = r.kind == RunKind::Wal;
             wal_pos += usize::from(is_wal);
-            (is_wal, if is_wal { wal_pos } else { 0 }, r.id.as_str())
+            (r.commit_gen, is_wal, if is_wal { wal_pos } else { 0 }, r.id.as_str())
         })
         .collect()
 }
 
 async fn compute(io: &RunIo, runs: &[RunRef]) -> Result<Superseded> {
-    // 1. Only runs whose [min_trace_id, max_trace_id] overlaps another run can share a trace.
-    let mut overlaps = vec![false; runs.len()];
+    // 1. Only runs whose [min_trace_id, max_trace_id] overlaps another run can share a trace;
+    //    a legacy run may also repeat a span inside itself.
+    let mut overlaps: Vec<bool> = runs.iter().map(|r| !r.deduped && r.row_count > 1).collect();
     for i in 0..runs.len() {
         for j in (i + 1)..runs.len() {
             let (a, b) = (&runs[i], &runs[j]);
@@ -176,7 +194,8 @@ async fn compute(io: &RunIo, runs: &[RunRef]) -> Result<Superseded> {
         }
     }
     let idx: Vec<usize> = (0..runs.len()).filter(|&i| overlaps[i]).collect();
-    if idx.len() < 2 {
+    let legacy: Vec<bool> = idx.iter().map(|&i| !runs[i].deduped).collect();
+    if idx.len() < 2 && !legacy.contains(&true) {
         return Ok(Superseded::default());
     }
     let route_futs: Vec<_> = idx.iter().map(|&i| load_routes(io, &runs[i])).collect();
@@ -185,8 +204,9 @@ async fn compute(io: &RunIo, runs: &[RunRef]) -> Result<Superseded> {
         .try_collect()
         .await?;
 
-    // 2. Traces present in 2+ runs: `(position in idx, position in routes.traces)` per run.
-    let shared = shared_traces(&routes);
+    // 2. Traces present in 2+ runs, or in a legacy run: `(position in idx, position in
+    //    routes.traces)` per run.
+    let shared = shared_traces(&routes, &legacy);
     if shared.is_empty() {
         return Ok(Superseded::default());
     }
@@ -245,28 +265,33 @@ async fn compute(io: &RunIo, runs: &[RunRef]) -> Result<Superseded> {
     let ranks = run_ranks(runs);
     let mut out = Superseded::default();
     for (key, copies) in groups {
-        // Repeats confined to one run predate this rule; compaction of that run removes them.
-        if copies.iter().all(|c| c.2 == copies[0].2) {
+        if copies.len() < 2 {
             continue;
         }
         let order = |c: &(i64, i64, usize, u32)| (c.0, c.1, ranks[idx[c.2]], c.3);
         let winner = *copies.iter().max_by(|a, b| order(a).cmp(&order(b))).expect("non-empty");
+        let mut winner_run_repeats = false;
         for c in copies {
             if (c.2, c.3) == (winner.2, winner.3) {
                 continue;
             }
             let run_id = &runs[idx[c.2]].id;
             out.masks.entry(run_id.clone()).or_default().insert(c.3);
-            if c.2 != winner.2 {
-                out.losers.entry(run_id.clone()).or_default().insert(key);
-            }
+            out.losers.entry(run_id.clone()).or_default().insert(key);
+            winner_run_repeats |= c.2 == winner.2;
             out.total += 1;
         }
+        if winner_run_repeats {
+            out.readd.entry(runs[idx[winner.2]].id.clone()).or_default().push(winner.3);
+        }
+    }
+    for rows in out.readd.values_mut() {
+        rows.sort_unstable();
     }
     Ok(out)
 }
 
-fn shared_traces(routes: &[Arc<RoutesSidecar>]) -> Vec<Vec<(usize, usize)>> {
+fn shared_traces(routes: &[Arc<RoutesSidecar>], legacy: &[bool]) -> Vec<Vec<(usize, usize)>> {
     let total: usize = routes.iter().map(|r| r.traces.len()).sum();
     let mut all: Vec<(TraceId, u32, u32)> = Vec::with_capacity(total);
     for (p, r) in routes.iter().enumerate() {
@@ -276,7 +301,7 @@ fn shared_traces(routes: &[Arc<RoutesSidecar>]) -> Vec<Vec<(usize, usize)>> {
     }
     all.sort_unstable_by_key(|e| e.0);
     all.chunk_by(|a, b| a.0 == b.0)
-        .filter(|g| g.len() >= 2)
+        .filter(|g| g.len() >= 2 || legacy[g[0].1 as usize])
         .map(|g| g.iter().map(|&(_, p, t)| (p as usize, t as usize)).collect())
         .collect()
 }
@@ -447,6 +472,37 @@ pub(crate) async fn live_thread_summaries(
     Ok(out)
 }
 
+/// Rows of `run` at `rows` (winners of legacy in-run repeats, see [`Superseded::readd_rows`])
+/// that match `filter`, read from Parquet because the `filter` sidecar cannot tell the copies of
+/// one span apart.
+pub(crate) async fn readd_filter_rows(
+    io: &RunIo,
+    run: &RunRef,
+    rows: &[u32],
+    filter: &MetadataFilter,
+) -> Result<Vec<MetadataRow>> {
+    let routes = load_routes(io, run).await?;
+    let ivs: Vec<(u32, u32)> = rows.iter().map(|&o| (o, o + 1)).collect();
+    let rgs = select_overlapping_row_groups(&routes.row_groups, &ivs);
+    let spans = read_row_groups_full_spans(io, run, &routes, &rgs, &ivs).await?;
+    Ok(spans
+        .into_iter()
+        .filter(|s| {
+            s.agent == filter.agent
+                && s.status == filter.status
+                && (filter.window_start_ms..=filter.window_end_ms).contains(&s.start_time_ms)
+        })
+        .map(|s| MetadataRow {
+            trace_id: s.trace_id.to_ulid_string(),
+            span_id: s.span_id.to_ulid_string(),
+            start_time_ms: s.start_time_ms,
+            name: s.name,
+            status: s.status,
+            agent: s.agent,
+        })
+        .collect())
+}
+
 /// True when two items share a `(trace_id, span_id)` identity.
 pub(crate) fn has_repeats(keys: impl Iterator<Item = SpanKey>) -> bool {
     let mut seen = HashSet::new();
@@ -454,18 +510,21 @@ pub(crate) fn has_repeats(keys: impl Iterator<Item = SpanKey>) -> bool {
 }
 
 /// `SELECT` body of the generated DuckDB spans view. When `repeats` is set (the snapshot holds
-/// superseded copies), keeps one row per `(trace_id, span_id)` with the engine's winner order;
-/// `uris` must be listed oldest-committed first so `list_position` reproduces the commit-order
-/// tie-break.
+/// superseded copies, or a legacy run that may repeat a span inside itself), keeps one row per
+/// `(trace_id, span_id)` with the engine's winner order: `uris` must be listed oldest-committed
+/// first so `list_position` reproduces the cross-run tie-break, and `file_row_number` (the row
+/// ordinal inside one run) the in-run tie-break.
 pub(crate) fn duckdb_spans_select(uris: &[String], repeats: bool) -> String {
     let list = uris.join(",\n");
     if !repeats {
         return format!("SELECT * FROM read_parquet([\n{list}\n], union_by_name = false);");
     }
     format!(
-        "SELECT * EXCLUDE (filename) FROM read_parquet([\n{list}\n], union_by_name = false, filename = true)\n\
+        "SELECT * EXCLUDE (filename, file_row_number) FROM read_parquet([\n{list}\n], \
+         union_by_name = false, filename = true, file_row_number = true)\n\
          QUALIFY row_number() OVER (\n  PARTITION BY trace_id, span_id\n  \
-         ORDER BY arrival_time_ms DESC, end_time_ms DESC, list_position([\n{list}\n], filename) DESC\n) = 1;"
+         ORDER BY arrival_time_ms DESC, end_time_ms DESC, list_position([\n{list}\n], filename) DESC, \
+         file_row_number DESC\n) = 1;"
     )
 }
 

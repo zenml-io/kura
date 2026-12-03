@@ -574,6 +574,14 @@ impl Kura {
         self.catalog.reclaim_drained_retired().await;
     }
 
+    /// Upload and publish a hand-built run (e.g. a legacy `deduped: false` run holding repeats).
+    #[cfg(test)]
+    pub(crate) async fn publish_built_run_for_test(&self, built: crate::run::BuiltRun) {
+        self.io.put_if_absent(&built.run_ref.object_key, built.object_bytes).await.unwrap();
+        let res = self.catalog.publish_wal(built.run_ref, None, "test".into()).await;
+        assert!(res.is_ok(), "test run publish failed");
+    }
+
     fn from_parts(io: Arc<RunIo>, catalog: Arc<Catalog>, metrics: Arc<Metrics>, cfg: Config) -> Self {
         let in_flight_uploads = Arc::new(std::sync::Mutex::new(HashSet::new()));
         let active_writes = Arc::new(AtomicUsize::new(0));
@@ -720,6 +728,11 @@ impl Kura {
             shutdown,
             cfg,
         }
+    }
+
+    /// Generation of the pinned `CURRENT` snapshot (no I/O).
+    pub fn generation(&self) -> u64 {
+        self.catalog.pin().generation
     }
 
     /// True if another writer has fenced this process out on S3 `CURRENT`.
@@ -1729,9 +1742,12 @@ impl Kura {
                     let zstd_level = self.cfg.compact_zstd_level;
                     // Always write GDPR-rewritten runs as `RunKind::Compacted` so read-only
                     // replicas never mistake a rewrite for a new WAL ingest and replay old spans.
-                    let built = tokio::task::spawn_blocking(move || {
+                    // The rewrite keeps the source's `commit_gen`, so its spans keep their
+                    // commit-order tie-break rank against every untouched run.
+                    let commit_gen = run.commit_gen;
+                    let mut built = tokio::task::spawn_blocking(move || {
                         build_run(
-                            kept,
+                            dedup_batch(kept),
                             RunKind::Compacted,
                             |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                             zstd_level,
@@ -1739,6 +1755,7 @@ impl Kura {
                     })
                     .await
                     .map_err(|e| KuraError::Internal(format!("delete rebuild join: {e}")))??;
+                    built.run_ref.commit_gen = commit_gen;
                     upload_keys.push(built.run_ref.object_key.clone());
                     built_replacements.push(built);
                 }
@@ -2084,8 +2101,13 @@ impl Kura {
     /// `.krun` Parquet-polyglot runs pinned in `CURRENT`.
     /// `source`: `"http"` (default — reads via Kura's cached HTTP Range endpoint), `"s3"`, or `"local"`.
     /// When the snapshot holds superseded copies of repeated spans, the spans view keeps one row
-    /// per `(trace_id, span_id)` using the engine's winner order (see `dedup.rs`).
+    /// per `(trace_id, span_id)` using the engine's winner order (see `dedup.rs`). Runs under the
+    /// query concurrency limit and timeout, because finding superseded copies may read sidecars.
     pub async fn duckdb_view_sql(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
+        self.run_guarded_query(self.duckdb_view_sql_unguarded(source, base_url, view_name)).await
+    }
+
+    async fn duckdb_view_sql_unguarded(&self, source: &str, base_url: &str, view_name: &str) -> Result<String> {
         let mut bytes = view_name.bytes();
         let valid_first = bytes
             .next()
@@ -2225,7 +2247,10 @@ impl Kura {
              CREATE OR REPLACE VIEW \"{view_name}\" AS\n{}\n{derived_views}",
             snap.generation,
             snap.live_runs.len(),
-            crate::dedup::duckdb_spans_select(&uris, superseded(&self.io, &snap).await?.total() > 0)
+            crate::dedup::duckdb_spans_select(
+                &uris,
+                snap.live_runs.iter().any(|r| !r.deduped) || superseded(&self.io, &snap).await?.total() > 0
+            )
         ))
     }
 
@@ -2281,7 +2306,7 @@ impl Kura {
             live_runs: snap.live_runs.len(),
             wal_runs,
             compacted_runs,
-            total_rows: snap.live_runs.iter().map(|r| r.row_count as u64).sum::<u64>() - superseded_rows,
+            total_rows: snap.live_runs.iter().map(|r| r.row_count as u64).sum::<u64>().saturating_sub(superseded_rows),
             total_object_bytes: snap.live_runs.iter().map(|r| r.object_bytes).sum(),
             parquet_bytes: snap.live_runs.iter().map(|r| r.parquet.len).sum(),
             routes_bytes: snap.live_runs.iter().map(|r| r.routes.len).sum(),
@@ -2409,12 +2434,15 @@ async fn compact_one_batch(
     for mut spans in decoded_batches {
         all_spans.append(&mut spans);
     }
+    // Repeats inside one legacy run are not in `dd`; count rows only after dropping them too.
+    let mut all_spans = dedup_batch(all_spans);
     let total_rows = all_spans.len();
+    // Outputs rank like their newest input: never ahead of a newer untouched WAL run.
+    let commit_gen = input_runs.iter().map(|r| r.commit_gen).max().unwrap_or(0);
 
     let io_for_key = io.clone();
     let zstd_level = cfg.compact_zstd_level;
     let built_runs = tokio::task::spawn_blocking(move || {
-        let mut all_spans = dedup_batch(all_spans);
         all_spans.sort_by(|a, b| a.physical_sort_key().cmp(&b.physical_sort_key()));
         let mut outputs = Vec::new();
         let mut remaining = all_spans;
@@ -2426,12 +2454,13 @@ async fn compact_one_batch(
                 split_at += 1;
             }
             let tail = remaining.split_off(split_at);
-            let built = build_run(
+            let mut built = build_run(
                 remaining,
                 RunKind::Compacted,
                 |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                 zstd_level,
             )?;
+            built.run_ref.commit_gen = commit_gen;
             outputs.push(built);
             remaining = tail;
         }
@@ -2560,11 +2589,15 @@ async fn run_content_retention(
             });
         }
 
+        // Superseded copies of repeated spans are invisible: they never protect a trace (a stale
+        // `error` copy whose winner is `ok`), and rewrites drop them.
+        let dd = superseded(io, &snap).await?;
         // Compute protected error traces across ALL live runs using ColsSidecar + RoutesSidecar
         // (zero Parquet reads!) so a trace split across runs is never half-expired.
         let mut global_error_traces: HashSet<TraceId> = HashSet::new();
         if req.keep_errors {
             for run in &snap.live_runs {
+                let mask = dd.mask(run);
                 if let Some(cols) = load_cols(io, run).await? {
                     let routes = load_routes(io, run).await?;
                     let error_status_ids: HashSet<u16> = cols
@@ -2582,7 +2615,10 @@ async fn run_content_retention(
                             let has_err = intervals.iter().any(|&(lo, hi)| {
                                 let start = (lo as usize).min(n_rows);
                                 let end = (hi as usize).min(n_rows);
-                                (start..end).any(|ord| error_status_ids.contains(&cols.status_ids[ord]))
+                                (start..end).any(|ord| {
+                                    error_status_ids.contains(&cols.status_ids[ord])
+                                        && mask.is_none_or(|m| !m.contains(ord as u32))
+                                })
                             });
                             if has_err {
                                 global_error_traces.insert(tid);
@@ -2591,7 +2627,7 @@ async fn run_content_retention(
                     }
                 } else {
                     // Legacy run without ColsSidecar: fall back to reading spans.
-                    let spans = read_all_run_spans_uncached(io, run).await?;
+                    let spans = read_live_run_spans(io, run, &dd).await?;
                     for s in spans {
                         if s.status.eq_ignore_ascii_case("error")
                             || s.status.eq_ignore_ascii_case("timeout")
@@ -2626,6 +2662,7 @@ async fn run_content_retention(
 
         let mut replaced_ids = Vec::new();
         let mut kept_spans_all = Vec::new();
+        let mut kept_commit_gen = 0u64;
         let mut runs_dropped = 0usize;
         let mut runs_rewritten = 0usize;
         let mut spans_expired = 0usize;
@@ -2660,21 +2697,29 @@ async fn run_content_retention(
                     }
                 }
             }
+            let mask = dd.mask(run);
+            let mut superseded_rows = 0usize;
+            if let Some(m) = mask {
+                for ord in m.iter().filter(|&o| (o as usize) < n_rows) {
+                    superseded_rows += 1;
+                    keep_ord[ord as usize] = false;
+                }
+            }
             let protected_rows = keep_ord.iter().filter(|&&b| b).count();
-            if protected_rows == n_rows && n_rows > 0 {
-                // Every row in this run is kept: skip rewriting AND skip reading Parquet!
-                spans_kept += n_rows;
+            if protected_rows + superseded_rows == n_rows && protected_rows > 0 {
+                // Every visible row in this run is kept: skip rewriting AND skip reading Parquet!
+                spans_kept += protected_rows;
                 continue;
             }
             if protected_rows == 0 {
                 replaced_ids.push(run.id.clone());
                 runs_dropped += 1;
-                spans_expired += n_rows;
+                spans_expired += n_rows - superseded_rows;
                 continue;
             }
 
-            // Mixed run: read Parquet only to extract the surviving subset.
-            let spans = read_all_run_spans_uncached(io, run).await?;
+            // Mixed run: read Parquet only to extract the surviving subset (superseded copies dropped).
+            let spans = read_live_run_spans(io, run, &dd).await?;
             let mut kept_in_run = Vec::with_capacity(protected_rows);
             for s in spans {
                 let keep = (req.keep_errors && global_error_traces.contains(&s.trace_id))
@@ -2697,6 +2742,7 @@ async fn run_content_retention(
             } else {
                 runs_rewritten += 1;
                 spans_kept += kept_in_run.len();
+                kept_commit_gen = kept_commit_gen.max(run.commit_gen);
                 kept_spans_all.extend(kept_in_run);
             }
         }
@@ -2715,9 +2761,11 @@ async fn run_content_retention(
         let mut upload_keys = Vec::new();
         let built_opt = if !kept_spans_all.is_empty() {
             let io_for_key = io.clone();
-            let built = tokio::task::spawn_blocking(move || {
+            // Two expired runs may hold copies of one protected span (legacy in-run repeats, or
+            // copies masked only after this snapshot): keep one so the merged run stays deduped.
+            let mut built = tokio::task::spawn_blocking(move || {
                 build_run(
-                    kept_spans_all,
+                    dedup_batch(kept_spans_all),
                     RunKind::Compacted,
                     |id| io_for_key.prefixed_key(&format!("runs/{id}.krun")),
                     zstd_level,
@@ -2725,6 +2773,7 @@ async fn run_content_retention(
             })
             .await
             .map_err(|e| KuraError::Internal(format!("retention build join: {e}")))??;
+            built.run_ref.commit_gen = kept_commit_gen;
             upload_keys.push(built.run_ref.object_key.clone());
             Some(built)
         } else {

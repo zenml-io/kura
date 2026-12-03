@@ -53,6 +53,8 @@ mod crash_harness;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod dedup_regress_tests;
+#[cfg(test)]
 mod dedup_tests;
 #[cfg(test)]
 mod dst;

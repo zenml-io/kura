@@ -117,10 +117,16 @@ async fn answers(k: &Kura, spans: &[Span], queries: &[String]) -> Vec<(String, V
         json!({"min_repeat_tool_loop": 2, "limit": 500}),
         json!({"min_total_cost_usd": 0.05, "limit": 500}),
         json!({"tool_count": {"tool_name": "search", "min_count": 2}, "limit": 500}),
+        json!({"step_pattern": {"sequence": [{"step": {"status": "error"}}, {"gap": {}}, {"step": {"span_type": "tool"}}]}, "limit": 500}),
     ];
     for tq in trace_queries {
         let r = k.query_traces(&req::<TracePatternQuery>(tq.clone())).await.unwrap();
         out.push((format!("traces/query {tq}"), json!({"matched": r.total_matched_traces, "hits": js(&r.hits)})));
+    }
+    let ids: Vec<String> = traces.iter().take(5).map(|t| t.to_ulid_string()).collect();
+    for pair in ids.windows(2) {
+        let d = k.diff_traces(&req(json!({"trace_a": pair[0], "trace_b": pair[1], "align": true}))).await.unwrap();
+        out.push((format!("diff align {pair:?}"), js(&d)));
     }
     for thq in [json!({"limit": 500}), json!({"min_traces": 2, "limit": 500})] {
         let r = k.query_threads(&req::<ThreadPatternQuery>(thq.clone())).await.unwrap();
