@@ -3,6 +3,7 @@
 
 /// Check an `Authorization` header value against the configured admin token.
 /// Accepts exactly `Bearer <token>`; the token comparison is constant-time in the token bytes.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn check_admin_bearer(
     header_val: Option<&[u8]>,
     expected: &str,

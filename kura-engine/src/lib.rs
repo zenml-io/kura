@@ -4,7 +4,9 @@
 //! typed domain rows, and boundary decoders without touching S3 keys, Parquet layouts,
 //! or manifest internals.
 
+mod access_log;
 mod aggregate;
+pub mod auth;
 mod bloom;
 mod catalog;
 mod disk_cache;
@@ -12,24 +14,48 @@ mod engine;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzz_api;
+mod hits;
 mod http_util;
 mod index;
+mod infix;
 mod local_store;
 pub mod mcp;
 mod metrics;
 mod model;
+mod pagesize;
 mod query;
 mod run;
 mod search;
 mod sidecar_guard;
+mod step_pattern;
 pub mod server;
 mod store;
+mod trace_align;
+mod traj_span;
 mod trajectory;
 mod wire;
 #[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
+mod auth_runtime_tests;
+#[cfg(test)]
 mod dst;
 #[cfg(test)]
+mod dst_conform;
+#[cfg(test)]
+mod dst_workloads;
+#[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gdpr_delete_tests;
+#[cfg(test)]
+mod grace_timer_tests;
+#[cfg(test)]
+mod step_pattern_engine_tests;
+#[cfg(test)]
+mod step_pattern_tests;
+#[cfg(test)]
+mod trace_align_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
@@ -46,7 +72,9 @@ pub use model::{
     ThreadSummary, ToolCountRule, TraceDiffRequest, TraceDiffResponse, TraceId, TracePatternHit,
     TracePatternQuery, TracePatternResponse, TraceSpan, TraceStepSummary,
 };
+pub use step_pattern::{AbsentRule, GapSpec, MatchedStep, StepElement, StepMatch, StepPattern};
 pub use store::S3Config;
+pub use trace_align::{AlignDivergence, AlignOp, TraceAlignment};
 pub use wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
 };

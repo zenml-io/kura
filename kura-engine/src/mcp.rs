@@ -19,6 +19,65 @@ use crate::model::{
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_MCP_SPANS_RETURNED: usize = 500;
 
+/// JSON Schema for `step_pattern` on `kura_query_traces` (kept out of the big `json!` literal).
+fn step_pattern_schema(pred: &Value) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Ordered step pattern inside one trace (steps = spans by start time, then tree depth, then span hash). `sequence` elements are adjacent unless a gap sits between them; matching is linear in trace length. Hits carry step_match.steps = [{element, step_index, span_hash, start_time_ms}]. Example (tool fails, same tool retried within 3 steps, later submit ok, and no verify before the failure): {\"sequence\":[{\"step\":{\"span_type\":\"tool\",\"status\":\"error\"}},{\"gap\":{\"max_steps\":3}},{\"step\":{},\"same_tool_as_prev\":true},{\"gap\":{}},{\"step\":{\"tool_name\":\"submit\",\"status\":\"ok\"}}],\"absent\":[{\"step\":{\"tool_name\":\"verify\"},\"before\":0}]}",
+        "properties": {
+            "sequence": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "description": "Each element sets exactly one of `step` or `gap`.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "step": pred,
+                        "gap": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "Skip any steps; {} means any number including none.",
+                            "properties": {
+                                "min_steps": { "type": "integer", "default": 0 },
+                                "max_steps": { "type": "integer", "description": "Omit for unbounded." }
+                            }
+                        },
+                        "min": { "type": "integer", "default": 1, "description": "Minimum consecutive repeats of `step` (0 = optional)." },
+                        "max": { "type": "integer", "description": "Maximum repeats (default: same as min, or 1 when min is 0)." },
+                        "or_more": { "type": "boolean", "description": "No upper bound on repeats (min or more)." },
+                        "same_tool_as_prev": { "type": "boolean", "description": "First step must call the same tool as the last step of the preceding step element (at most one gap between)." },
+                        "same_input_as_prev": { "type": "boolean", "description": "Like same_tool_as_prev, comparing the tool input/output hash." },
+                        "repeat_same_tool": { "type": "boolean", "description": "Every repeat calls the same tool as the repeat before it." },
+                        "repeat_same_input": { "type": "boolean", "description": "Every repeat has the same tool input/output hash as the repeat before it." }
+                    }
+                }
+            },
+            "among": pred,
+            "anchor_start": { "type": "boolean", "description": "First element must start at the first step of the trace." },
+            "anchor_end": { "type": "boolean", "description": "Last element must end at the last step of the trace." },
+            "absent": {
+                "type": "array",
+                "maxItems": 16,
+                "description": "No step matching `step` may occur strictly between sequence elements `after` and `before` (omit `after` = from trace start, omit `before` = to trace end).",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "step": pred,
+                        "after": { "type": "integer" },
+                        "before": { "type": "integer" }
+                    },
+                    "required": ["step"]
+                }
+            }
+        },
+        "required": ["sequence"]
+    })
+}
+
 fn span_predicate_schema() -> Value {
     json!({
         "type": "object",
@@ -31,6 +90,7 @@ fn span_predicate_schema() -> Value {
             "model": { "type": "string" },
             "name": { "type": "string" },
             "min_duration_ms": { "type": "integer" },
+            "max_duration_ms": { "type": "integer" },
             "min_input_tokens": { "type": "integer" },
             "min_cost_usd": { "type": "number" }
         }
@@ -39,6 +99,7 @@ fn span_predicate_schema() -> Value {
 
 fn tool_definitions() -> Value {
     let pred = span_predicate_schema();
+    let step_pattern = step_pattern_schema(&pred);
     json!([
         {
             "name": "kura_stats",
@@ -96,7 +157,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_query_traces",
-            "description": "Run agent-native tree and trajectory pattern queries over traces with zero Parquet reads: root/child predicates (e.g. root ok + any child tool error), per-trace tool call counts (search > 5), sub-agent handoff depth, ordered step sequences, ordering checks (verify before submit), tool loop detection (same tool + same args N times), stuck-agent growing-token streaks, total cost threshold, and evaluator score filters.",
+            "description": "Run agent-native tree and trajectory pattern queries over traces with zero Parquet reads: root/child predicates (e.g. root ok + any child tool error), per-trace tool call counts (search > 5), sub-agent handoff depth, ordered step sequences, ordered step patterns with repeats/gaps/back-references/absence (`step_pattern`), ordering checks (verify before submit), tool loop detection (same tool + same args N times), stuck-agent growing-token streaks, total cost threshold, and evaluator score filters.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -121,6 +182,7 @@ fn tool_definitions() -> Value {
                     "min_depth": { "type": "integer" },
                     "min_handoff_depth": { "type": "integer" },
                     "sequence": { "type": "array", "items": pred },
+                    "step_pattern": step_pattern,
                     "ordering": {
                         "type": "object",
                         "additionalProperties": false,
@@ -215,13 +277,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_diff_traces",
-            "description": "Compare two trace trajectories step-by-step, returning the exact first divergence step, tool additions/removals, and token/cost/latency deltas.",
+            "description": "Compare two trace trajectories step-by-step, returning the exact first divergence step, tool additions/removals, and token/cost/latency deltas. Pass align=true for a sequence-aligned diff (first divergence kind such as missing_step, extra_step, different_tool, status_changed, input_changed, plus a compact edit script).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "trace_a": { "type": "string" },
-                    "trace_b": { "type": "string" }
+                    "trace_b": { "type": "string" },
+                    "align": { "type": "boolean", "default": false, "description": "Align the two step lists (longest common subsequence over span_type + tool_name + name) so an inserted or skipped step does not make everything after it look different. Adds `alignment` with first_divergence {index_a, index_b, kind, detail}, aligned_prefix_len, counts, and a run-length edit_script (equal / changed / delete / insert). Recommended when comparing a passing run (trace_a) with a failing run (trace_b)." }
                 },
                 "required": ["trace_a", "trace_b"]
             }
@@ -261,6 +324,16 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// What the MCP caller may do. On HTTP `/mcp` this comes from the caller's token; stdio gets
+/// full access because it runs as the local user with direct storage credentials.
+#[derive(Clone, Copy, Debug)]
+pub struct McpAccess {
+    /// `kura_annotate` needs this (admin token on HTTP `/mcp`).
+    pub allow_writes: bool,
+    /// The HTTP server enforces tokens, so generated DuckDB HTTP SQL must carry one.
+    pub auth_enforced: bool,
+}
+
 enum ToolCallErr {
     UnknownTool(String),
     Execution(String),
@@ -270,7 +343,7 @@ async fn execute_tool(
     engine: &Kura,
     name: &str,
     args: Value,
-    allow_writes: bool,
+    access: McpAccess,
 ) -> Result<Value, ToolCallErr> {
     match name {
         "kura_stats" => serde_json::to_value(engine.stats()).map_err(|e| ToolCallErr::Execution(e.to_string())),
@@ -384,9 +457,9 @@ async fn execute_tool(
             serde_json::to_value(resp).map_err(|e| ToolCallErr::Execution(e.to_string()))
         }
         "kura_annotate" => {
-            if !allow_writes {
+            if !access.allow_writes {
                 return Err(ToolCallErr::Execution(
-                    "unauthorized: kura_annotate requires admin bearer token on HTTP /mcp".into(),
+                    "forbidden: kura_annotate requires an admin token on HTTP /mcp".into(),
                 ));
             }
             let inp: AnnotationInput = serde_json::from_value(args)
@@ -413,6 +486,7 @@ async fn execute_tool(
             let sql = engine
                 .duckdb_view_sql(source, base_url, view)
                 .map_err(|e| ToolCallErr::Execution(e.to_string()))?;
+            let sql = crate::auth::with_duckdb_auth(sql, source, base_url, access.auth_enforced);
             Ok(json!({ "sql": sql }))
         }
         other => Err(ToolCallErr::UnknownTool(format!("unknown MCP tool '{other}'"))),
@@ -424,11 +498,20 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
     handle_rpc_value_with_auth(engine, req, true).await
 }
 
-/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+/// Handle one MCP JSON-RPC 2.0 request object with writes allowed or refused.
 pub async fn handle_rpc_value_with_auth(
     engine: &Kura,
     req: Value,
     allow_writes: bool,
+) -> Option<Value> {
+    handle_rpc_value_with_access(engine, req, McpAccess { allow_writes, auth_enforced: false }).await
+}
+
+/// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).
+pub async fn handle_rpc_value_with_access(
+    engine: &Kura,
+    req: Value,
+    access: McpAccess,
 ) -> Option<Value> {
     let Some(obj) = req.as_object() else {
         return Some(json!({
@@ -498,7 +581,7 @@ pub async fn handle_rpc_value_with_auth(
                 Some(Value::Null) | None => json!({}),
                 Some(v) => v.clone(),
             };
-            match execute_tool(engine, name, args, allow_writes).await {
+            match execute_tool(engine, name, args, access).await {
                 Ok(val) => {
                     let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
                     Some(json!({
