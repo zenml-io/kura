@@ -84,21 +84,36 @@ def test_source_files_ignores_non_utf8_out_of_scope_paths(monkeypatch: pytest.Mo
 
 
 def test_main_end_to_end_in_git_repo(tmp_path: Path) -> None:
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    (tmp_path / ".gitignore").write_text("ignored.py\n")
-    (tmp_path / "tracked.rs").write_text("fn a() {}\n" * 10)
-    (tmp_path / "untracked.py").write_text("x = 1\n" * 10)
-    (tmp_path / "ignored.py").write_text("x = 1\n" * 1500)
-    (tmp_path / "stub.pyi").write_text("x: int\n" * 1500)
-    (tmp_path / "big.txt").write_text("hi\n" * 1500)
-    (tmp_path / "link.py").symlink_to(tmp_path / "big.txt")
-    subprocess.run(["git", "add", ".gitignore", "tracked.rs", "stub.pyi", "big.txt", "link.py"], cwd=tmp_path, check=True)
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    (outside / "nested.py").write_text("x = 1\n" * 1500)
 
-    assert cfl.source_files(tmp_path) == ["tracked.rs", "untracked.py"]
-    assert cfl.main(tmp_path, baseline={}) == 0
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text("ignored.py\n")
+    (repo / "tracked.rs").write_text("fn a() {}\n" * 10)
+    (repo / "untracked.py").write_text("x = 1\n" * 10)
+    (repo / "ignored.py").write_text("x = 1\n" * 1500)
+    (repo / "stub.pyi").write_text("x: int\n" * 1500)
+    (repo / "big.txt").write_text("hi\n" * 1500)
+    (repo / "link.py").symlink_to(repo / "big.txt")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "nested.py").write_text("x = 1\n")
+    subprocess.run(
+        ["git", "add", ".gitignore", "tracked.rs", "stub.pyi", "big.txt", "link.py", "sub/nested.py"],
+        cwd=repo,
+        check=True,
+    )
+    (repo / "sub" / "nested.py").unlink()
+    (repo / "sub").rmdir()
+    (repo / "sub").symlink_to(outside)
 
-    (tmp_path / "untracked.py").write_text("x = 1\n" * 1001)
-    assert cfl.main(tmp_path, baseline={}) == 1
+    assert cfl.source_files(repo) == ["tracked.rs", "untracked.py"]
+    assert cfl.main(repo, baseline={}) == 0
+
+    (repo / "untracked.py").write_text("x = 1\n" * 1001)
+    assert cfl.main(repo, baseline={}) == 1
 
 
 def test_main_outside_git_repo_returns_error_code(tmp_path: Path) -> None:

@@ -50,6 +50,15 @@ def count_lines(data: bytes) -> int:
     return len(data.splitlines())
 
 
+def _is_repo_regular_file(root: Path, rel_path: str) -> bool:
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return cur.is_file()
+
+
 def source_files(root: Path) -> list[str]:
     out = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -58,7 +67,7 @@ def source_files(root: Path) -> list[str]:
         capture_output=True,
     ).stdout
     paths = {os.fsdecode(p) for p in out.split(b"\0") if p.endswith(CHECKED_SUFFIXES)}
-    return sorted(p for p in paths if not (root / p).is_symlink() and (root / p).is_file())
+    return sorted(p for p in paths if _is_repo_regular_file(root, p))
 
 
 def find_problems(counts: dict[str, int], baseline: dict[str, int], max_lines: int = MAX_LINES) -> list[str]:
