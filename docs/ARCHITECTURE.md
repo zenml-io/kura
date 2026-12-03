@@ -31,7 +31,7 @@ POST /v1/aggregate              Sidecar-only grouped & time-bucketed analytics (
 GET  /v1/tail?q=...             Live Server-Sent Events (SSE) tail of newly committed spans filtered by any /v1/search expression (`span` + `gap` + keepalive; auth-protected off loopback)
 POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, step_pattern, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
 POST /v1/threads/query          Zero-Parquet session frustration & thread-annotation queries (min_repeated_prompts across turns, ended_after_error, min_traces, score_filter)
-POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas)
+POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas; `align: true` adds an LCS step alignment with divergence kind and edit script)
 GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late evaluator scores/labels/comments on traces, spans, or threads (stored in immutable compacted .kannot objects; auth off loopback)
 GET|HEAD /v1/annotations.parquet Cached Zstd Parquet snapshot of effective live annotations with strong ETag + If-Match/Range support for DuckDB's `kura_annotations` view (auth off loopback)
 POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes; auth off loopback)
