@@ -9,6 +9,7 @@
 //! `HoldingStore` wraps `InMemory` and lets each test decide what happens to the next `CURRENT`
 //! PUT: hold it "in flight" (the client sees a timeout, S3 has not applied it yet), drop the
 //! response after applying it, or deliver every held PUT just before applying it.
+//! `grace_timer_tests` reuses it to delay compaction PUTs past the deletion grace window.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -31,12 +32,12 @@ use crate::model::{
     AnnotationInput, DeleteRequest, KuraError, Span, SpanBatch, SpanId, ThreadId, TraceId,
 };
 
-const PREFIX: &str = "gdpr";
+pub(crate) const PREFIX: &str = "gdpr";
 const CURRENT_KEY: &str = "gdpr/CURRENT";
 
 /// What the wrapper does with the next `CURRENT` PUT it sees.
 #[derive(Clone, Copy, Debug)]
-enum CurrentPut {
+pub(crate) enum CurrentPut {
     /// Keep the PUT in flight (not applied) and return a timeout error to the caller.
     Hold,
     /// Apply the PUT, then return an error as if the response was lost.
@@ -52,22 +53,22 @@ struct HoldState {
 }
 
 #[derive(Default)]
-struct HoldingStore {
-    inner: InMemory,
+pub(crate) struct HoldingStore {
+    pub(crate) inner: InMemory,
     state: Mutex<HoldState>,
 }
 
 impl HoldingStore {
-    fn queue(&self, action: CurrentPut) {
+    pub(crate) fn queue(&self, action: CurrentPut) {
         self.state.lock().unwrap().next_current.push_back(action);
     }
 
-    fn held_count(&self) -> usize {
+    pub(crate) fn held_count(&self) -> usize {
         self.state.lock().unwrap().held.len()
     }
 
     /// Deliver every held PUT to S3 in send order, returning each S3 outcome.
-    async fn release_held(&self) -> Vec<OsResult<PutResult>> {
+    pub(crate) async fn release_held(&self) -> Vec<OsResult<PutResult>> {
         let held = std::mem::take(&mut self.state.lock().unwrap().held);
         let mut out = Vec::with_capacity(held.len());
         for (loc, bytes, opts) in held {
@@ -179,7 +180,7 @@ async fn open(store: &Arc<HoldingStore>, read_only: bool) -> Kura {
         .unwrap()
 }
 
-fn span(trace: u128, span_num: u128) -> Span {
+pub(crate) fn span(trace: u128, span_num: u128) -> Span {
     let now_ms = now_ms();
     Span {
         trace_id: TraceId(trace),

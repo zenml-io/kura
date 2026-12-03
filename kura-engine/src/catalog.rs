@@ -44,6 +44,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// Local grace start for a persisted `CURRENT.retired_runs` entry a handle has not tracked yet.
+/// When `floor_at_now` is true, grace starts no earlier than `now_ms`: entries are stamped before
+/// their `CURRENT` PUT is sent, so a PUT delayed past `deletion_grace` would otherwise land already
+/// expired and either be deleted immediately by a writer or evicted immediately from a replica's
+/// HTTP Range metadata. Revoked GDPR runs are never floored so pending physical purge finishes on
+/// the next reclaim sweep without waiting an extra grace window.
+fn local_retired_at_ms(floor_at_now: bool, persisted_ms: i64, now_ms: i64) -> i64 {
+    if floor_at_now { persisted_ms.max(now_ms) } else { persisted_ms }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BatchReceipt {
     pub batch_id: String,
@@ -332,8 +342,11 @@ impl Catalog {
         // Seed local retirement tracking from persisted `CURRENT.retired_runs` so a failover or
         // restarted writer protects in-grace retired objects from orphan GC and finishes reclaiming
         // them cleanly once grace elapses.
+        let now_ms = clock.now_ms();
+        let revoked: HashSet<&str> = manifest.revoked_run_ids.iter().map(String::as_str).collect();
         let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
         for entry in &manifest.retired_runs {
+            let floor = !read_only && !revoked.contains(entry.id.as_str());
             let runs = if entry.parquet_http_len > 0 {
                 vec![RetiredRunMeta {
                     id: entry.id.clone(),
@@ -345,7 +358,7 @@ impl Catalog {
             };
             initial_retired.push(RetiredBatch {
                 retired_at_gen: entry.retired_at_gen,
-                retired_at_ms: entry.retired_at_ms,
+                retired_at_ms: local_retired_at_ms(floor, entry.retired_at_ms, now_ms),
                 keys: vec![entry.object_key.clone()],
                 runs,
             });
@@ -430,6 +443,7 @@ impl Catalog {
         let next_ann_ids: HashSet<String> =
             next.annotation_runs.iter().map(|a| a.id.clone()).collect();
         let persisted_retired = next.retired_runs.clone();
+        let revoked_ids: HashSet<String> = next.revoked_run_ids.iter().cloned().collect();
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
 
@@ -475,6 +489,8 @@ impl Catalog {
         // Merge any persisted `CURRENT.retired_runs` we hadn't recorded locally yet.
         for entry in persisted_retired {
             if already_tracked.insert(entry.object_key.clone()) {
+                let floor = !revoked_ids.contains(&entry.id)
+                    && (!self.read_only || seen_keys.contains(&entry.object_key));
                 let runs = if entry.parquet_http_len > 0 {
                     vec![RetiredRunMeta {
                         id: entry.id,
@@ -486,7 +502,7 @@ impl Catalog {
                 };
                 state.retired.push(RetiredBatch {
                     retired_at_gen: entry.retired_at_gen,
-                    retired_at_ms: entry.retired_at_ms,
+                    retired_at_ms: local_retired_at_ms(floor, entry.retired_at_ms, now_ms),
                     keys: vec![entry.object_key],
                     runs,
                 });
