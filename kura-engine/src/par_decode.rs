@@ -63,6 +63,16 @@ fn decode_columns(
     row_intervals: &[(u32, u32)],
     cols: &[usize],
 ) -> Result<Columns> {
+    // `parquet` panics on some corrupt page bytes (`range end out of bounds` slicing a page).
+    crate::sidecar_guard::catch_decoder_panic("parquet row group decode", || decode_columns_unguarded(reader, rg, row_intervals, cols))
+}
+
+fn decode_columns_unguarded(
+    reader: SingleRowGroupReader,
+    rg: &RowGroupRange,
+    row_intervals: &[(u32, u32)],
+    cols: &[usize],
+) -> Result<Columns> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
     if rg.rg_index >= builder.metadata().num_row_groups() {

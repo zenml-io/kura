@@ -13,7 +13,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `annotation_order`, `par_decode`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `infix`, `run`, `catalog`, `search`, `aggregate`, `query`, `hits`, `pagesize`, `trajectory`, `traj_span`, `step_pattern`, `trace_align`, `mcp`, `wire`, `metrics`, `engine`, `server`, `auth`, `access_log`, `dst`, `crash_harness`, `crash_checks`, `crash_tests`, `ref_model`, `fuzz_tests`, `annotation_order_tests`, `step_pattern_tests`, `step_pattern_engine_tests`, `trace_align_tests`, plus `http_util`, `sidecar_guard`, and the `fuzzing`-feature-gated `fuzz_api` harnesses behind the `cargo-fuzz` targets in `kura-engine/fuzz/`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `annotation_order`, `par_decode`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `infix`, `run`, `catalog`, `search`, `aggregate`, `query`, `hits`, `pagesize`, `trajectory`, `traj_span`, `step_pattern`, `trace_align`, `mcp`, `wire`, `metrics`, `engine`, `server`, `auth`, `access_log`, `dst`, `crash_harness`, `crash_checks`, `crash_tests`, `ref_model`, `fuzz_tests`, `storage_fuzz_tests`, `storage_isolation_tests`, `annotation_order_tests`, `step_pattern_tests`, `step_pattern_engine_tests`, `trace_align_tests`, plus `http_util`, `sidecar_guard`, `parquet_guard`, and the `fuzzing`-feature-gated `fuzz_api` harnesses behind the `cargo-fuzz` targets in `kura-engine/fuzz/`).
   - `POST /v1/traces/query` trajectory queries live in `trajectory.rs` (tree/loop/stuck/open predicates) and `step_pattern.rs` (ordered step patterns: a bitset NFA bounded by `steps x states`, differentially tested against a brute-force matcher in `step_pattern_tests.rs`); both share the sidecar span accessors and predicate evaluator in `traj_span.rs`. `POST /v1/traces/diff` with `align: true` adds an LCS step alignment from `trace_align.rs` (exact up to a 4M-cell table, banded beyond).
   - Every HTTP route is registered through `auth::RouteTable` and needs a role in `auth::ROUTE_POLICY` (`public`, `ingest`, `read`, `admin`) plus a row in the `auth_tests` route-by-role `MATRIX`; `cargo test` fails otherwise and the middleware denies unclassified routes. Tokens come from `--ingest-token`, `--read-token`, `--admin-token`, and a reloadable `--tokens-file`; off loopback, trace routes fail closed without a token. Never log span payload text in `access_log.rs`.
   - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly via `GET /v1/duckdb/view.sql` (`kura_spans`, `kura_traces`, `kura_threads`, plus `kura_annotations` over cached `/v1/annotations.parquet`) with zero extra bytes.
@@ -50,6 +50,8 @@ cd kura-engine && CARGO_BUILD_JOBS=6 cargo build --release && cp target/release/
 
 # Longer deterministic fuzz / differential campaigns (stable toolchain; default budget runs in `cargo test`)
 cd kura-engine && KURA_FUZZ_ITERS=10 KURA_FUZZ_SEED=$RANDOM cargo test --locked fuzz_tests
+# Same for the storage readers (.krun sidecars, Parquet footer, .kannot, CURRENT, Bloom filters)
+cd kura-engine && KURA_FUZZ_ITERS=10 KURA_FUZZ_SEED=$RANDOM cargo test --locked storage_
 
 # Crash after every storage write (7 workloads x S3 and --data-dir); scale with KURA_CRASH_ITERS.
 # A failure prints the exact KURA_CRASH_OP / KURA_CRASH_MODE command that reruns that one crash point.

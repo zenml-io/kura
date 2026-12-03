@@ -25,6 +25,7 @@ mod metrics;
 mod model;
 mod pagesize;
 mod par_decode;
+mod parquet_guard;
 mod query;
 mod run;
 mod search;
@@ -66,6 +67,10 @@ mod ref_model;
 mod step_pattern_engine_tests;
 #[cfg(test)]
 mod step_pattern_tests;
+#[cfg(test)]
+mod storage_fuzz_tests;
+#[cfg(test)]
+mod storage_isolation_tests;
 #[cfg(test)]
 mod trace_align_tests;
 

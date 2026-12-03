@@ -322,7 +322,7 @@ impl ValidRun {
 
     /// Reassemble the object with `region` replaced, plus a `CURRENT` manifest whose extents
     /// describe the new layout (so sidecars may change length).
-    fn assemble(&self, region: ObjectRegion, replacement: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn assemble(&self, region: ObjectRegion, replacement: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let pick = |r: ObjectRegion| if r == region { replacement } else { self.region(r) };
         let mut obj = Vec::new();
         let mut ext = Vec::new();
@@ -352,10 +352,38 @@ impl ValidRun {
 /// read paths (trace/thread lookups, filter, search, aggregate, pattern queries) against it.
 /// Every query must come back as `Ok` or `Err`; the count of successful queries is returned.
 pub async fn query_corrupted_run(region: ObjectRegion, replacement: &[u8]) -> usize {
+    let (object, manifest) = valid_run().assemble(region, replacement);
+    query_stored_run(object, manifest).await
+}
+
+/// The valid run object and the `CURRENT` manifest that describes it.
+pub fn valid_object_and_manifest() -> (Vec<u8>, Vec<u8>) {
     let base = valid_run();
-    let (object, manifest) = base.assemble(region, replacement);
+    base.assemble(ObjectRegion::Data, &base.data)
+}
+
+/// Serve `object` under the valid run's key with `manifest` as `CURRENT` through a read-only
+/// engine and run every read path against it (see [`query_corrupted_run`]). Returns the number
+/// of queries that succeeded, or 0 when the engine refuses to open.
+pub async fn query_stored_run(object: Vec<u8>, manifest: Vec<u8>) -> usize {
+    let Ok(engine) = open_stored_run(object, manifest).await else {
+        return 0;
+    };
+    let ok = run_read_paths(&engine).await;
+    engine.shutdown().await;
+    ok
+}
+
+/// [`open_read_only`] over `manifest` as `CURRENT` and `object` under the valid run's key.
+pub async fn open_stored_run(object: Vec<u8>, manifest: Vec<u8>) -> crate::model::Result<Kura> {
+    open_read_only(vec![("CURRENT".into(), manifest), (valid_run().object_key.clone(), object)]).await
+}
+
+/// Open a read-only engine (unprefixed keys, no replica polling) over an in-memory bucket
+/// holding exactly `objects` (`CURRENT` included).
+pub async fn open_read_only(objects: Vec<(String, Vec<u8>)>) -> crate::model::Result<Kura> {
     let store = Arc::new(InMemory::new());
-    for (key, bytes) in [("CURRENT", manifest), (base.object_key.as_str(), object)] {
+    for (key, bytes) in objects {
         store
             .put(&ObjPath::from(key), PutPayload::from(Bytes::from(bytes)))
             .await
@@ -364,9 +392,11 @@ pub async fn query_corrupted_run(region: ObjectRegion, replacement: &[u8]) -> us
     let mut cfg = Config { read_only: true, replica_poll_ms: 3_600_000, ..Config::default() };
     cfg.s3.prefix = String::new();
     cfg.cache_max_bytes = 8 * 1024 * 1024;
-    let Ok(engine) = Kura::open_with_store_and_clock(cfg, store, Arc::new(SystemClock)).await else {
-        return 0;
-    };
+    Kura::open_with_store_and_clock(cfg, store, Arc::new(SystemClock)).await
+}
+
+/// Run every read path over the [`seed_spans`] data; returns how many queries succeeded.
+async fn run_read_paths(engine: &Kura) -> usize {
     let mut ok = 0usize;
     let trace = TraceId(1_001);
     let thread = ThreadId("thread-01".into());
@@ -413,6 +443,5 @@ pub async fn query_corrupted_run(region: ObjectRegion, replacement: &[u8]) -> us
     )
     .expect("pattern request");
     ok += engine.query_traces(&pat).await.is_ok() as usize;
-    engine.shutdown().await;
     ok
 }

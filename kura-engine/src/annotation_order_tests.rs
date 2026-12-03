@@ -611,3 +611,44 @@ fn corrupt_truncated_and_oversized_kannot_are_rejected() {
     assert!(bomb.len() < 16 * 1024, "sanity: bomb input is tiny ({} bytes)", bomb.len());
     assert!(matches!(decode_annotations_zstd(&bomb), Err(KuraError::CorruptData(_))));
 }
+
+/// Compaction and GDPR rewrites split survivors that would encode past the object limit into
+/// several v3 objects (so none exceeds what `decode_sidecar_zstd` accepts), and the split changes
+/// no winner: the objects load back through `load_all_annotations` to the same effective set.
+#[tokio::test]
+async fn oversized_rewrites_split_into_several_readable_v3_objects() {
+    use crate::annotation_order::{
+        load_all_annotations, stamped_annotation_batches, stamped_batches_with_limit,
+    };
+    let io = crate::store::RunIo::with_shared_store(
+        Arc::new(object_store::memory::InMemory::new()), "", 64 << 20, None, 0, Arc::new(crate::metrics::Metrics::default()),
+    )
+    .unwrap();
+    let mut anns: Vec<Annotation> = (0..300u32)
+        .map(|i| {
+            let trace = format!("{:026}", i % 40);
+            let mut a = ann(&format!("01ANN{i:05}"), Some(&trace), None, None, ["k1", "k2"][i as usize % 2], "judge", f64::from(i), 1);
+            (a.commit_gen, a.batch_index) = (u64::from(1 + i / 7), i % 7);
+            a
+        })
+        .collect();
+    anns = effective_annotations(&anns);
+    let limit = 1_024u64;
+    let batches = stamped_batches_with_limit(&io, &anns, 3, 1, limit).unwrap();
+    assert!(batches.len() > 2, "{} objects", batches.len());
+    let mut m: Manifest = serde_json::from_value(serde_json::json!({
+        "version": 2, "generation": 99, "fence_nonce": "n", "live_runs": [], "recent_receipts": [],
+    }))
+    .unwrap();
+    for (r, bytes) in &batches {
+        let body = zstd::stream::decode_all(&bytes[..]).unwrap();
+        assert!(body.len() as u64 <= limit, "{} byte object body over the {limit} byte limit", body.len());
+        assert_eq!((&body[..8], r.commit_gen), (&b"KRAN\x00\x03\x00\x00"[..], None));
+        io.put_if_absent(&r.object_key, bytes.clone()).await.unwrap();
+        m.annotation_runs.push(r.clone());
+    }
+    assert_eq!(m.annotation_runs.iter().map(|r| r.count as usize).sum::<usize>(), anns.len());
+    let loaded = load_all_annotations(&io, &m).await.unwrap();
+    assert_eq!(proj(&effective_annotations(&loaded)), proj(&anns));
+    assert_eq!(stamped_annotation_batches(&io, &anns, 3, 1).unwrap().len(), 1, "default limit: one object");
+}

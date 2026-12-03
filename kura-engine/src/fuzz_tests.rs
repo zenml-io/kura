@@ -23,10 +23,10 @@ use crate::search::parse_query;
 use crate::wire::{decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body};
 
 /// xorshift64* — tiny, deterministic, dependency-free.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn new(salt: u64) -> Self {
+    pub(crate) fn new(salt: u64) -> Self {
         let seed = std::env::var("KURA_FUZZ_SEED")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -34,7 +34,7 @@ impl Rng {
         Rng((seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1)
     }
 
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -43,20 +43,20 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
 
-    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
         &xs[self.below(xs.len())]
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub(crate) fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 }
 
-fn budget(default: usize) -> usize {
+pub(crate) fn budget(default: usize) -> usize {
     let mult = std::env::var("KURA_FUZZ_ITERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -66,7 +66,7 @@ fn budget(default: usize) -> usize {
 }
 
 /// Apply 1–4 random byte-level mutations (flip, overwrite, truncate, insert, splice).
-fn mutate(rng: &mut Rng, input: &[u8]) -> Vec<u8> {
+pub(crate) fn mutate(rng: &mut Rng, input: &[u8]) -> Vec<u8> {
     let mut out = input.to_vec();
     for _ in 0..1 + rng.below(4) {
         match rng.below(6) {

@@ -59,13 +59,23 @@ fn decode_base64(input: &str) -> std::result::Result<Vec<u8>, &'static str> {
         }
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    let last = bytes.len() / 4;
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let pad2 = chunk[2] == b'=';
         let pad3 = chunk[3] == b'=';
+        // Padding only ends the final quad, and `x=y` is not padding: reject non-canonical input
+        // so a stored filter decodes to exactly the bits that were written.
+        if (pad3 || pad2) && i + 1 != last || pad2 && !pad3 {
+            return Err("misplaced base64 padding");
+        }
         let c = if pad2 { 0 } else { val(chunk[2])? };
         let d = if pad3 { 0 } else { val(chunk[3])? };
+        // The bits a padded quad drops must be zero, or two strings decode to the same filter.
+        if (pad2 && (b & 0x0f) != 0) || (pad3 && (c & 0x03) != 0) {
+            return Err("non-zero base64 padding bits");
+        }
         let n = (a << 18) | (b << 12) | (c << 6) | d;
         out.push(((n >> 16) & 0xff) as u8);
         if !pad2 {
