@@ -17,7 +17,7 @@ Phase 1 baselines (50,016 spans, 1.27 GB raw payloads, 20 ms simulated S3 RTT) s
 
 ## Usage (caller's view)
 
-One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required):
+One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required). Every route except `/`, `/v1/healthz`, and `/v1/readyz` needs a bearer token with the right role (`ingest`, `read`, or `admin`) whenever Kura listens off loopback or has tokens configured; `kura-engine/src/auth.rs` holds the route-to-role table and `access_log.rs` the per-request access log:
 
 ```text
 POST /v1/traces                 OTLP/protobuf (gzip/zstd, returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
@@ -29,9 +29,9 @@ POST /v1/admin/delete           Targeted GDPR/PII erasure by trace_id, thread_id
 POST /v1/search                 Complex text + metadata + score search (AND/OR/NOT, "phrases", prefix*, *infix*, field:, duration:>30s, attr.x:y, score.x:<0.5, label.k:v)
 POST /v1/aggregate              Sidecar-only grouped & time-bucketed analytics (grain=spans|traces|threads, bucket, group_by incl. attr.* and label.*, p50/p95/p99, error_rate, cost/tokens, avg_scores; auth off loopback)
 GET  /v1/tail?q=...             Live Server-Sent Events (SSE) tail of newly committed spans filtered by any /v1/search expression (`span` + `gap` + keepalive; auth-protected off loopback)
-POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
+POST /v1/traces/query           Zero-Parquet tree/trajectory queries (root/child predicates, open/idle_for_ms, tool_count, min_depth, min_handoff_depth, sequence, step_pattern, ordering, min_repeat_tool_loop, stuck_agent, min_total_cost_usd, score_filter)
 POST /v1/threads/query          Zero-Parquet session frustration & thread-annotation queries (min_repeated_prompts across turns, ended_after_error, min_traces, score_filter)
-POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas)
+POST /v1/traces/diff            Step-by-step trajectory diff (first divergence step, tool additions/removals, latency/token/cost deltas; `align: true` adds an LCS step alignment with divergence kind and edit script)
 GET|POST /v1/annotations        List (?trace_id=&thread_id=&key=) or append late evaluator scores/labels/comments on traces, spans, or threads (stored in immutable compacted .kannot objects; auth off loopback)
 GET|HEAD /v1/annotations.parquet Cached Zstd Parquet snapshot of effective live annotations with strong ETag + If-Match/Range support for DuckDB's `kura_annotations` view (auth off loopback)
 POST /v1/export                 Export matching traces as ULID-string JSONL or Parquet eval datasets (bounded spans & bytes; auth off loopback)

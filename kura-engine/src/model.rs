@@ -358,6 +358,8 @@ pub struct SpanPredicate {
     #[serde(default)]
     pub min_duration_ms: Option<i64>,
     #[serde(default)]
+    pub max_duration_ms: Option<i64>,
+    #[serde(default)]
     pub min_input_tokens: Option<i32>,
     #[serde(default)]
     pub min_cost_usd: Option<f64>,
@@ -456,6 +458,9 @@ pub struct TracePatternQuery {
     pub min_handoff_depth: Option<usize>,
     #[serde(default)]
     pub sequence: Vec<SpanPredicate>,
+    /// Ordered step pattern with quantifiers, gaps, back-references, and absence rules.
+    #[serde(default)]
+    pub step_pattern: Option<crate::step_pattern::StepPattern>,
     #[serde(default)]
     pub ordering: Option<OrderingRule>,
     #[serde(default)]
@@ -491,6 +496,9 @@ pub struct TracePatternHit {
     pub total_tokens: i64,
     pub total_cost_usd: f64,
     pub matched_reasons: Vec<String>,
+    /// Witness for `step_pattern` (absent unless the request set one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_match: Option<crate::step_pattern::StepMatch>,
     pub annotations: Vec<Annotation>,
 }
 
@@ -553,6 +561,9 @@ pub struct ThreadPatternResponse {
 pub struct TraceDiffRequest {
     pub trace_a: String,
     pub trace_b: String,
+    /// Also align the two step lists (LCS over step signatures) and return `alignment`.
+    #[serde(default)]
+    pub align: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -589,6 +600,9 @@ pub struct TraceDiffResponse {
     pub delta_cost_usd: f64,
     pub steps_a: Vec<TraceStepSummary>,
     pub steps_b: Vec<TraceStepSummary>,
+    /// Present only when the request set `"align": true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<crate::trace_align::TraceAlignment>,
 }
 
 // ===========================================================================

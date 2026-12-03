@@ -9,7 +9,7 @@ Kura gives you six ways to read stored traces, depending on the question you are
 - `GET /v1/tail` for watching newly committed spans live over Server-Sent Events (SSE).
 - `GET /v1/duckdb/view.sql` and `POST /v1/export` for ad-hoc SQL and eval dataset exports.
 
-> **Auth note:** If you pass `--admin-token` or bind `--listen` to a non-loopback address, include `Authorization: Bearer <token>` on `/v1/aggregate`, `/v1/tail`, `/v1/annotations`, `/v1/annotations.parquet`, and `/v1/export`.
+> **Auth note:** When Kura listens off loopback or has any token configured, every route on this page needs `Authorization: Bearer <token>` with a `read` (or `admin`) token; writing annotations needs `admin`. The examples omit the header for an open loopback server. See [Lock down authentication](operations.md#lock-down-authentication).
 
 ## Search spans and traces
 
@@ -116,6 +116,88 @@ curl -s http://127.0.0.1:18095/v1/traces/query \
   }'
 ```
 
+### Ordered step patterns
+
+`step_pattern` matches an **ordered** sequence of steps inside one trace: "tool A failed → retried A → B → success", "the same call three times in a row", "submit without a verify before it". It runs on the same sidecars as the rest of `/v1/traces/query` (zero Parquet reads), combines with every other field (`window_start_ms`, `agent`, `limit`, `score_filter`, ...), and each hit carries a `step_match` naming the steps that matched.
+
+A pattern is a `sequence` of elements. A `step` element matches consecutive steps that satisfy a span predicate (`min`/`max`/`or_more` set how many). A `gap` element skips steps. Two elements are **adjacent** unless a gap sits between them, and the match may start and end anywhere unless you set `anchor_start` / `anchor_end`.
+
+**1. A tool failed, the agent retried the same tool within 3 steps, and `submit` succeeded later:**
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/query \
+  -H 'content-type: application/json' \
+  -d '{
+    "step_pattern": {
+      "sequence": [
+        { "step": { "span_type": "tool", "status": "error" } },
+        { "gap": { "max_steps": 3 } },
+        { "step": { "span_type": "tool" }, "same_tool_as_prev": true },
+        { "gap": {} },
+        { "step": { "tool_name": "submit", "status": "ok" } }
+      ]
+    }
+  }'
+```
+
+`same_tool_as_prev` is a back-reference: the step must call the same tool as the last step matched by the previous step element. Add `"same_input_as_prev": true` to also require identical tool input (`tool_io_hash`).
+
+**2. The same tool called at least 3 times in a row with identical input (a loop), looking only at tool spans:**
+
+```json
+{
+  "step_pattern": {
+    "among": { "span_type": "tool" },
+    "sequence": [
+      { "step": {}, "min": 3, "or_more": true, "repeat_same_tool": true, "repeat_same_input": true }
+    ]
+  }
+}
+```
+
+`among` narrows which spans count as steps, so LLM spans between the tool calls do not break the run.
+
+**3. `submit` happened without a preceding `verify` (absence):**
+
+```json
+{
+  "step_pattern": {
+    "sequence": [ { "step": { "tool_name": "submit" } } ],
+    "absent": [ { "step": { "tool_name": "verify" }, "before": 0 } ]
+  }
+}
+```
+
+An `absent` rule forbids matching steps strictly between sequence elements `after` and `before` (indexes into `sequence`). Omit `after` to start at the beginning of the trace; omit `before` to run to its end.
+
+**4. An LLM step, later a tool error, and then nothing else:**
+
+```json
+{
+  "step_pattern": {
+    "sequence": [
+      { "step": { "span_type": "llm" } },
+      { "gap": {} },
+      { "step": { "span_type": "tool", "status": "error" } }
+    ],
+    "anchor_end": true
+  }
+}
+```
+
+Each hit adds one witness (the steps consumed by `step` elements, in order):
+
+```json
+"step_match": {
+  "steps": [
+    { "element": 0, "step_index": 2, "span_hash": "9c1f4e0a77b3d215", "start_time_ms": 1767225600200 },
+    { "element": 2, "step_index": 4, "span_hash": "03ab5d91c2e86f40", "start_time_ms": 1767225600400 }
+  ]
+}
+```
+
+`step_index` is the 0-based position of the span in the trace's step order: spans sorted by `start_time_ms`, then tree depth (a parent before its children), then `span_hash`. See [the step pattern reference](reference.md#step-pattern-reference) for every field, the limits, and the matching guarantees.
+
 ### In-flight or stalled traces
 
 Find open traces that already have child spans, still have no root span, and have been idle for at least 10 minutes (`600000` ms):
@@ -145,6 +227,44 @@ curl -s http://127.0.0.1:18095/v1/traces/diff \
   -H 'content-type: application/json' \
   -d '{ "trace_a": "<good_trace_id>", "trace_b": "<bad_trace_id>" }'
 ```
+
+That comparison is positional (step `i` against step `i`), so one skipped or repeated step makes every later step look different. Add `"align": true` to align the two trajectories first:
+
+```bash
+curl -s http://127.0.0.1:18095/v1/traces/diff \
+  -H 'content-type: application/json' \
+  -d '{ "trace_a": "<good_trace_id>", "trace_b": "<bad_trace_id>", "align": true }'
+```
+
+Kura matches up the steps of both runs (longest common subsequence over `span_type` + `tool_name` + `name`) and adds an `alignment` object. For a passing run `agent → llm → search → verify → submit` and a failing run that skipped `verify` and whose `submit` failed:
+
+```json
+"alignment": {
+  "algorithm": "lcs",
+  "exact": true,
+  "steps_a": 5,
+  "steps_b": 4,
+  "aligned_prefix_len": 3,
+  "aligned_steps": 4,
+  "changed_steps": 1,
+  "deleted_steps": 1,
+  "inserted_steps": 0,
+  "first_divergence": {
+    "index_a": 3,
+    "index_b": 3,
+    "kind": "missing_step",
+    "detail": "B is missing tool 'verify' (tool.verify) from A"
+  },
+  "edit_script": [
+    { "op": "equal", "a_start": 0, "b_start": 0, "len": 3 },
+    { "op": "delete", "a_start": 3, "len": 1 },
+    { "op": "changed", "a_start": 4, "b_start": 3, "len": 1, "changes": ["status"] }
+  ],
+  "edit_script_truncated": false
+}
+```
+
+Read it as: the first three steps are identical, then run B is missing `verify`, and the `submit` step that follows exists in both runs but with a different status. `index_a` / `index_b` index `steps_a` / `steps_b` in the same response. See [the aligned diff reference](reference.md#aligned-trace-diff-reference) for every `kind` and the cost bound on long traces.
 
 ## Fetch a full trace or thread
 
@@ -266,7 +386,29 @@ duckdb -c "$(curl -s http://127.0.0.1:18095/v1/duckdb/view.sql)" \
 
 You can choose how DuckDB reads the Parquet files via the `source` query parameter:
 
-- `?source=http` (default) reads through Kura's HTTP Range endpoints (`/v1/runs/{id}.parquet` and `/v1/annotations.parquet`), using Kura's RAM and NVMe caches. Note that if `--admin-token` is set, `/v1/annotations.parquet` requires auth while `/v1/runs/{id}.parquet` stays open on the server listener.
+- `?source=http` (default) reads through Kura's HTTP Range endpoints (`/v1/runs/{id}.parquet` and `/v1/annotations.parquet`), using Kura's RAM and NVMe caches. Both endpoints need a `read` token when tokens are enforced. In that case the generated SQL starts with a DuckDB HTTP secret that adds the header for this server only:
+
+  ```sql
+  CREATE OR REPLACE SECRET kura_http_auth (
+      TYPE http,
+      EXTRA_HTTP_HEADERS MAP {'Authorization': 'Bearer <KURA_READ_TOKEN>'},
+      SCOPE 'http://127.0.0.1:18095/'
+  );
+  ```
+
+  `SCOPE` ends in `/`, so DuckDB sends the header only to URLs under this server's base URL (for a proxy path such as `https://proxy.example.com/kura/`, never to `https://proxy.example.com/kura-other/`).
+
+  Kura never puts your real token in the SQL. Replace `<KURA_READ_TOKEN>` before running it. Avoid `sed "s/<KURA_READ_TOKEN>/$KURA_READ_TOKEN/"`: a token containing `/`, `&` or `\` breaks or changes the `sed` replacement, and one containing `'` ends the SQL string early. This version escapes `'` for SQL and treats every other character literally (export `KURA_READ_TOKEN` first so Python can read it):
+
+  ```bash
+  curl -s -H "Authorization: Bearer $KURA_READ_TOKEN" "$KURA_URL/v1/duckdb/view.sql" \
+    | python3 -c 'import os, sys; sql = sys.stdin.read(); tok = os.environ["KURA_READ_TOKEN"].replace(chr(39), chr(39) * 2); sys.stdout.write(sql.replace("<KURA_READ_TOKEN>", tok))' \
+    | duckdb
+  ```
+
+  If you leave the placeholder in, DuckDB fails with `HTTP 401 Unauthorized`.
+
+  **Behind a TLS-terminating reverse proxy**, Kura itself only sees plain HTTP, so by default it builds `http://<Host header>` URLs. DuckDB would then send your bearer token unencrypted. Pass the public HTTPS address explicitly: `GET /v1/duckdb/view.sql?source=http&base_url=https://kura.example.com`. The generated `read_parquet` URLs and the secret's `SCOPE` then both use `https://`.
 - `?source=local` points directly at local `.krun` paths when Kura runs with `--data-dir`.
 - `?source=s3` points directly at `s3://<bucket>/<prefix>/runs/<id>.krun` URIs when Kura runs against S3.
 
