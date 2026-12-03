@@ -1,0 +1,81 @@
+[package]
+name = "kura-engine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kura-engine = { path = "..", features = ["fuzzing"] }
+
+# Own workspace + lockfile: never built by `cargo build` / `cargo test` in `kura-engine/`.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "search_query"
+path = "fuzz_targets/search_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp_protobuf"
+path = "fuzz_targets/otlp_protobuf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_ingest"
+path = "fuzz_targets/json_ingest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_encoding"
+path = "fuzz_targets/content_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_rpc"
+path = "fuzz_targets/mcp_rpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_requests"
+path = "fuzz_targets/query_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "krun_sidecars"
+path = "fuzz_targets/krun_sidecars.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "krun_object"
+path = "fuzz_targets/krun_object.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_headers"
+path = "fuzz_targets/http_headers.rs"
+test = false
+doc = false
+bench = false

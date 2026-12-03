@@ -155,7 +155,7 @@ impl RunIo {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn with_shared_store(
         store: Arc<dyn ObjectStore>,
         prefix: &str,

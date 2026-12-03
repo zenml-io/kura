@@ -75,8 +75,8 @@ pub(crate) fn annotation_matches_filter(a: &Annotation, f: &ScoreFilter) -> bool
 fn build_ordinal_thread_indices(routes: &RoutesSidecar, n_rows: usize) -> Vec<Option<u32>> {
     let mut out = vec![None; n_rows];
     for (ti, (_, lo, hi)) in routes.threads.iter().enumerate() {
-        let start = (*lo as usize).min(n_rows);
         let end = (*hi as usize).min(n_rows);
+        let start = (*lo as usize).min(end);
         for slot in &mut out[start..end] {
             *slot = Some(ti as u32);
         }
@@ -88,8 +88,8 @@ fn build_ordinal_thread_indices(routes: &RoutesSidecar, n_rows: usize) -> Vec<Op
 fn build_ordinal_threads(routes: &RoutesSidecar, n_rows: usize) -> Vec<&str> {
     let mut out = vec![""; n_rows];
     for (th, lo, hi) in &routes.threads {
-        let start = (*lo as usize).min(n_rows);
         let end = (*hi as usize).min(n_rows);
+        let start = (*lo as usize).min(end);
         for slot in &mut out[start..end] {
             *slot = th.as_str();
         }

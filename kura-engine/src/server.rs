@@ -22,6 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable, TokenGrant};
 use crate::engine::{Kura, TailItem, TailSubscription};
+use crate::http_util::parse_byte_range;
 use crate::mcp::{handle_rpc_value_with_access, McpAccess};
 use crate::model::{
     AggregateRequest, AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter,
@@ -537,39 +538,6 @@ fn strip_run_extension(run_file: &str) -> Option<&str> {
     } else {
         Some(id)
     }
-}
-
-fn parse_byte_range(header_val: &str, total: u64) -> std::result::Result<(u64, u64), ()> {
-    if total == 0 {
-        return Err(());
-    }
-    let spec = header_val.trim().strip_prefix("bytes=").ok_or(())?;
-    if spec.contains(',') {
-        return Err(());
-    }
-    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
-    if start_s.is_empty() {
-        let suffix: u64 = end_s.trim().parse().map_err(|_| ())?;
-        if suffix == 0 {
-            return Err(());
-        }
-        let start = total.saturating_sub(suffix);
-        return Ok((start, total - 1));
-    }
-    let start: u64 = start_s.trim().parse().map_err(|_| ())?;
-    if start >= total {
-        return Err(());
-    }
-    let end = if end_s.trim().is_empty() {
-        total - 1
-    } else {
-        let parsed: u64 = end_s.trim().parse().map_err(|_| ())?;
-        if parsed < start {
-            return Err(());
-        }
-        parsed.min(total - 1)
-    };
-    Ok((start, end))
 }
 
 fn run_common_headers(run_id: &str, content_len: u64) -> HeaderMap {

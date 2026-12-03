@@ -36,6 +36,9 @@ use crate::model::{
     ThreadSummary, TraceId, TraceSpan,
 };
 use crate::pagesize::{choose_page_layout, PageLayout};
+use crate::sidecar_guard::{
+    catch_decoder_panic, decode_sidecar_zstd, validate_routes, validate_thrift_compact,
+};
 use crate::store::RunIo;
 
 pub(crate) const MAX_ROW_GROUP_ROWS: usize = 2_048;
@@ -190,8 +193,13 @@ pub(crate) fn encode_routes_sidecar(routes: &RoutesSidecar, zstd_level: i32) -> 
 }
 
 pub(crate) fn decode_routes_sidecar(raw_zstd: &[u8]) -> Result<(RoutesSidecar, usize)> {
-    let decompressed = zstd::stream::decode_all(raw_zstd)
-        .map_err(|e| KuraError::CorruptData(format!("routes zstd decode: {e}")))?;
+    let decoded = decode_routes_unvalidated(raw_zstd)?;
+    validate_routes(&decoded.0)?;
+    Ok(decoded)
+}
+
+fn decode_routes_unvalidated(raw_zstd: &[u8]) -> Result<(RoutesSidecar, usize)> {
+    let decompressed = decode_sidecar_zstd(raw_zstd, "routes")?;
     let est = decompressed.len() * 2;
     if let Some(body) = decompressed.strip_prefix(ROUTES_V2_MAGIC) {
         let mut routes: RoutesSidecar = bincode::deserialize(body)
@@ -519,8 +527,7 @@ pub(crate) fn build_cols_sidecar(spans: &[Span], zstd_level: i32) -> Result<Vec<
 }
 
 pub(crate) fn decode_cols_sidecar(raw_zstd: &[u8]) -> Result<(ColsSidecar, usize)> {
-    let dec = zstd::stream::decode_all(raw_zstd)
-        .map_err(|e| KuraError::CorruptData(format!("cols zstd decode: {e}")))?;
+    let dec = decode_sidecar_zstd(raw_zstd, "cols")?;
     let cols = if let Some(body) = dec.strip_prefix(COLS_V2_MAGIC) {
         let mut c: ColsSidecar = bincode::deserialize(body)
             .map_err(|e| KuraError::CorruptData(format!("cols v2 bincode decode: {e}")))?;
@@ -1151,8 +1158,12 @@ pub(crate) fn decode_footer_metadata(footer_bytes: &[u8]) -> Result<ParquetMetaD
     if footer_bytes.len() < 8 {
         return Err(KuraError::CorruptData("parquet footer shorter than 8 bytes".into()));
     }
-    ParquetMetaDataReader::decode_metadata(&footer_bytes[..footer_bytes.len() - 8])
-        .map_err(|e| KuraError::CorruptData(format!("parquet footer decode: {e}")))
+    let thrift = &footer_bytes[..footer_bytes.len() - 8];
+    validate_thrift_compact(thrift, "parquet footer decode")?;
+    catch_decoder_panic("parquet footer decode", || {
+        ParquetMetaDataReader::decode_metadata(thrift)
+            .map_err(|e| KuraError::CorruptData(format!("parquet footer decode: {e}")))
+    })
 }
 
 /// Byte range `[start, end)` covering every column's offset index, if the file has them.
@@ -1280,26 +1291,27 @@ pub(crate) async fn load_routes(io: &RunIo, run: &RunRef) -> Result<Arc<RoutesSi
 }
 
 pub(crate) async fn load_filter(io: &RunIo, run: &RunRef) -> Result<Arc<FilterSidecar>> {
-    io.get_decoded_cached(&run.object_key, run.filter.offset, run.filter.len, |raw| {
-        let decompressed = zstd::stream::decode_all(raw)
-            .map_err(|e| KuraError::CorruptData(format!("filter zstd decode: {e}")))?;
-        let est = decompressed.len() * 2;
-        let filter: FilterSidecar = bincode::deserialize(&decompressed)
-            .map_err(|e| KuraError::CorruptData(format!("filter bincode decode: {e}")))?;
-        let dict_len = filter.name_dict.len();
-        for g in &filter.groups {
-            for row in &g.rows {
-                if (row.name_idx as usize) >= dict_len {
-                    return Err(KuraError::CorruptData(format!(
-                        "filter name_idx {} out of bounds for dict len {dict_len}",
-                        row.name_idx
-                    )));
-                }
+    io.get_decoded_cached(&run.object_key, run.filter.offset, run.filter.len, decode_filter_sidecar)
+        .await
+}
+
+pub(crate) fn decode_filter_sidecar(raw: &[u8]) -> Result<(FilterSidecar, usize)> {
+    let decompressed = decode_sidecar_zstd(raw, "filter")?;
+    let est = decompressed.len() * 2;
+    let filter: FilterSidecar = bincode::deserialize(&decompressed)
+        .map_err(|e| KuraError::CorruptData(format!("filter bincode decode: {e}")))?;
+    let dict_len = filter.name_dict.len();
+    for g in &filter.groups {
+        for row in &g.rows {
+            if (row.name_idx as usize) >= dict_len {
+                return Err(KuraError::CorruptData(format!(
+                    "filter name_idx {} out of bounds for dict len {dict_len}",
+                    row.name_idx
+                )));
             }
         }
-        Ok((filter, est))
-    })
-    .await
+    }
+    Ok((filter, est))
 }
 
 pub(crate) async fn load_fts(io: &RunIo, run: &RunRef) -> Result<Arc<FtsIndex>> {
