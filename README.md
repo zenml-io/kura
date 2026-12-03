@@ -77,6 +77,25 @@ On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Do
 
 Storage is similar (Kura 15.62 MB vs ClickHouse 15.00 MB on disk, incl. 2.87 MB of text indexes; same 2-vCPU / 8 GB container as Bench v2). Read it honestly: Kura's sidecar indexes beat in-process ClickHouse on token and metadata **counts** by 6–16×, ClickHouse is mostly ahead on phrase-verified and `*infix*` counts (up to ~1.7×), and ClickHouse is **2–7× faster at returning the newest 20 rows with text** (11–34 ms vs Kura's 50–107 ms). This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure.
 
+### 5. Realistic shared-context agent traces (storage + parity)
+
+Phase 1 stresses payload size and Bench v2 stresses vocabulary, but neither repeats context the way real agents do, which is how a page-size change once looked 3× faster on Bench v2 while growing Phase 1 storage 2.8×. `uv run scripts/bench_realistic.py --spans 20000 --profile mixed` adds a third, seeded dataset so layout and read-path changes are always checked on at least two:
+
+- **Shared, growing prompts:** each agent has one 2–20 KB system prompt plus JSON tool schemas, and every LLM prompt is `system + schemas + all earlier turns`, so consecutive prompts of a thread are exact prefixes of each other until a context cap evicts old turns.
+- **Tool-heavy spans:** JSON, log, stack-trace, code-diff, and SQL outputs from ~1 KB to 400 KB (heavy-tailed), knowledge-base chunks reused across traces, and a few high-entropy 0.2–2 MB base64 blobs.
+- **Awkward timing:** tool spans that run 5 minutes to 3 hours, and judge spans that start 4–8 h after their trace and arrive late.
+- **Three profiles:** `chat` (history-heavy), `tools` (tool-output-heavy), and `mixed` (default).
+
+Ten `POST /v1/search` queries (token, prefix, scoped phrase, infix, boolean + metadata + JSON attribute + time range) and sampled trace/thread loads pass **exact DuckDB parity on all three profiles** (counts, newest-20 IDs and order, payload SHA-256). Storage at 20,000 spans, seed `20261203`, local `--data-dir`, one compacted run:
+
+| Profile | Raw payload | Stored total | Parquet | FTS | Raw ÷ stored | Raw ÷ Parquet |
+|---|---:|---:|---:|---:|---:|---:|
+| `chat` | 424.97 MB | 144.13 MB | 45.82 MB | 97.47 MB | 2.95× | 9.28× |
+| `tools` | 507.78 MB | 128.84 MB | 48.92 MB | 79.17 MB | 3.94× | 10.38× |
+| `mixed` | 449.02 MB | 143.93 MB | 48.90 MB | 94.22 MB | 3.12× | 9.18× |
+
+Read it honestly: Parquet compresses the repeated context about 9–10×, but on this dataset the full-text index is about twice the size of the Parquet data it indexes, so index size is the first thing this dataset says to work on. Latency numbers for this dataset are not published yet.
+
 ### Scorecard
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
@@ -204,6 +223,9 @@ Kura accepts standard binary OTLP/protobuf (`gzip`/`zstd`), OTLP/JSON, GenAI sem
 ```bash
 # Bench v2: realistic 45k-vocabulary complex text search vs DuckDB 2.0.1 (local --data-dir, zero Docker!)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Realistic shared-context agent traces: storage breakdown + exact DuckDB parity (zero Docker)
+uv run scripts/bench_realistic.py --spans 20000 --profile mixed   # also: --profile chat | tools
 
 # Start local S3 (VersityGW with conditional PUTs) and Postgres (for Zenith)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait

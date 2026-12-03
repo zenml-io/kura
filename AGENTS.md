@@ -20,8 +20,9 @@ Instructions for coding agents working in `zenml-io/kura`.
   - Supports S3-only mode (default), single-process local disk mode (`--data-dir ./traces` via `LocalCasStore` + `.kura.lock`, zero Docker required), and stdio MCP mode (`--mcp-stdio`, 10 tools including `kura_aggregate`).
 - `examples/` — Standalone PEP 723 Python scripts (`otel_agent_demo.py` for OTLP ingest; `kura_swarm.py` for external thread classification -> `POST /v1/annotations` -> `POST /v1/aggregate`).
 - `src/kura_bench/` — Frozen Phase 1 deterministic AI agent trace generator, DuckDB truth oracle, transparent `S3Proxy` (wire byte/request accounting, RTT injection, PUT fault injection), and engine adapters (`kura_adapter.py`, `zenith_baseline.py`, `duckdb_baseline.py`).
-- `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
+- `tests/` — Unit tests for the generator, DuckDB oracle, `S3Proxy`, the file length check, and the realistic dataset generator (`test_bench_realistic.py`).
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
+- `scripts/bench_realistic.py` + `scripts/realistic_dataset.py` — Realistic agent-trace benchmark: seeded generator of multi-turn conversations whose prompts resend shared context (2–20 KB system prompts, tool schemas, growing history), heavy-tailed tool outputs, reused KB chunks, 0.2–2 MB base64 blobs, long-running and late eval spans (`--profile chat|tools|mixed`); prints raw bytes, `/v1/stats` storage breakdown and compression ratio, then checks 10 `POST /v1/search` queries plus trace/thread loads for exact DuckDB parity (local `--data-dir`). Validate every layout/read-path change on this dataset as well as Bench v2 or Phase 1, never on one dataset alone.
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
 - `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
 - `scripts/check_file_length.py` — CI check that no non-ignored `.rs`/`.py` file exceeds 1000 lines, with a shrink-only `BASELINE` list of the files that predate the rule.
@@ -46,6 +47,9 @@ uv run pytest tests/ -v
 
 # Bench v2: realistic-vocabulary complex search + DuckDB parity (local --data-dir, zero Docker)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Realistic agent traces (shared-context prompts, tool output, blobs): storage breakdown + DuckDB parity
+uv run scripts/bench_realistic.py --spans 20000 --profile mixed   # also: --profile chat | tools
 
 # Bench v2 + ClickHouse text-index baseline (embedded chdb, zero Docker)
 uv run scripts/bench_clickhouse.py --spans 20000
