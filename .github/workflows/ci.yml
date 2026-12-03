@@ -26,6 +26,78 @@ jobs:
         run: cargo test --locked
       - name: Check release binary build
         run: cargo check --release --locked
+      # `everystate conform`: the real Rust code's DST trace must be a behaviour of the TLA+ spec.
+      - name: Export DST conform trace
+        run: KURA_DST_TRACE="$RUNNER_TEMP/kura_dst_trace.jsonl" cargo test --locked dst_export_conform_trace
+      - name: Cache `everystate` 0.4.2
+        id: everystate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-0.4.2-${{ runner.os }}
+      - name: Install `everystate` 0.4.2
+        if: steps.everystate-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! everystate --version 2>/dev/null | grep -qx 'everystate 0.4.2'; then
+            cargo install everystate --version 0.4.2 --locked --force
+          fi
+          everystate --version
+      - name: Check DST trace conforms to `formal/KuraManifestProtocol.tla`
+        working-directory: .
+        run: >-
+          everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4
+          -trace "$RUNNER_TEMP/kura_dst_trace.jsonl" formal/KuraManifestProtocol.tla
+
+  formal-model:
+    name: TLA+ model check (`KuraManifestProtocol${{ matrix.config }}.cfg`)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ["", ".annotations", ".spans", ".core"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache `everystate` 0.4.2
+        id: everystate-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/everystate
+          key: everystate-0.4.2-${{ runner.os }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.everystate-cache.outputs.cache-hit != 'true'
+      - name: Install `everystate` 0.4.2
+        if: steps.everystate-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! everystate --version 2>/dev/null | grep -qx 'everystate 0.4.2'; then
+            cargo install everystate --version 0.4.2 --locked --force
+          fi
+          everystate --version
+      - name: Run `everystate` (exhaustive, all invariants)
+        run: >-
+          everystate -workers 4 -deadlock
+          -config "formal/KuraManifestProtocol${{ matrix.config }}.cfg"
+          formal/KuraManifestProtocol.tla
+
+  manifest-sync:
+    name: TLA+ model drift guard (`scripts/check_manifest_sync.py`)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+      - name: Check model sync commit against covered Rust files
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            uv run scripts/check_manifest_sync.py --base "origin/$BASE_REF"
+          else
+            uv run scripts/check_manifest_sync.py
+          fi
 
   python:
     name: Python (`kura-bench`)
