@@ -144,7 +144,7 @@ fn span_predicate_schema() -> Value {
 fn tool_definitions() -> Value {
     let pred = span_predicate_schema();
     let step_pattern = step_pattern_schema(&pred);
-    json!([
+    let mut tools = json!([
         {
             "name": "kura_stats",
             "description": "Return live Kura engine stats (generation, run counts, total rows, storage breakdown, cache hit metrics).",
@@ -390,7 +390,11 @@ fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(crate::rules_mcp::tool_definitions());
+    }
+    tools
 }
 
 /// What the MCP caller may do. On HTTP `/mcp` this comes from the caller's token; stdio gets
@@ -570,7 +574,10 @@ async fn execute_tool(
             let sql = crate::auth::with_duckdb_auth(sql, source, base_url, access.auth_enforced);
             Ok(json!({ "sql": sql }))
         }
-        other => Err(ToolCallErr::UnknownTool(format!("unknown MCP tool '{other}'"))),
+        other => match crate::rules_mcp::execute(engine, other, args, access.allow_writes).await {
+            Some(res) => res.map_err(ToolCallErr::Execution),
+            None => Err(ToolCallErr::UnknownTool(format!("unknown MCP tool '{other}'"))),
+        },
     }
 }
 

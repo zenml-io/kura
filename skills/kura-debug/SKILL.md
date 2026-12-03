@@ -33,7 +33,7 @@ Agent bugs frequently hide behind `ok` root spans or retry storms. Pick the narr
 - **Tool retry loops:** `kura_query_traces` with `min_repeat_tool_loop: 3`.
 - **Stuck growing-token agents or runaway spend:** `kura_query_traces` with `stuck_agent: {"min_growing_steps": 4, "require_no_final_ok": true}` or `min_total_cost_usd`.
 - **In-flight or stalled runs:** `kura_query_traces` with `open: {"idle_for_ms": 600000}`.
-- **Missing safety step:** `kura_query_traces` with `ordering: {"first": ..., "second": ..., "must_precede": false}`.
+- **Missing safety step:** `kura_query_traces` with `ordering: {"first": ..., "second": ..., "must_precede": false}` (add `within_ms` for "within N ms"). Existing rule verdicts: `kura_search` with `label.rule:<name>:violation`; `kura_list_rules` lists the saved rules.
 - **Ordered behaviour (failed then retried, N identical calls in a row, a step that never happened before/after another):** `kura_query_traces` with `step_pattern` (see `references/query-cheatsheet.md`); hits return the matched `step_index` positions in `step_match`.
 - **Frustrated multi-turn sessions:** `kura_query_threads` with `min_repeated_prompts: 2` or `ended_after_error: true`.
 - **Known error text, refusal phrases, JSON attrs, or scores:** `kura_search` with `"return": "traces"` (use `"count": "bound"` when sampling large stores quickly). Remember boolean operators `AND`, `OR`, `NOT` must be uppercase.

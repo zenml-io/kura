@@ -68,6 +68,13 @@ const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
     ("GET", "/v1/changes", 200, [U, F, A, A]),
     ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A]),
     ("GET", "/v1/search/spans", 200, [U, F, A, A]),
+    ("GET", "/v1/rules", 200, [U, F, A, A]),
+    ("POST", "/v1/rules", 201, [U, F, F, A]),
+    ("POST", "/v1/rules/dry-run", 200, [U, F, A, A]),
+    ("GET", "/v1/rules/{name}", 200, [U, F, A, A]),
+    ("PUT", "/v1/rules/{name}", 200, [U, F, F, A]),
+    ("DELETE", "/v1/rules/{name}", 200, [U, F, F, A]),
+    ("POST", "/v1/rules/{name}/backfill", 200, [U, F, F, A]),
 ];
 
 pub(crate) fn cli_tokens() -> AuthConfig {
@@ -175,7 +182,20 @@ async fn seed(addr: SocketAddr) -> Fixture {
     let batch = json!({"spans": [span_json(&fx.trace_id, fx.thread_id, "matrixbot")]});
     let (status, resp) = send(addr, "POST", "/v1/ingest", Some(ADMIN), Some(&batch.to_string()), true).await;
     assert_eq!(status, 200, "seed ingest: {resp}");
+    let (status, resp) = send(addr, "POST", "/v1/rules", Some(ADMIN), Some(&matrix_rule(MATRIX_RULE).to_string()), true).await;
+    assert_eq!(status, 201, "seed rule: {resp}");
     fx
+}
+
+const MATRIX_RULE: &str = "matrix-rule";
+
+fn matrix_rule(name: &str) -> Value {
+    json!({"name": name, "traces": {"no_node": {"status": "error"}}, "match_means": "pass"})
+}
+
+/// A fresh rule name, so repeated allowed creates and deletes keep returning success.
+fn fresh_rule_name() -> String {
+    format!("m-{}", ulid::Ulid::new().to_string().to_ascii_lowercase())
 }
 
 /// File name of a live run. Looked up per request because `/v1/compact` replaces runs.
@@ -189,6 +209,9 @@ async fn live_run_file(addr: SocketAddr) -> String {
 
 /// A request body that the route accepts with `200`.
 fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
+    if method == "PUT" {
+        return Some(matrix_rule(MATRIX_RULE).to_string());
+    }
     if method != "POST" {
         return None;
     }
@@ -205,13 +228,22 @@ fn matrix_body(method: &str, route: &str, fx: &Fixture) -> Option<String> {
         "/mcp" => json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
         "/v1/spans/filter" => json!({"agent": "matrixbot", "status": "ok", "window_start_ms": 0, "window_end_ms": i64::MAX, "top_k": 10}),
         "/v1/search" => json!({"q": "agent:matrixbot"}),
+        "/v1/rules" => matrix_rule(&fresh_rule_name()),
+        "/v1/rules/dry-run" => json!({"rule": matrix_rule("draft")}),
         _ => json!({}),
     };
     Some(body.to_string())
 }
 
-async fn matrix_path(addr: SocketAddr, route: &str, fx: &Fixture) -> String {
-    let mut path = route.replace("{trace_id}", &fx.trace_id).replace("{thread_id}", fx.thread_id);
+async fn matrix_path(addr: SocketAddr, method: &str, route: &str, fx: &Fixture) -> String {
+    let mut path = route.replace("{trace_id}", &fx.trace_id).replace("{thread_id}", fx.thread_id).replace("{name}", MATRIX_RULE);
+    if method == "DELETE" {
+        // Each allowed `DELETE` removes its own throwaway rule, so the fixture rule survives.
+        let name = fresh_rule_name();
+        let (status, resp) = send(addr, "POST", "/v1/rules", Some(ADMIN), Some(&matrix_rule(&name).to_string()), true).await;
+        assert_eq!(status, 201, "{resp}");
+        path = route.replace("{name}", &name);
+    }
     if path.contains("{run_file}") {
         path = path.replace("{run_file}", &live_run_file(addr).await);
     }
@@ -233,13 +265,13 @@ async fn run_matrix(addr: SocketAddr, mode: &str) {
     let fx = seed(addr).await;
     for (method, route, ok, cells) in MATRIX {
         for (cell, token) in cells.iter().zip([None, Some(INGEST), Some(READ), Some(ADMIN)]) {
-            let path = matrix_path(addr, route, &fx).await;
+            let path = matrix_path(addr, method, route, &fx).await;
             let body = matrix_body(method, route, &fx);
             let (status, resp) = send(addr, method, &path, token, body.as_deref(), false).await;
             check(*cell, *ok, status, &format!("{mode}: {method} {path} token={token:?}\n{resp}"));
         }
         // An unknown token never gets past a protected route.
-        let path = matrix_path(addr, route, &fx).await;
+        let path = matrix_path(addr, method, route, &fx).await;
         let body = matrix_body(method, route, &fx);
         let (status, _) = send(addr, method, &path, Some("not-a-real-token"), body.as_deref(), false).await;
         check(if cells[0] == A { A } else { U }, *ok, status, &format!("{mode}: {method} {route} bad token"));
@@ -292,13 +324,13 @@ async fn off_loopback_without_tokens_fails_closed_and_loopback_stays_open() {
     let fx = seed(lo).await;
     let (off, off_srv) = spawn(eng.clone(), Authenticator::new(&AuthConfig::default(), false).unwrap()).await;
     for (method, route, ok, cells) in MATRIX {
-        let path = matrix_path(lo, route, &fx).await;
+        let path = matrix_path(lo, method, route, &fx).await;
         let body = matrix_body(method, route, &fx);
         let (status, _) = send(off, method, &path, Some(ADMIN), body.as_deref(), false).await;
         check(if cells[0] == A { A } else { U }, *ok, status, &format!("off-loopback no tokens: {method} {route}"));
     }
     for (method, route, ok, _) in MATRIX {
-        let path = matrix_path(lo, route, &fx).await;
+        let path = matrix_path(lo, method, route, &fx).await;
         let body = matrix_body(method, route, &fx);
         let (status, resp) = send(lo, method, &path, None, body.as_deref(), false).await;
         check(A, *ok, status, &format!("loopback no tokens: {method} {route}\n{resp}"));
@@ -511,6 +543,8 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
         ("kura_diff_traces", json!({"trace_a": "01JEZ0000000000000000000AA", "trace_b": "01JEZ0000000000000000000AB"})),
         ("kura_trace_variants", json!({"sequence_by": "name", "collapse_repeats": true})),
         ("kura_duckdb_view_sql", json!({})),
+        ("kura_list_rules", json!({})),
+        ("kura_dry_run_rule", json!({"rule": matrix_rule("draft")})),
     ];
     for (tool, args) in &read_tools {
         let body = call(tool, args.clone());
@@ -525,6 +559,17 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
     assert!(as_reader.contains("\"isError\":true") && as_reader.contains("forbidden"), "{as_reader}");
     let (_, as_admin) = send(addr, "POST", "/mcp", Some(ADMIN), Some(&annotate), true).await;
     assert!(as_admin.contains("\"isError\":false"), "{as_admin}");
+    for (tool, args) in [
+        ("kura_save_rule", json!({"rule": matrix_rule("mcp-rule")})),
+        ("kura_backfill_rule", json!({"name": "mcp-rule"})),
+        ("kura_delete_rule", json!({"name": "mcp-rule"})),
+    ] {
+        let body = call(tool, args);
+        let (_, as_reader) = send(addr, "POST", "/mcp", Some(READ), Some(&body), true).await;
+        assert!(as_reader.contains("\"isError\":true") && as_reader.contains("forbidden"), "{tool}: {as_reader}");
+        let (_, as_admin) = send(addr, "POST", "/mcp", Some(ADMIN), Some(&body), true).await;
+        assert!(as_admin.contains("\"isError\":false"), "{tool}: {as_admin}");
+    }
     stop(eng, srv).await;
 }
 

@@ -45,12 +45,12 @@ const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
-    engine: Arc<Kura>,
+    pub(crate) engine: Arc<Kura>,
     ingest_sem: Arc<Semaphore>,
     tail_sem: Arc<Semaphore>,
 }
 
-fn map_err(e: KuraError) -> Response {
+pub(crate) fn map_err(e: KuraError) -> Response {
     match e {
         KuraError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
         KuraError::ReadOnly(msg) => (StatusCode::METHOD_NOT_ALLOWED, msg).into_response(),
@@ -130,7 +130,7 @@ pub fn router_with_auth(engine: Arc<Kura>, auth: Arc<Authenticator>) -> Router {
 
 /// Every HTTP route. Each needs a matching `auth::ROUTE_POLICY` entry (enforced by tests).
 pub(crate) fn route_table() -> RouteTable<ServerState> {
-    RouteTable::default()
+    crate::rules_http::add_routes(RouteTable::default())
         .get("/", handle_ui)
         .get("/metrics", handle_metrics)
         .get("/v1/healthz", handle_healthz)
