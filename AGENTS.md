@@ -13,7 +13,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 
 ## Repository Structure
 
-- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`, `fuzz_tests`).
+- `kura-engine/` — Rust storage engine and HTTP/OTLP/MCP server (`model`, `store`, `local_store`, `disk_cache`, `bloom`, `index`, `run`, `catalog`, `search`, `aggregate`, `query`, `trajectory`, `mcp`, `wire`, `metrics`, `engine`, `server`, `dst`, `fuzz_tests`, plus `http_util`, `sidecar_guard`, and the `fuzzing`-feature-gated `fuzz_api` harnesses behind the `cargo-fuzz` targets in `kura-engine/fuzz/`).
   - Every `.krun` object uses a footer-last Parquet-polyglot layout (`[row_groups | routes | filter | fts_v3 | cols_v2 | parquet_footer]`), so DuckDB, PyArrow, and Polars read live runs directly via `GET /v1/duckdb/view.sql` (`kura_spans`, `kura_traces`, `kura_threads`, plus `kura_annotations` over cached `/v1/annotations.parquet`) with zero extra bytes.
   - Late evaluator scores/labels (targeting traces, spans, or whole `thread_id`s) live in immutable compacted `annotations/{ulid}.kannot` objects referenced in `CURRENT` (v2 manifest with persisted `retired_runs`, `recent_ops`, and `revoked_run_ids`).
   - Read/search/aggregate/pattern/export queries are guarded by `--max-concurrent-queries` (`429 Too Many Requests` + `Retry-After: 1`) and `--query-timeout-secs` (`504 Gateway Timeout`).
@@ -40,6 +40,12 @@ cd kura-engine && CARGO_BUILD_JOBS=6 cargo build --release && cp target/release/
 
 # Longer deterministic fuzz / differential campaigns (stable toolchain; default budget runs in `cargo test`)
 cd kura-engine && KURA_FUZZ_ITERS=10 KURA_FUZZ_SEED=$RANDOM cargo test --locked fuzz_tests
+
+# Coverage-guided libFuzzer targets (nightly + `cargo install cargo-fuzz --locked`; ASan by default).
+# Targets, input layouts, and asserted invariants: kura-engine/fuzz/README.md. Max 2 fuzz jobs at once.
+# Put minimised crash inputs in kura-engine/fuzz/regressions/<target>/ so `cargo test` replays them.
+cd kura-engine && mkdir -p fuzz/corpus/query_requests && CARGO_BUILD_JOBS=2 cargo +nightly fuzz run query_requests \
+  fuzz/corpus/query_requests fuzz/seeds/query_requests -- -dict=fuzz/dict/json.dict -max_total_time=300 -rss_limit_mb=2048 -timeout=30
 
 # Python harness tests (run serially; never pass -n auto or -n > 4)
 uv run pytest tests/ -v

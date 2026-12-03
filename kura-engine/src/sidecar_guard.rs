@@ -113,9 +113,14 @@ pub(crate) fn validate_routes(routes: &RoutesSidecar) -> Result<()> {
 ///
 /// `parquet` 55 pre-allocates `Vec::with_capacity(list_size)` straight from the wire, so one
 /// corrupt list header asks the allocator for hundreds of GiB (~408 B x 2^31 `ColumnChunk`s) and
-/// aborts the process. Walking the encoding first guarantees every list/map/binary length fits
-/// in the bytes that remain, which bounds what the real decoder can allocate to a small
-/// multiple of the footer size.
+/// aborts the process. Walking the encoding first rejects truncated footers and any list, map,
+/// or binary whose declared length cannot fit in the bytes that remain.
+///
+/// This is a mitigation, not a full fix: the walk follows the wire types the bytes *declare*,
+/// while `parquet` reads each known field id as the type its schema *expects*. A footer whose
+/// field header was corrupted into a different wire type still desynchronises the real decoder
+/// (see "Open findings" in `fuzz/README.md`); closing that needs a schema-aware decoder, i.e. a
+/// `parquet` upgrade, or an integrity checksum over the sidecar.
 pub(crate) fn validate_thrift_compact(buf: &[u8], what: &str) -> Result<()> {
     ThriftWalker { buf }
         .skip_struct(0)

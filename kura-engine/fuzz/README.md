@@ -66,4 +66,29 @@ can plant a hostile length prefix deep inside a valid sidecar.
 - `regressions/<target>/` - minimised crash inputs. Dropping a file here makes it a permanent
   stable-toolchain test (`fuzz_api::replay_tests`); no test code needs to change.
 
+- `open-findings/<target>/` - minimised reproducers for findings that are **not fixed yet**.
+  They still crash the target, so they are not replayed by `cargo test`.
+
 Working corpora (`corpus/`), raw crash artifacts (`artifacts/`), and `target/` are gitignored.
+
+## Findings so far
+
+Fixed (inputs in `regressions/`, replayed by `cargo test`):
+
+| Input | What happened | Fix |
+|---|---|---|
+| `krun_object/fst-corrupt-node-lookup-assert` | one corrupt byte in an FTS dictionary made the `fst` crate assert during a term lookup | FSTs are CRC-verified when the dictionary is decoded (`sidecar_guard::open_verified_fst`) |
+| `krun_sidecars/parquet-thrift-footer-read-double-oob` | `parquet` 55 Thrift reader sliced past a truncated footer (`thrift.rs:236`) on the query task | footer is pre-walked and decoded under `catch_decoder_panic` |
+| `krun_sidecars/parquet-thrift-footer-list-875gib-alloc` | corrupt list length in the footer made `parquet` request an 875 GiB `Vec` and abort | `validate_thrift_compact` rejects lengths that cannot fit in the remaining bytes |
+| `krun_object/routes-inverted-thread-range-slice-panic` | routes sidecar with `lo > hi` for a thread panicked `/v1/traces/query` (`trajectory.rs`) | `validate_routes` at decode, plus a clamp at the slice |
+| `krun_object/parquet-rle-data-page-assert` | corrupt data page trips an assert in `parquet`'s RLE decoder | none needed: it runs in `spawn_blocking`, and the engine already turns the `JoinError` into an error for that query |
+
+Open (inputs in `open-findings/`):
+
+- `krun_sidecars/parquet-thrift-footer-type-confusion-alloc` - a footer whose field header was
+  corrupted to a different Thrift wire type (e.g. `row_groups` declared as `i16`) makes
+  `parquet` 55 read a list header from scalar bytes and `Vec::with_capacity` up to ~137 GiB,
+  which aborts the process. The pre-walk cannot see this without the Parquet schema. Needs a
+  `parquet` release whose Thrift decoder bounds list allocations (not verified here) or a checksum over the routes
+  sidecar. Until then the `krun_*` targets hit it within a minute or two; run them with
+  `-fork=1 -ignore_crashes=1 -ignore_ooms=1` to keep going and collect other crashes.
