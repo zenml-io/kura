@@ -31,4 +31,4 @@ Install them into another repo with `npx skills add zenml-io/kura` or copy the `
 - [Architecture overview](ARCHITECTURE.md) — File layout, `CURRENT` manifest protocol, sidecar design, and benchmark comparisons.
 - [Formal verification](FORMAL_VERIFICATION.md) — TLA+ specification and deterministic simulation testing for single-writer fencing, retirement grace windows, and orphan garbage collection.
 - [`CURRENT` manifest scaling](MANIFEST_SCALING.md) — Measured commit and query latency as live runs accumulate, plus retention/sharding guidance.
-- [Manifest v3 design proposal](design/MANIFEST_V3.md) — Proposed segmented `CURRENT` so commit cost stops growing with retained runs (design only, not implemented).
+- [Manifest v3 design proposal](MANIFEST_V3.md) — Proposed segmented `CURRENT` so commit cost stops growing with retained runs (design only, not implemented).

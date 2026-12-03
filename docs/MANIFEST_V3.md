@@ -11,7 +11,7 @@ Bloom filters. Every commit (WAL ingest, compaction, retention, delete, annotati
 the GC fencing no-op CAS) clones, re-encodes and re-uploads all of it, and every replica
 re-downloads all of it when the ETag changes.
 
-Measured numbers, quoted from [`MANIFEST_SCALING.md`](../MANIFEST_SCALING.md) (local `--data-dir`,
+Measured numbers, quoted from [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md) (local `--data-dir`,
 no network, 3,000 traces per run):
 
 | Live runs | `CURRENT` size | Bytes / run | 1-span commit p50 |
@@ -28,18 +28,18 @@ at 1,205 runs) are not the problem; the commit path and replica bandwidth are.
 
 **Goals.** Commit cost independent of retained run count; replicas fetch only what changed; v2
 data readable in place; old binaries cannot corrupt a v3 prefix; no weakening of the five
-invariants in [`FORMAL_VERIFICATION.md`](../FORMAL_VERIFICATION.md).
+invariants in [`FORMAL_VERIFICATION.md`](FORMAL_VERIFICATION.md).
 **Non-goals.** Multi-writer; changing the `.krun` layout; changing query code or HTTP APIs.
 
 ## 2. What v2 is today (the contract v3 must preserve)
 
-`Manifest` (`catalog.rs:76-95`), serialized as one JSON object by `encode_manifest`:
+`Manifest` (`catalog.rs:87-105`), serialized as one JSON object by `encode_manifest`:
 
 | Field | Growth | Who relies on it |
 | --- | --- | --- |
-| `version: u16` (= 2) | fixed | `decode_manifest` rejects `0` and anything `> 2` (`catalog.rs:2016`) |
-| `generation: u64` | fixed | receipts, pins (`retired_at_gen`), GC CAS reconcile (`generation >= target`) |
-| `fence_nonce: String` | fixed | single-writer fencing; checked first in `reconcile_current` (`catalog.rs:968`) |
+| `version: u16` (= 2) | fixed | `decode_manifest` rejects `0` and anything `> 2` (`catalog.rs:1999`) |
+| `generation: u64` | fixed | receipts, pins (`retired_at_gen`), GC / zero-match GDPR `fencing_cas` reconcile (`generation >= target`) |
+| `fence_nonce: String` | fixed | single-writer fencing; checked first in `reconcile_current` (`catalog.rs:985`) |
 | `live_runs: Vec<RunRef>` | **~10–25 KB per compacted run** | every query, compaction input selection, retention, GC protected set |
 | `recent_receipts` | capped 1,000 | ingest idempotency (`batch_id` + digest), survives failover |
 | `retired_runs: Vec<RetiredRunEntry>` | pruned after grace | failover-safe grace window; retired `.kannot` use `parquet_http_len = 0` |
@@ -133,7 +133,7 @@ SegmentRef {
 Effective live set = `tail_runs` ∪ runs of every listed segment. The in-memory `Manifest` keeps
 exposing a materialized `live_runs`, so `search`, `query`, `/v1/runs` and `view.sql` do not
 change. Retired segments reuse `retired_runs` with `parquet_http_len = 0`, exactly like retired
-`.kannot` objects today (`catalog.rs:1556-1564`), so they inherit persistence across failover,
+`.kannot` objects today (`catalog.rs:1541-1547`), so they inherit persistence across failover,
 the grace window, and GC protection with no new field.
 
 ### 4.3 Segment format and expected sizes
@@ -157,7 +157,7 @@ Estimates (arithmetic shown; none of this is measured):
 
 "Flat" therefore means: independent of run count for practical purposes, strictly 4 B per sealed
 run. It also requires removing O(runs) *in-memory* work per commit: `gate.manifest.clone()`
-(`catalog.rs:1034`) copies every Bloom today. Segments must be shared as `Arc<Segment>`.
+(`catalog.rs:1050`) copies every Bloom today. Segments must be shared as `Arc<Segment>`.
 
 ### 4.4 Segment lifecycle
 
@@ -174,8 +174,10 @@ run. It also requires removing O(runs) *in-memory* work per commit: `gate.manife
 
 All commits hold `publish_gate` as today. Every v3 commit records an `op_id` in `recent_ops`,
 and **reconciliation reads the root only**: "is my `op_id` present" (or, for WAL, "is my run in
-`tail_runs`"). It never needs to fetch a segment. This replaces the v2 compaction predicate
-"all new ids in `live_runs`", which the root can no longer answer.
+`tail_runs`"). It never needs to fetch a segment. This replaces both the v2 compaction predicate
+("all new ids in `live_runs`") and the `fencing_cas` reconcile predicate used by GC and zero-match
+GDPR delete (`catalog.rs:710-750`, which compares `(live_runs, annotation_runs)` ids and must
+instead compare `(tail_runs, segments, annotation_runs)` or record an `op_id`).
 
 **WAL ingest** (same two requests as v2):
 1. Build run, register key in `in_flight_uploads`, `PUT runs/{ulid}.krun` (`If-None-Match`).
@@ -218,12 +220,15 @@ CAS names it.
 - **Reader pins.** Unchanged for runs: a pinned `Arc<Manifest>` holds `Arc<Segment>`s in RAM, and
   queries never read `.kseg` objects, so segments need no `Weak` or range-pin tracking.
 - **Grace window.** A retired `.kseg` is kept for `retired_deletion_grace_secs`, protecting a
-  replica that fetched the previous root and is still fetching its segments. The existing
+  replica that fetched the previous root and is still fetching its segments. As in PR `#30`
+  (`catalog.rs:490-509`), when a writer adopts a newly seen persisted retired segment (after a
+  delayed retiring PUT or failover), it floors its local `retired_at_ms` at `now_ms` unless the
+  segment is in `revoked_run_ids`, so replicas still get the full grace window. The existing
   assumption ("replica poll + query finishes within grace") gains one clause: root GET plus
   segment GETs finish within grace. Past that, the 404 rule above makes the replica retry rather
   than serve a wrong view.
 - **GDPR.** `reclaim_revoked_immediately` already targets every locally retired key
-  (`catalog.rs:1667-1676`), so retired segments that still name an erased run (ids, min/max
+  (`catalog.rs:1649-1689`), so retired segments that still name an erased run (ids, min/max
   `thread_id`, Blooms) are purged with it rather than waiting out grace.
 
 ## 7. Orphan GC and what could be deleted too early
@@ -392,11 +397,11 @@ Every PR touching the covered files follows `.agents/skills/verify-kura-manifest
 
 ## 13. Things found in the current tree that affect this work
 
-- The TLA+ model and the skill's sync record point at `9d8d134`, but the covered files have
-  changed heavily since, and the model has no annotation objects, `recent_ops`,
-  `revoked_run_ids` or `replace_runs_and_annotations` action. The v3 spec work has to start by
-  re-syncing v2 (phase 1).
+- The TLA+ model and the skill's sync record point at `9d8d134`, while the covered files have
+  changed heavily since (annotations, `recent_ops`, `revoked_run_ids`, `replace_runs_and_annotations`,
+  zero-match GDPR `fencing_cas` in `#29`, and delayed-PUT grace flooring in `#30`). Issue `#8` is
+  bringing the v2 TLA+ model back in sync first; v3 spec work builds on top of `#8`.
 - `ReplicaRefresh` and `WriterBOpen` are single atomic steps in the model; v3 makes both
   multi-step, which is where the new interleavings are.
 - A manifest decode error during reconcile returns before `fenced_out` is set
-  (`catalog.rs:965-968`), which is why a stale v2 writer would stay `ready` (§8).
+  (`catalog.rs:981-985`), which is why a stale v2 writer would stay `ready` (§8).
