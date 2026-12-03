@@ -133,18 +133,31 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def start_kura(bin_path: Path, data_dir: Path, port: int) -> subprocess.Popen[bytes]:
-    proc = subprocess.Popen(
-        [str(bin_path), "--data-dir", str(data_dir), "--listen", f"127.0.0.1:{port}", "--auto-compact-wal-runs", "0"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    b2.wait_ready(port, proc)
-    return proc
+def start_kura(bin_path: Path, data_dir: Path, port: int, log_path: Path) -> subprocess.Popen[bytes]:
+    with log_path.open("ab") as log_file:
+        proc = subprocess.Popen(
+            [str(bin_path), "--data-dir", str(data_dir), "--listen", f"127.0.0.1:{port}", "--auto-compact-wal-runs", "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+        )
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/healthz", timeout=1) as r:
+                if r.status == 200:
+                    return proc
+        except Exception:
+            if proc.poll() is not None:
+                tail = log_path.read_text(errors="replace")[-4000:] if log_path.exists() else ""
+                raise RuntimeError(f"kura exited early ({proc.returncode}): {tail}")
+            time.sleep(0.05)
+    proc.terminate()
+    raise RuntimeError("kura healthz timeout")
 
 
-def post_json(url: str, payload: dict[str, Any], timeout: float = 600.0) -> Any:
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+def post_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 600.0) -> Any:
+    data = b"" if payload is None else json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 
@@ -221,22 +234,22 @@ def main() -> int:
     failures: list[str] = []
     gen = rd.RealisticGenerator(args.seed, args.profile)
     with tempfile.TemporaryDirectory() as td:
-        data_dir, port = Path(td) / "kura_data", free_port()
+        data_dir, port, log_path = Path(td) / "kura_data", free_port(), Path(td) / "kura.stderr.log"
         base = f"http://127.0.0.1:{port}"
-        proc = start_kura(args.bin, data_dir, port)
+        proc = start_kura(args.bin, data_dir, port, log_path)
         try:
             t0 = time.perf_counter()
             info = ingest(base, gen, args.spans)
             ing_s = time.perf_counter() - t0
             t0 = time.perf_counter()
-            b2.http_json(f"{base}/v1/compact", method="POST")
+            post_json(f"{base}/v1/compact", timeout=600.0)
             cmp_s = time.perf_counter() - t0
             stats = b2.http_json(f"{base}/v1/stats")
 
             # Restart so reads start from disk, exactly like Bench v2.
             proc.terminate()
             proc.wait(timeout=30)
-            proc = start_kura(args.bin, data_dir, port)
+            proc = start_kura(args.bin, data_dir, port, log_path)
 
             con = duckdb.connect(":memory:")
             if args.duckdb_threads > 0:
@@ -307,7 +320,8 @@ def main() -> int:
             for kind, counts, order in (("trace", info["trace_spans"], "start_time_ms, span_id"), ("thread", info["thread_spans"], "turn_index, start_time_ms, span_id")):
                 ids = sorted(counts)
                 biggest = max(ids, key=lambda i: (info["id_bytes"][i], i))
-                for ident in [biggest] + pick.sample(ids, min(args.samples - 1, len(ids))):
+                others = [i for i in ids if i != biggest]
+                for ident in [biggest] + pick.sample(others, min(args.samples - 1, len(others))):
                     kura_ms, k_spans = median_ms(lambda: get_ndjson(f"{base}/v1/{kind}s/{ident}"))
                     # Kura returns canonical (ULID) IDs; look the same rows up in DuckDB by them.
                     key = k_spans[0][f"{kind}_id"] if k_spans else ident
