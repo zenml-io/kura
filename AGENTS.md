@@ -22,6 +22,7 @@ Instructions for coding agents working in `zenml-io/kura`.
 - `tests/` — Unit tests for the generator, DuckDB oracle, and `S3Proxy`.
 - `scripts/bench_complex_search.py` — Bench v2: realistic 45k-vocabulary complex text search (`POST /v1/search`) & DuckDB 2.0.1 parity benchmark in local `--data-dir` mode (no Docker needed).
 - `scripts/bench_manifest_scale.py` — Measures `CURRENT` size, 1-span commit latency, search fan-out and trace lookup latency as live runs accumulate (local `--data-dir`); results in `docs/MANIFEST_SCALING.md`.
+- `scripts/bench_clickhouse.py` — Bench v2 + ClickHouse: same dataset loaded into embedded ClickHouse 26.x (`chdb`, PEP 723 deps) with `text` indexes; asserts Kura = ClickHouse = DuckDB on counts and newest-20 IDs/order.
 - `scripts/generate_charts.py` — Regenerates `docs/assets/benchmark_latency.svg`, `docs/assets/storage_and_read_amp.svg`, and `docs/assets/scale_1m.svg` from verified benchmark numbers.
 - `formal/` — TLA+ specification (`KuraManifestProtocol.tla` + `.cfg`) checked with `everystate 0.4.2`; governed by `.agents/skills/verify-kura-manifest-protocol/SKILL.md`.
 - `docs/` — User-facing documentation ([`docs/README.md`](docs/README.md), `quickstart.md`, `instrumentation.md`, `querying.md`, `mcp.md`, `operations.md`, `reference.md`) plus internal architecture (`ARCHITECTURE.md`), TLA+ verification notes (`FORMAL_VERIFICATION.md`), and manifest scaling measurements (`MANIFEST_SCALING.md`).
@@ -43,6 +44,9 @@ uv run pytest tests/ -v
 
 # Bench v2: realistic-vocabulary complex search + DuckDB parity (local --data-dir, zero Docker)
 uv run scripts/bench_complex_search.py --spans 20000
+
+# Bench v2 + ClickHouse text-index baseline (embedded chdb, zero Docker)
+uv run scripts/bench_clickhouse.py --spans 20000
 
 # Run full 50k benchmark + OTLP + 200 MB stress + fault suite (requires docker compose services up)
 docker compose -f deploy/docker-compose.bench.yml up -d --wait
