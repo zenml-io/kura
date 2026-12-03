@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"kura_annotate","arguments":{"trace_id":"000000000000000000000000000003e9","key":"correctness","score":0.5,"label":"ok","comment":"c"}}}

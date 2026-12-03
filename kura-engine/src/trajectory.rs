@@ -4,194 +4,22 @@
 //! `ColsSidecar` v2 (`KRCL2`) + `Annotation` logs with ZERO Parquet payload reads.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::catalog::{effective_annotations, Manifest};
 use crate::model::{
-    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span, SpanId, SpanPredicate,
+    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span, SpanId,
     ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse, TraceDiffRequest,
     TraceDiffResponse, TraceId, TracePatternHit, TracePatternQuery, TracePatternResponse,
     TraceStepSummary,
 };
 use crate::query::execute_trace_detail_query;
 use crate::run::{hash_opt_text64, load_cols, load_routes, ColsSidecar, RoutesSidecar};
+use crate::step_pattern::CompiledStepPattern;
 use crate::store::RunIo;
+use crate::trace_align::{align_steps, MAX_ALIGN_CELLS};
+use crate::traj_span::{span_matches_pred, CompactSpanRef, LoadedRun};
 
 const MAX_TRAJECTORY_SCAN_SPANS: usize = 500_000;
-
-struct LoadedRun {
-    cols: Arc<ColsSidecar>,
-    routes: Arc<RoutesSidecar>,
-    ord_thread_idx: Vec<Option<u32>>,
-}
-
-/// Zero-allocation compact span reference (16 bytes vs ~250 bytes of heap `String`s).
-#[derive(Copy, Clone, Debug)]
-struct CompactSpanRef {
-    run_idx: u32,
-    ord: u32,
-}
-
-impl CompactSpanRef {
-    #[inline]
-    fn cols<'a>(&self, runs: &'a [LoadedRun]) -> &'a ColsSidecar {
-        &runs[self.run_idx as usize].cols
-    }
-
-    #[inline]
-    fn thread_id<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let lr = &runs[self.run_idx as usize];
-        lr.ord_thread_idx
-            .get(self.ord as usize)
-            .and_then(|opt| *opt)
-            .and_then(|ti| lr.routes.threads.get(ti as usize))
-            .map(|(s, _, _)| s.as_str())
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn agent<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.agent_dict
-            .get(c.agent_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn status<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.status_dict
-            .get(c.status_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn span_type<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.span_type_dict
-            .get(c.span_type_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn tool_name<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.tool_dict
-            .get(c.tool_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn model<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.model_dict
-            .get(c.model_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn name<'a>(&self, runs: &'a [LoadedRun]) -> &'a str {
-        let c = self.cols(runs);
-        c.name_dict
-            .get(c.name_ids[self.ord as usize] as usize)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn start_time_ms(&self, runs: &[LoadedRun]) -> i64 {
-        self.cols(runs).start_time_ms[self.ord as usize]
-    }
-
-    #[inline]
-    fn duration_ms(&self, runs: &[LoadedRun]) -> i64 {
-        self.cols(runs).duration_ms[self.ord as usize]
-    }
-
-    #[inline]
-    fn input_tokens(&self, runs: &[LoadedRun]) -> i32 {
-        self.cols(runs).input_tokens[self.ord as usize]
-    }
-
-    #[inline]
-    fn output_tokens(&self, runs: &[LoadedRun]) -> i32 {
-        self.cols(runs).output_tokens[self.ord as usize]
-    }
-
-    #[inline]
-    fn cost_usd(&self, runs: &[LoadedRun]) -> f64 {
-        self.cols(runs).cost_usd[self.ord as usize]
-    }
-
-    #[inline]
-    fn tool_io_hash(&self, runs: &[LoadedRun]) -> u64 {
-        self.cols(runs).tool_io_hash[self.ord as usize]
-    }
-
-    #[inline]
-    fn span_hash(&self, runs: &[LoadedRun]) -> u64 {
-        self.cols(runs).span_hash[self.ord as usize]
-    }
-
-    #[inline]
-    fn parent_hash(&self, runs: &[LoadedRun]) -> u64 {
-        self.cols(runs).parent_hash[self.ord as usize]
-    }
-}
-
-fn span_matches_pred(runs: &[LoadedRun], s: CompactSpanRef, p: &SpanPredicate) -> bool {
-    if let Some(ref a) = p.agent {
-        if !s.agent(runs).eq_ignore_ascii_case(a) {
-            return false;
-        }
-    }
-    if let Some(ref st) = p.status {
-        if !s.status(runs).eq_ignore_ascii_case(st) {
-            return false;
-        }
-    }
-    if let Some(ref ty) = p.span_type {
-        if !s.span_type(runs).eq_ignore_ascii_case(ty) {
-            return false;
-        }
-    }
-    if let Some(ref tn) = p.tool_name {
-        if !s.tool_name(runs).eq_ignore_ascii_case(tn) {
-            return false;
-        }
-    }
-    if let Some(ref m) = p.model {
-        if !s.model(runs).eq_ignore_ascii_case(m) {
-            return false;
-        }
-    }
-    if let Some(ref nm) = p.name {
-        if !s.name(runs).eq_ignore_ascii_case(nm) {
-            return false;
-        }
-    }
-    if let Some(min_d) = p.min_duration_ms {
-        if s.duration_ms(runs) < min_d {
-            return false;
-        }
-    }
-    if let Some(min_t) = p.min_input_tokens {
-        if s.input_tokens(runs) < min_t {
-            return false;
-        }
-    }
-    if let Some(min_c) = p.min_cost_usd {
-        if s.cost_usd(runs) < min_c {
-            return false;
-        }
-    }
-    true
-}
 
 fn validate_score_filter(f: &ScoreFilter) -> Result<()> {
     if f.cmp.is_some() != f.value.is_some() {
@@ -247,8 +75,8 @@ pub(crate) fn annotation_matches_filter(a: &Annotation, f: &ScoreFilter) -> bool
 fn build_ordinal_thread_indices(routes: &RoutesSidecar, n_rows: usize) -> Vec<Option<u32>> {
     let mut out = vec![None; n_rows];
     for (ti, (_, lo, hi)) in routes.threads.iter().enumerate() {
-        let start = (*lo as usize).min(n_rows);
         let end = (*hi as usize).min(n_rows);
+        let start = (*lo as usize).min(end);
         for slot in &mut out[start..end] {
             *slot = Some(ti as u32);
         }
@@ -260,8 +88,8 @@ fn build_ordinal_thread_indices(routes: &RoutesSidecar, n_rows: usize) -> Vec<Op
 fn build_ordinal_threads(routes: &RoutesSidecar, n_rows: usize) -> Vec<&str> {
     let mut out = vec![""; n_rows];
     for (th, lo, hi) in &routes.threads {
-        let start = (*lo as usize).min(n_rows);
         let end = (*hi as usize).min(n_rows);
+        let start = (*lo as usize).min(end);
         for slot in &mut out[start..end] {
             *slot = th.as_str();
         }
@@ -411,7 +239,9 @@ pub(crate) async fn execute_trace_pattern_query(
         || req.any_child.is_some()
         || req.min_depth.is_some()
         || req.min_handoff_depth.is_some()
-        || req.open.is_some();
+        || req.open.is_some()
+        || req.step_pattern.is_some();
+    let step_pattern = req.step_pattern.as_ref().map(CompiledStepPattern::compile).transpose()?;
 
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
@@ -752,6 +582,16 @@ pub(crate) async fn execute_trace_pattern_query(
             reasons.push(format!("sequence({})", req.sequence.len()));
         }
 
+        // 6b. Ordered step pattern (quantifiers, gaps, back-references, absence; see `step_pattern`)
+        let step_match = match step_pattern.as_ref().map(|p| p.match_spans(&loaded_runs, &spans)) {
+            Some(None) => continue,
+            Some(Some(m)) => {
+                reasons.push(format!("step_pattern({})", m.steps.len()));
+                Some(m)
+            }
+            None => None,
+        };
+
         // 7. Ordering check (`first` before `second`, or `second` WITHOUT prior `first`)
         if let Some(ref ord_rule) = req.ordering {
             let first_pos = spans
@@ -865,6 +705,7 @@ pub(crate) async fn execute_trace_pattern_query(
             total_tokens,
             total_cost_usd,
             matched_reasons: reasons,
+            step_match,
             annotations: trace_anns,
         });
     }
@@ -1280,8 +1121,26 @@ pub(crate) async fn execute_trace_diff(
     let cost_a: f64 = spans_a.iter().map(|s| s.cost_usd).sum();
     let cost_b: f64 = spans_b.iter().map(|s| s.cost_usd).sum();
 
+    let (prompts_a, prompts_b) = if req.align {
+        let prompt_hashes = |spans: &[Span]| -> HashMap<String, u64> {
+            spans
+                .iter()
+                .map(|s| (s.span_id.to_ulid_string(), hash_opt_text64(s.prompt.as_deref())))
+                .collect()
+        };
+        (prompt_hashes(&spans_a), prompt_hashes(&spans_b))
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
     let steps_a = spans_to_steps(spans_a);
     let steps_b = spans_to_steps(spans_b);
+    let alignment = req.align.then(|| {
+        let in_step_order = |steps: &[TraceStepSummary], by_id: &HashMap<String, u64>| -> Vec<u64> {
+            steps.iter().map(|s| by_id.get(&s.span_id).copied().unwrap_or(0)).collect()
+        };
+        let (pa, pb) = (in_step_order(&steps_a, &prompts_a), in_step_order(&steps_b, &prompts_b));
+        align_steps(&steps_a, &pa, &steps_b, &pb, MAX_ALIGN_CELLS)
+    });
 
     let tool_sequence_a: Vec<String> = steps_a
         .iter()
@@ -1360,5 +1219,6 @@ pub(crate) async fn execute_trace_diff(
         delta_cost_usd: cost_b - cost_a,
         steps_a,
         steps_b,
+        alignment,
     })
 }

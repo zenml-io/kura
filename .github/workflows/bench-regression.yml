@@ -1,0 +1,74 @@
+name: Benchmark regression gate
+
+# Same-runner A/B: builds a baseline Kura binary and the current one, runs Bench v2 and the
+# Phase 1 local benchmark with both, and fails on >5% storage growth, >15% latency regression
+# (and >2 ms), or any DuckDB / Phase 1 parity mismatch. See scripts/bench_regression.py.
+#
+# Runs nightly on `main` (against the commit pinned in `.github/bench-baseline-ref`) and on manual
+# `workflow_dispatch` (with an optional baseline ref override), keeping PR CI fast and noise-free.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Baseline git ref (defaults to .github/bench-baseline-ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: A/B vs baseline (storage, latency, parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve baseline commit
+        id: base
+        env:
+          INPUT_BASE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          if [ -n "$INPUT_BASE_REF" ]; then sha="$INPUT_BASE_REF"; else sha="$(tr -d '[:space:]' < .github/bench-baseline-ref)"; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git worktree add ../kura-base "$sha"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kura-engine
+      - name: Build baseline binary (sharing target dir)
+        working-directory: ../kura-base/kura-engine
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/kura-engine/target
+        run: |
+          cargo build --release --locked
+          cp "$CARGO_TARGET_DIR/release/kura" "$RUNNER_TEMP/kura-base"
+      - name: Build current binary
+        working-directory: kura-engine
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/kura-engine/target
+        run: cargo build --release --locked
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Sync dependencies and generate the Phase 1 50k dataset
+        run: |
+          uv sync --frozen
+          uv run kura-bench generate --output .data/medium --preset medium
+      - name: Run A/B regression gate
+        run: |
+          uv run scripts/bench_regression.py \
+            --base-bin "$RUNNER_TEMP/kura-base" \
+            --new-bin kura-engine/target/release/kura \
+            --dataset-dir .data/medium --rounds 3 \
+            --summary "$GITHUB_STEP_SUMMARY"

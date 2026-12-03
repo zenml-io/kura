@@ -11,7 +11,7 @@ Kura is a single-binary storage and query engine for AI agent traces. It writes 
 - [Send traces to Kura](instrumentation.md) — Instrument Python and OpenTelemetry agents, map GenAI and OpenInference attributes, track multi-turn threads, and use the JSON batch API.
 - [Query, analyze, and export traces](querying.md) — Search text and metadata, compute sidecar rollups, find agent failure patterns and trajectory diffs, tail live spans over SSE, attach evaluator annotations, export eval datasets, and query live runs from DuckDB.
 - [Connect coding agents over MCP](mcp.md) — Wire Claude Code, Cursor, Codex, or a custom MCP client into Kura using `--mcp-stdio` or HTTP `POST /mcp`.
-- [Operate Kura in production](operations.md) — Deploy against S3, scale reads with `--read-only` replicas, configure NVMe caching, lock down `--admin-token`, tune query guardrails, run content-aware retention and GDPR deletes, and monitor `/metrics`.
+- [Operate Kura in production](operations.md) — Deploy against S3, scale reads with `--read-only` replicas, configure NVMe caching, lock down access with `ingest` / `read` / `admin` tokens and the access log, tune query guardrails, run content-aware retention and GDPR deletes, and monitor `/metrics`.
 
 ## Reference
 
@@ -30,4 +30,6 @@ Install them into another repo with `npx skills add zenml-io/kura` or copy the `
 
 - [Architecture overview](ARCHITECTURE.md) — File layout, `CURRENT` manifest protocol, sidecar design, and benchmark comparisons.
 - [Formal verification](FORMAL_VERIFICATION.md) — TLA+ specification and deterministic simulation testing for single-writer fencing, retirement grace windows, and orphan garbage collection.
+- [Kura vs ClickHouse on a real object store](REAL_OBJECT_STORE.md) — Cold/warm latency, GET counts and request cost on Cloudflare R2 with no simulated latency.
 - [`CURRENT` manifest scaling](MANIFEST_SCALING.md) — Measured commit and query latency as live runs accumulate, plus retention/sharding guidance.
+- [Manifest v3 design proposal](MANIFEST_V3.md) — Proposed segmented `CURRENT` so commit cost stops growing with retained runs (design only, not implemented).
