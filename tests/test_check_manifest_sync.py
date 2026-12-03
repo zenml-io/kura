@@ -32,9 +32,13 @@ def _write(root: Path, rel: str, text: str) -> None:
     (root / rel).write_text(text)
 
 
-def _set_sync(root: Path, skill_sha: str, spec_sha: str | None = None) -> None:
-    _write(root, cms.SKILL, f"# Skill\n\n- **Last confirmed sync commit:** `{skill_sha}` (`{skill_sha[:7]}`)\n")
-    _write(root, cms.SPEC, f"---- MODULE M ----\n\\* Synced to commit: {spec_sha or skill_sha}\n====\n")
+def _record(root: Path, sha: str, digest: str | None = None, spec_digest: str | None = None) -> None:
+    """Write SKILL.md and the .tla header with a provenance commit and a digest (default: current)."""
+    digest = digest or cms.covered_digest(root)
+    _write(root, cms.SKILL, f"# Skill\n\n- **Last confirmed sync commit:** `{sha}` (`{sha[:7]}`)\n"
+                            f"- **Covered-files digest (SHA-256):** `{digest}`\n")
+    _write(root, cms.SPEC, f"---- MODULE M ----\n\\* Synced to commit: {sha}\n"
+                           f"\\* Covered-files digest (SHA-256): {spec_digest or digest}\n====\n")
 
 
 def _commit(root: Path, msg: str) -> str:
@@ -45,134 +49,128 @@ def _commit(root: Path, msg: str) -> str:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> tuple[Path, str]:
-    """Repo on `main` whose model is synced to the commit that added the covered files."""
+    """Repo on `main` whose model records the digest of the commit that added the covered files."""
     _git(tmp_path, "init", "-q", "-b", "main")
     for path in cms.COVERED:
         _write(tmp_path, path, f"// {path}\n")
     code = _commit(tmp_path, "code")
-    _set_sync(tmp_path, code)
-    _commit(tmp_path, "sync model")
+    _record(tmp_path, code)
+    _commit(tmp_path, "record model digest")
     return tmp_path, code
 
 
-def test_resolve_base() -> None:
-    assert cms.resolve_base("origin/dev", {"GITHUB_BASE_REF": "main"}) == "origin/dev"
-    assert cms.resolve_base(None, {"GITHUB_BASE_REF": "main"}) == "origin/main"
-    assert cms.resolve_base(None, {"GITHUB_BASE_REF": ""}) is None
-    assert cms.resolve_base(None, {}) is None
-
-
-def test_synced_repo_passes(repo: tuple[Path, str]) -> None:
+def test_digest_is_deterministic_and_covers_every_file(repo: tuple[Path, str]) -> None:
     root, _ = repo
-    assert cms.find_problems(root, None) == []
-    assert cms.main([], root=root, env={}) == 0
+    first = cms.covered_digest(root)
+    assert first == cms.covered_digest(root) and len(first) == 64
+    for path in cms.COVERED:
+        original = (root / path).read_text()
+        _write(root, path, original + " ")
+        assert cms.covered_digest(root) != first, path
+        _write(root, path, original)
+    assert cms.covered_digest(root) == first
 
 
-def test_skill_and_spec_must_agree(repo: tuple[Path, str]) -> None:
+def test_clean_repo_passes(repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]) -> None:
+    root, _ = repo
+    assert cms.find_problems(root)[0] == []
+    assert cms.main([], root=root) == 0
+    assert cms.main(["--rev", "HEAD"], root=root) == 0
+    assert "OK" in capsys.readouterr().out
+
+
+def test_print_digest(repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]) -> None:
+    root, _ = repo
+    assert cms.main(["--print-digest"], root=root) == 0
+    assert capsys.readouterr().out.strip() == cms.covered_digest(root)
+
+
+def test_skill_and_spec_digest_must_agree(repo: tuple[Path, str]) -> None:
     root, code = repo
-    _set_sync(root, code, spec_sha=_git(root, "rev-parse", "HEAD"))
-    _commit(root, "disagree")
-    [msg] = cms.find_problems(root, None)
-    assert "must match" in msg
+    _record(root, code, spec_digest="a" * 64)
+    _commit(root, "spec digest differs")
+    problems, _ = cms.find_problems(root)
+    assert any("They must match" in p and "digest" in p for p in problems)
+    assert any("covered files changed" in p for p in problems)
 
 
-def test_missing_sync_line_is_reported(repo: tuple[Path, str]) -> None:
-    root, _ = repo
+def test_skill_and_spec_commit_must_agree(repo: tuple[Path, str]) -> None:
+    root, code = repo
+    _record(root, code)
+    _write(root, cms.SPEC, (root / cms.SPEC).read_text().replace(code, "b" * 40))
+    _commit(root, "spec commit differs")
+    [msg] = cms.find_problems(root)[0]
+    assert "sync commit" in msg and "They must match" in msg
+
+
+def test_missing_and_malformed_fields_are_reported(repo: tuple[Path, str]) -> None:
+    root, code = repo
     _write(root, cms.SPEC, "---- MODULE M ----\n====\n")
-    _commit(root, "drop header")
-    [msg] = cms.find_problems(root, None)
-    assert cms.SPEC in msg and "no sync commit" in msg
+    problems, _ = cms.find_problems(root)
+    assert {p.split(":")[0] for p in problems} == {cms.SPEC}
+    assert len(problems) == 2
+    _record(root, code[:7], digest="abc")
+    problems, _ = cms.find_problems(root)
+    assert any("exactly 40 hex" in p for p in problems)
+    assert any("exactly 64 hex" in p for p in problems)
 
 
-def test_short_or_unknown_sha_fails(repo: tuple[Path, str]) -> None:
-    root, code = repo
-    _set_sync(root, code[:7])
-    _commit(root, "short sha")
-    assert "full 40-character" in cms.find_problems(root, None)[0]
-    _set_sync(root, "0" * 40)
-    _commit(root, "unknown sha")
-    assert "does not exist" in cms.find_problems(root, None)[0]
-
-
-def test_covered_change_without_bump_fails(repo: tuple[Path, str]) -> None:
+def test_covered_change_without_updating_digest_fails(repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]) -> None:
     root, _ = repo
     _write(root, "kura-engine/src/catalog.rs", "// changed fencing\n")
     _commit(root, "change catalog")
-    [msg] = cms.find_problems(root, None)
+    [msg] = cms.find_problems(root)[0]
     assert "kura-engine/src/catalog.rs" in msg
-    assert cms.main([], root=root, env={}) == 1
+    assert cms.main([], root=root) == 1
+    out = capsys.readouterr().out
+    assert cms.covered_digest(root) in out and "everystate" in out
 
 
-def test_uncovered_change_passes(repo: tuple[Path, str]) -> None:
+def test_uncommitted_covered_change_fails_working_tree_but_not_head(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    _write(root, "kura-engine/src/store.rs", "// uncommitted CAS change\n")
+    assert cms.main([], root=root) == 1
+    assert cms.main(["--rev", "HEAD"], root=root) == 0
+
+
+def test_covered_change_and_digest_update_in_one_commit_passes(repo: tuple[Path, str]) -> None:
+    root, code = repo
+    _write(root, "kura-engine/src/engine.rs", "// new GC path\n")
+    _record(root, code)  # provenance may name the parent commit: only the digest is machine-checked
+    _commit(root, "change engine and re-verify model in one commit")
+    assert cms.find_problems(root)[0] == []
+
+
+def test_squash_merge_deleting_pr_commit_passes(repo: tuple[Path, str]) -> None:
+    root, _ = repo
+    _git(root, "checkout", "-q", "-b", "pr")
+    _write(root, "kura-engine/src/local_store.rs", "// new lock\n")
+    pr_change = _commit(root, "change local store")
+    _record(root, pr_change)
+    _commit(root, "re-verify model")
+    _git(root, "checkout", "-q", "main")
+    _write(root, "README.md", "unrelated main commit\n")
+    _commit(root, "unrelated change on main")
+    _git(root, "merge", "-q", "--squash", "pr")
+    _commit(root, "squash-merge pr")
+    _git(root, "branch", "-q", "-D", "pr")
+    _git(root, "reflog", "expire", "--expire=now", "--all")
+    _git(root, "gc", "-q", "--prune=now")
+    assert subprocess.run(["git", "cat-file", "-e", f"{pr_change}^{{commit}}"], cwd=root).returncode != 0
+    assert cms.find_problems(root)[0] == []
+    assert cms.main(["--rev", "HEAD"], root=root) == 0
+
+
+def test_unrelated_change_passes(repo: tuple[Path, str]) -> None:
     root, _ = repo
     _write(root, "kura-engine/src/run.rs", "// unrelated\n")
+    _write(root, "docs/notes.md", "docs\n")
     _commit(root, "unrelated")
-    assert cms.find_problems(root, None) == []
+    assert cms.find_problems(root)[0] == []
 
 
-def _branch(root: Path) -> None:
-    _git(root, "checkout", "-q", "-b", "pr")
-
-
-def test_pr_without_covered_changes_passes(repo: tuple[Path, str]) -> None:
+def test_read_failure_returns_2(repo: tuple[Path, str]) -> None:
     root, _ = repo
-    _branch(root)
-    _write(root, "docs.md", "docs\n")
-    _commit(root, "docs only")
-    assert cms.find_problems(root, "main") == []
-
-
-def test_pr_changing_covered_and_resyncing_passes(repo: tuple[Path, str]) -> None:
-    root, _ = repo
-    _branch(root)
-    _write(root, "kura-engine/src/engine.rs", "// new GC path\n")
-    change = _commit(root, "change engine")
-    _set_sync(root, change)
-    _commit(root, "re-verify model")
-    assert cms.find_problems(root, "main") == []
-
-
-def test_pr_changing_covered_must_update_both_files(repo: tuple[Path, str]) -> None:
-    root, _ = repo
-    _branch(root)
-    _write(root, "kura-engine/src/store.rs", "// new CAS\n")
-    _commit(root, "change store")
-    _write(root, cms.SKILL, (root / cms.SKILL).read_text() + "Reviewed the new CAS.\n")
-    _commit(root, "edit skill only")
-    problems = cms.find_problems(root, "main")
-    assert any(f"does not update {cms.SPEC}" in p for p in problems)
-    assert not any(f"does not update {cms.SKILL}" in p for p in problems)
-
-
-def test_pr_changing_covered_keeping_old_sync_fails(repo: tuple[Path, str]) -> None:
-    root, code = repo
-    _branch(root)
-    _write(root, "kura-engine/src/local_store.rs", "// new lock\n")
-    _commit(root, "change local store")
-    _set_sync(root, code)
-    _write(root, cms.SPEC, (root / cms.SPEC).read_text() + "\\* note\n")
-    _write(root, cms.SKILL, (root / cms.SKILL).read_text() + "note\n")
-    _commit(root, "touch docs, same sync")
-    problems = cms.find_problems(root, "main")
-    assert any("keeps the base's sync commit" in p for p in problems)
-    assert any("changed since sync commit" in p for p in problems)
-
-
-def test_pr_sync_must_be_newer_than_base(repo: tuple[Path, str]) -> None:
-    root, _ = repo
-    # An unrelated commit on a side branch that happens to have identical covered files.
-    _git(root, "checkout", "-q", "--orphan", "side")
-    _git(root, "rm", "-rq", "--cached", ".")
-    side = _commit(root, "side root")
-    _git(root, "checkout", "-q", "-f", "main")
-    _branch(root)
-    _write(root, "kura-engine/src/catalog.rs", "// change\n")
-    _commit(root, "change catalog")
-    _set_sync(root, side)
-    _commit(root, "point at side")
-    assert any("not newer than the base" in p for p in cms.find_problems(root, "main"))
-
-
-def test_git_failure_returns_2(repo: tuple[Path, str]) -> None:
-    root, _ = repo
-    assert cms.main(["--base", "no-such-ref"], root=root, env={}) == 2
+    assert cms.main(["--rev", "no-such-ref"], root=root) == 2
+    (root / "kura-engine/src/engine.rs").unlink()
+    assert cms.main([], root=root) == 2

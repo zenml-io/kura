@@ -1,11 +1,21 @@
-//! `everystate conform` trace exporter for `formal/KuraManifestProtocol.tla`.
+//! `everystate conform` trace exporters for `formal/KuraManifestProtocol.tla`.
 //!
-//! Drives one deterministic scenario on the real `Kura` + `Catalog` code over `FaultyCasStore`
+//! Each scenario drives the real `Kura` + `Catalog` code over `FaultyCasStore` deterministically
 //! and records, after each step, the spec variables it can observe (object store, `CURRENT`,
 //! writer views, replica view, ghost history). `everystate conform` then checks that the
-//! recorded run is a behaviour of the spec:
-//!   `KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl cargo test --manifest-path kura-engine/Cargo.toml --locked dst_export_conform_trace`
+//! recorded run is a behaviour of the spec. Two scenarios, two traces:
+//!   - `dst_export_conform_trace` (`$KURA_DST_TRACE`, `KuraManifestProtocol.conform.cfg`):
+//!     annotations, compaction, GDPR delete, takeover, retention, GC, zero-match delete.
+//!   - `dst_export_conform_trace_pin_gc` (`$KURA_DST_TRACE_PIN_GC`,
+//!     `KuraManifestProtocol.conform_pin_gc.cfg`): the original scenario, an active writer's
+//!     reader pin and replica grace across takeover, and the fenced writer's WAL orphan swept by GC.
+//!
+//!   `KURA_DST_TRACE=/tmp/kura_dst_trace.jsonl KURA_DST_TRACE_PIN_GC=/tmp/kura_dst_trace_pin_gc.jsonl cargo test --manifest-path kura-engine/Cargo.toml --locked dst_export_conform_trace`
 //!   `everystate conform -config formal/KuraManifestProtocol.conform.cfg -hidden 4 -trace /tmp/kura_dst_trace.jsonl formal/KuraManifestProtocol.tla`
+//!   `everystate conform -config formal/KuraManifestProtocol.conform_pin_gc.cfg -hidden 4 -trace /tmp/kura_dst_trace_pin_gc.jsonl formal/KuraManifestProtocol.tla`
+//!
+//! Every run and annotation ID the tracer observes must map to a spec symbol: an unknown ID
+//! panics instead of being dropped from the trace, so a trace can never pass conform by omission.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -41,13 +51,16 @@ struct Ghosts {
 /// Maps real ULIDs and fence nonces onto the spec's finite symbols (`w1..`, `c1..`, `a1..`,
 /// `"A"`, `"B"`). The spec allocates compaction / rewrite / annotation IDs in order with CHOOSE,
 /// so symbols here are handed out in creation order too; `reserve_ann` accounts for an upload
-/// that was created and deleted inside one step (an idempotent retry).
+/// that was created and deleted inside one step (an idempotent retry). Run IDs are named when
+/// they first appear in `CURRENT`; a `runs/` object that never did (a fenced writer's WAL upload)
+/// must be announced with `expect_orphan_wal`, otherwise `record` panics.
 struct ConformTracer {
     sym: HashMap<String, String>,
     nonce_sym: HashMap<String, String>,
     next_wal: usize,
     next_compact: usize,
     next_ann: usize,
+    orphan_wals: usize,
     lines: Vec<String>,
 }
 
@@ -63,6 +76,7 @@ impl ConformTracer {
             next_wal: 1,
             next_compact: 1,
             next_ann: 1,
+            orphan_wals: 0,
             lines: Vec::new(),
         }
     }
@@ -103,17 +117,35 @@ impl ConformTracer {
         self.next_ann += 1;
     }
 
-    fn syms<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
-        let mut out: Vec<String> = ids.filter_map(|id| self.sym.get(id).cloned()).collect();
+    /// The next unnamed `runs/` object is a WAL a fenced writer uploaded but never published.
+    fn expect_orphan_wal(&mut self) {
+        self.orphan_wals += 1;
+    }
+
+    /// Spec symbols for `ids`. Panics on an ID with no symbol instead of silently dropping it.
+    fn syms<'a>(&self, what: &str, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let mut out: Vec<String> = ids
+            .map(|id| {
+                self.sym
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("conform tracer: {what} id {id} has no spec symbol"))
+            })
+            .collect();
         out.sort();
         out
     }
 
     fn view(&self, m: &Manifest) -> (Vec<String>, Vec<String>) {
         (
-            self.syms(m.live_runs.iter().map(|r| r.id.as_str())),
-            self.syms(m.annotation_runs.iter().map(|a| a.id.as_str())),
+            self.syms("live run", m.live_runs.iter().map(|r| r.id.as_str())),
+            self.syms("annotation batch", m.annotation_runs.iter().map(|a| a.id.as_str())),
         )
+    }
+
+    /// Spec symbol for a stored object key's ULID stem; panics if the key has no such stem.
+    fn key_stem<'a>(key: &'a str, suffix: &str) -> &'a str {
+        stem(key, suffix).unwrap_or_else(|| panic!("conform tracer: unexpected object key {key}"))
     }
 
     async fn record(
@@ -135,19 +167,25 @@ impl ConformTracer {
         let run_keys = store.keys_under("runs").await;
         let ann_keys = store.keys_under("annotations").await;
         for k in &ann_keys {
-            if let Some(id) = stem(k, ".kannot") {
-                self.name_ann(id);
+            self.name_ann(Self::key_stem(k, ".kannot"));
+        }
+        for k in &run_keys {
+            let id = Self::key_stem(k, ".krun");
+            if !self.sym.contains_key(id) {
+                assert!(self.orphan_wals > 0, "conform tracer: run object {k} never appeared in CURRENT");
+                self.orphan_wals -= 1;
+                self.name_run(id, RunKind::Wal);
             }
         }
-        let s3_runs = self.syms(run_keys.iter().filter_map(|k| stem(k, ".krun")));
-        let s3_anns = self.syms(ann_keys.iter().filter_map(|k| stem(k, ".kannot")));
+        let s3_runs = self.syms("stored run", run_keys.iter().map(|k| Self::key_stem(k, ".krun")));
+        let s3_anns = self.syms("stored annotation", ann_keys.iter().map(|k| Self::key_stem(k, ".kannot")));
         let (cur_live, cur_anns) = self.view(&cur);
-        let cur_revoked = self.syms(cur.revoked_run_ids.iter().map(String::as_str));
+        let cur_revoked = self.syms("revoked run", cur.revoked_run_ids.iter().map(String::as_str));
         let cur_nonce = self
             .nonce_sym
             .get(&cur.fence_nonce)
             .cloned()
-            .unwrap_or_else(|| "A".to_string());
+            .unwrap_or_else(|| panic!("conform tracer: fence nonce {} has no writer symbol", cur.fence_nonce));
 
         let rep = replica.pin_manifest();
         let (rep_live, rep_anns) = self.view(&rep);
@@ -429,6 +467,149 @@ async fn dst_export_conform_trace() {
         std::fs::write(&trace_path, body).expect("write KURA_DST_TRACE");
     }
     assert!(t.lines.len() >= 20);
+
+    replica.shutdown().await;
+    writer_b.shutdown().await;
+    writer_a.shutdown().await;
+}
+
+/// The original conform scenario (kept alongside the one above): WAL ingest with a lost `CURRENT`
+/// response reconciled as committed, a reader pin on the active writer held across WAL compaction,
+/// Writer B takeover inheriting the persisted retired runs, a fenced WAL ingest on A that must not
+/// delete anything, B's orphan GC sweeping A's unpublished WAL inside the replica grace window
+/// while keeping the in-grace retired runs, then replica catch-up, unpin, grace expiry and
+/// reclamation. Writes JSONL observations to `$KURA_DST_TRACE_PIN_GC` when set.
+#[tokio::test]
+async fn dst_export_conform_trace_pin_gc() {
+    let store = FaultyCasStore::new(2026);
+    let base_now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+        + 2_000;
+    let clock = Arc::new(FakeClock::new(base_now_ms));
+    let writer_a = Kura::open_with_store_and_clock(
+        dst_config(false, Some(1)),
+        store.for_actor("A"),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    store.mark_actor_read_only("replica");
+    let replica = Kura::open_with_store_and_clock(
+        dst_config(true, None),
+        store.for_actor("replica"),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    let mut t = ConformTracer::new();
+    let (cur0, _) = store.read_current_manifest().await.unwrap();
+    t.map_nonce(&cur0.fence_nonce, "A");
+    let mut g = Ghosts { pin_a: -1, grace_gen: -1, ..Default::default() };
+    macro_rules! rec {
+        ($act:expr, $b:expr) => {
+            t.record($act, &store, &writer_a, $b, &replica, &g).await
+        };
+    }
+
+    rec!(None, None);
+
+    // Writer A ingests w1; S3 commits but the CURRENT response is dropped. The catalog reconciles
+    // via GET, adopts the new ETag and acknowledges w1.
+    store.force_next_current_fault(FaultAction::DropResponseAfterCommit);
+    let r1 = writer_a
+        .ingest(SpanBatch {
+            batch_id: Some("conform-b1".into()),
+            spans: vec![make_dst_span(1, 101, clock.now_ms(), "w1")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(t.name_run(&r1.run_id, RunKind::Wal), "w1");
+    g.acked_payloads.insert("w1");
+    (g.uploads, g.lost) = (1, 1);
+    rec!(None, None);
+    assert!(replica.refresh_replica().await.unwrap());
+    rec!(Some("ReplicaRefresh"), None);
+
+    // A single lost response never wedges A: w2 commits cleanly.
+    let r2 = writer_a
+        .ingest(SpanBatch {
+            batch_id: Some("conform-b2".into()),
+            spans: vec![make_dst_span(2, 102, clock.now_ms(), "w2")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(t.name_run(&r2.run_id, RunKind::Wal), "w2");
+    g.acked_payloads.insert("w2");
+    g.uploads += 1;
+    rec!(None, None);
+
+    // A reader pins generation 2 on A; A compacts {w1, w2} -> c1 at generation 3.
+    let pin_a = writer_a.pin_manifest();
+    g.pin_a = pin_a.generation as i64;
+    rec!(Some("ReaderPin"), None);
+    let rep = writer_a.compact_all().await.unwrap();
+    assert_eq!(rep.output_runs, 1);
+    rec!(None, None);
+
+    // Writer B takes over CURRENT, fencing A and inheriting the persisted retired {w1, w2}.
+    let writer_b = Kura::open_with_store_and_clock(
+        dst_config(false, Some(1)),
+        store.for_actor("B"),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let (cur_b, _) = store.read_current_manifest().await.unwrap();
+    t.map_nonce(&cur_b.fence_nonce, "B");
+    store.mark_actor_fenced("A");
+    rec!(Some("WriterBOpen"), Some(&writer_b));
+
+    // A tries to ingest w3: its CAS fails, it learns it is fenced, and it deletes nothing.
+    let err = writer_a
+        .ingest(SpanBatch {
+            batch_id: Some("conform-b3-fenced".into()),
+            spans: vec![make_dst_span(3, 103, clock.now_ms(), "w3")],
+        })
+        .await;
+    assert!(err.is_err());
+    assert!(writer_a.is_fenced_out());
+    t.expect_orphan_wal();
+    g.uploads += 1;
+    rec!(None, Some(&writer_b));
+
+    // B runs orphan GC inside the 30s grace window: it sweeps A's unpublished w3 after its fencing
+    // CAS and keeps the in-grace retired w1 and w2 (still pinned by A's reader and the replica).
+    clock.advance_ms(2_000);
+    let gc = writer_b.gc_and_retention().await.unwrap();
+    assert_eq!(gc.orphans_deleted, 1);
+    rec!(None, Some(&writer_b));
+
+    // The pin drops, the replica catches up, grace elapses and B reclaims w1 and w2.
+    drop(pin_a);
+    g.pin_a = -1;
+    rec!(Some("ReaderUnpin"), Some(&writer_b));
+    assert!(replica.refresh_replica().await.unwrap());
+    rec!(Some("ReplicaRefresh"), Some(&writer_b));
+    clock.advance_ms(GRACE_MS + 5_000);
+    writer_b.reclaim_retired_now().await;
+    // w1 and w2 were retired by the compaction at generation 3.
+    g.grace_gen = 3;
+    rec!(None, Some(&writer_b));
+
+    assert_eq!(writer_b.query_trace(TraceId(1)).await.unwrap().len(), 1);
+    assert_eq!(writer_b.query_trace(TraceId(2)).await.unwrap().len(), 1);
+    assert_eq!(store.keys_under("runs").await.len(), 1, "only c1 should remain");
+    let (bad_puts, bad_dels) = store.audit_violations();
+    assert!(bad_puts.is_empty() && bad_dels.is_empty(), "{bad_puts:?} {bad_dels:?}");
+
+    if let Ok(trace_path) = std::env::var("KURA_DST_TRACE_PIN_GC") {
+        let body = t.lines.join("\n") + "\n";
+        std::fs::write(&trace_path, body).expect("write KURA_DST_TRACE_PIN_GC");
+    }
+    assert!(t.lines.len() >= 12);
 
     replica.shutdown().await;
     writer_b.shutdown().await;

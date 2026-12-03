@@ -37,12 +37,18 @@ struct Oracle {
     acked_anns: BTreeMap<u64, u128>,
     /// Annotation batches whose publish failed and may be retried with the same key.
     pending_anns: BTreeMap<u64, u128>,
-    /// Newest content-retention cutoff attempted; older traces may legitimately be expired.
-    retention_cutoff_ms: i64,
+    /// Traces a committed content-retention rewrite may have expired: older than its cutoff and
+    /// not protected by an acknowledged annotation (`keep_annotated: true`) when it ran.
+    retention_committed: BTreeSet<u128>,
+    /// The same for a retention call by the active writer that returned an error: its rewrite CAS
+    /// may still land later (lost response or delayed PUT), so those traces may vanish too.
+    retention_uncertain: BTreeSet<u128>,
     /// Every object key ever referenced by an observed `CURRENT` (live, annotation, retired).
     ever_referenced: BTreeSet<String>,
     /// Objects deleted inside a `delete_data` call (immediate GDPR reclaim, grace skipped).
     gdpr_licensed: BTreeSet<String>,
+    /// Every run id an observed `CURRENT` has listed in `revoked_run_ids`.
+    ever_revoked: BTreeSet<String>,
 }
 
 fn annotation_input(batch: u64, trace: u128) -> Vec<AnnotationInput> {
@@ -88,15 +94,74 @@ async fn gdpr_delete(writer: &Kura, store: &FaultyCasStore, oracle: &mut Oracle,
     res.is_ok()
 }
 
+const RETENTION: RetentionRequest =
+    RetentionRequest { retention_days: 1, keep_errors: false, keep_annotated: true };
+
+/// Content-aware retention on the ACTIVE writer. Only traces older than the cutoff and with no
+/// acknowledged, still-live annotation may be expired (`keep_annotated: true`); every other trace
+/// stays under the lost-write check. A stale writer must never call this: it would widen the set.
 async fn retention(writer: &Kura, clock: &FakeClock, oracle: &mut Oracle) {
-    oracle.retention_cutoff_ms = oracle.retention_cutoff_ms.max(clock.now_ms() - DAY_MS);
-    let _ = writer
-        .apply_retention(&RetentionRequest {
-            retention_days: 1,
-            keep_errors: false,
-            keep_annotated: true,
-        })
-        .await;
+    let cutoff_ms = clock.now_ms() - DAY_MS;
+    let annotated: BTreeSet<u128> = oracle
+        .acked_anns
+        .values()
+        .filter(|t| !oracle.deleted.contains(t) && !oracle.maybe_deleted.contains(t))
+        .copied()
+        .collect();
+    let eligible = oracle
+        .traces
+        .iter()
+        .filter(|(t, (arrival, _))| *arrival < cutoff_ms && !annotated.contains(t))
+        .map(|(&t, _)| t);
+    match writer.apply_retention(&RETENTION).await {
+        Ok(_) => oracle.retention_committed.extend(eligible),
+        Err(_) => oracle.retention_uncertain.extend(eligible),
+    }
+}
+
+/// After an acknowledged GDPR delete: the replica's old view keeps serving objects that still exist,
+/// and once it polls the new generation it refuses every revoked run id while every run in its live
+/// view is readable again (ReplicaRecoversAfterRevocation, checked with real Range reads).
+async fn check_replica_revocation(
+    ctx: &str,
+    store: &FaultyCasStore,
+    replica: &Kura,
+    before: &Manifest,
+    oracle: &Oracle,
+) {
+    let (cur, _) = store.read_current_manifest().await.expect("CURRENT missing");
+    let keys = all_keys(store).await;
+    for r in &before.live_runs {
+        let got = replica.read_run_range(&r.id, 0, r.parquet_http_len().min(16)).await;
+        if keys.contains(&r.object_key) {
+            assert!(matches!(got, Ok(Some(_))), "{ctx} lagging replica lost readable run {}: {got:?}", r.id);
+        } else {
+            // The GDPR exception covers every object reclaim_revoked_immediately deleted, revoked
+            // or not: it deletes all locally retired keys (catalog.rs:1650-1659), so seed 3 sees a
+            // never-revoked run vanish from under a lagging replica here.
+            assert!(
+                oracle.gdpr_licensed.contains(&r.object_key),
+                "{ctx} lagging replica run {} deleted outside the GDPR exception (ever revoked: {})",
+                r.id,
+                oracle.ever_revoked.contains(&r.id)
+            );
+        }
+    }
+    store.clear_faults();
+    replica.refresh_replica().await.unwrap_or_else(|e| panic!("{ctx} replica refresh failed: {e}"));
+    store.set_fault_rates(180, 120, 100, 80);
+    let rep = replica.pin_manifest();
+    assert_eq!(rep.generation, cur.generation, "{ctx} replica did not reach the GDPR generation");
+    for id in &cur.revoked_run_ids {
+        assert!(replica.run_object_size(id).is_none(), "{ctx} replica still sizes revoked run {id}");
+        let got = replica.read_run_range(id, 0, 16).await;
+        assert!(matches!(got, Ok(None)), "{ctx} replica served revoked run {id}: {got:?}");
+    }
+    for r in &rep.live_runs {
+        assert!(replica.run_object_size(&r.id).is_some(), "{ctx} replica cannot size live run {}", r.id);
+        let got = replica.read_run_range(&r.id, 0, r.parquet_http_len().min(16)).await;
+        assert!(matches!(got, Ok(Some(_))), "{ctx} replica range read failed after refresh for {}: {got:?}", r.id);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,6 +223,7 @@ async fn assert_workload_invariants(
         }
     }
 
+    oracle.ever_revoked.extend(cur.revoked_run_ids.iter().cloned());
     oracle.ever_referenced.extend(manifest_keys(&cur).cloned());
     oracle.ever_referenced.extend(cur.retired_runs.iter().map(|e| e.object_key.clone()));
     if !check_reads {
@@ -165,8 +231,9 @@ async fn assert_workload_invariants(
     }
 
     // NoLostCommittedWrites (minus retention-eligible and GDPR-touched traces).
-    for (&tid, &(arrival, expected)) in &oracle.traces {
-        if arrival < oracle.retention_cutoff_ms
+    for (&tid, &(_, expected)) in &oracle.traces {
+        if oracle.retention_committed.contains(&tid)
+            || oracle.retention_uncertain.contains(&tid)
             || oracle.deleted.contains(&tid)
             || oracle.maybe_deleted.contains(&tid)
         {
@@ -293,7 +360,12 @@ async fn run_workload(seed: u64) {
                 let _ = w.compact_all().await;
             }
             54..=60 => {
-                gdpr_delete(w, &store, &mut oracle, pii_trace).await;
+                let replica_before = replica.pin_manifest();
+                let acked = gdpr_delete(w, &store, &mut oracle, pii_trace).await;
+                if acked && rng.next_bool() {
+                    let ctx = format!("[workload seed={seed} step={step}]");
+                    check_replica_revocation(&ctx, &store, &replica, &replica_before, &oracle).await;
+                }
                 pii_trace = next_trace;
                 next_trace += 1;
             }
@@ -352,7 +424,27 @@ async fn run_workload(seed: u64) {
                 assert!(res.is_err(), "[workload seed={seed} step={step}] stale delete_data succeeded");
                 let after = all_keys(&store).await;
                 assert!(before.is_subset(&after), "[workload seed={seed} step={step}] stale delete_data deleted objects");
-                retention(stale, &clock, &mut oracle).await;
+                // A stale writer's retention must never commit, and it never touches the oracle.
+                // With nothing expired in its old view it returns Ok without writing anything (no
+                // CAS); otherwise its rewrite CAS must fail.
+                let stale_has_expired = stale
+                    .pin_manifest()
+                    .live_runs
+                    .iter()
+                    .any(|r| r.retention_timestamp_ms() < clock.now_ms() - DAY_MS);
+                let cur_before = store.read_current_manifest().await.map(|(_, etag)| etag);
+                let stale_ret = stale.apply_retention(&RETENTION).await;
+                if stale_has_expired {
+                    assert!(stale_ret.is_err(), "[workload seed={seed} step={step}] stale apply_retention succeeded");
+                } else {
+                    let unchanged = match &stale_ret {
+                        Err(_) => true,
+                        Ok(r) => r.runs_dropped == 0 && r.runs_rewritten == 0,
+                    };
+                    assert!(unchanged, "[workload seed={seed} step={step}] stale apply_retention changed data: {stale_ret:?}");
+                }
+                let cur_after = store.read_current_manifest().await.map(|(_, etag)| etag);
+                assert_eq!(cur_before, cur_after, "[workload seed={seed} step={step}] stale apply_retention moved CURRENT");
                 let _ = stale.gc_and_retention().await;
                 stale.reclaim_retired_now().await;
             }
@@ -403,7 +495,8 @@ async fn run_workload(seed: u64) {
 async fn dst_workload_annotations_gdpr_retention() {
     let seeds: Vec<u64> = match std::env::var("KURA_DST_SEED") {
         Ok(v) => vec![v.trim().parse().expect("KURA_DST_SEED must be a u64")],
-        Err(_) => vec![3, 8, 21, 55, 144, 377, 610, 987],
+        // Seed 14 fails at once if add_annotations deletes an upload whose publish was uncertain.
+        Err(_) => vec![3, 8, 14, 21, 55, 144, 377, 610, 987],
     };
     for seed in seeds {
         run_workload(seed).await;

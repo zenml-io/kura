@@ -4,162 +4,153 @@
 # ///
 """Fail if the TLA+ manifest model may be out of date with the Rust code it describes.
 
-`formal/KuraManifestProtocol.tla` (header line `\\* Synced to commit: <sha>`) and
-`.agents/skills/verify-kura-manifest-protocol/SKILL.md` (`**Last confirmed sync commit:** `<sha>``)
-both record the commit whose manifest code the model was last checked against. This script
-reads both from HEAD and checks:
+The model is tied to the code by a content digest, not by git history. A SHA-256 digest over the
+four covered files (`kura-engine/src/{catalog,engine,local_store,store}.rs`, sorted by path) is
+recorded in two places:
 
-1. Both files name the same full 40-character commit SHA, and that commit exists in git
-   (if it is missing locally, one `git fetch origin <sha>` is tried, which recovers a PR
-   commit after a squash merge as long as GitHub still has it).
-2. None of the covered files (`kura-engine/src/{catalog,engine,store,local_store}.rs`) differ
-   between the sync commit and HEAD. Any difference means someone changed manifest code
-   without re-running the model checker and bumping the sync commit.
-3. Pull request mode (`--base <ref>`, or automatically `origin/$GITHUB_BASE_REF` in GitHub
-   Actions pull_request runs): if the PR itself changes a covered file, it must also change
-   BOTH SKILL.md and the .tla file, and the sync commit must differ from the base's and be newer
-   than it (a descendant of the base's sync commit, or of the merge base). A PR that does not
-   touch covered files only needs check 2.
+- `formal/KuraManifestProtocol.tla`, header line `\\* Covered-files digest (SHA-256): <64 hex>`
+- `.agents/skills/verify-kura-manifest-protocol/SKILL.md`,
+  `**Covered-files digest (SHA-256):** `<64 hex>``
 
-Only committed state (HEAD) is checked; uncommitted edits are ignored.
-Usage: `uv run scripts/check_manifest_sync.py [--base origin/main]`.
+Both files also record the commit the model was last checked against, as human provenance
+(`\\* Synced to commit: <40 hex>` and `**Last confirmed sync commit:** `<40 hex>``).
+
+The check passes when:
+1. both files record the same 64-character digest, and it equals the digest of the covered files
+   as they are now (in the working tree, or at `--rev`);
+2. both files record the same full 40-character provenance commit SHA.
+
+The provenance commit is not looked up in git, so the check works in fresh clones, forks and
+shallow CI checkouts, and after a squash merge deletes the original PR commit. Any change to a
+covered file, in any commit or merge, changes the digest and fails the check until someone
+re-runs the model checker and records the new digest in BOTH files.
+
+Usage:
+  uv run scripts/check_manifest_sync.py                 # check the working tree
+  uv run scripts/check_manifest_sync.py --rev HEAD      # check committed state only
+  uv run scripts/check_manifest_sync.py --print-digest  # print the current digest and exit
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import hashlib
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-COVERED = (
-    "kura-engine/src/catalog.rs",
-    "kura-engine/src/engine.rs",
-    "kura-engine/src/store.rs",
-    "kura-engine/src/local_store.rs",
+COVERED = tuple(
+    sorted(
+        (
+            "kura-engine/src/catalog.rs",
+            "kura-engine/src/engine.rs",
+            "kura-engine/src/store.rs",
+            "kura-engine/src/local_store.rs",
+        )
+    )
 )
 SKILL = ".agents/skills/verify-kura-manifest-protocol/SKILL.md"
 SPEC = "formal/KuraManifestProtocol.tla"
-SKILL_RE = re.compile(r"\*\*Last confirmed sync commit:\*\*\s*`([0-9a-fA-F]+)`")
-SPEC_RE = re.compile(r"^\\\* Synced to commit:\s*([0-9a-fA-F]+)\s*$", re.M)
+SKILL_DIGEST_RE = re.compile(r"\*\*Covered-files digest \(SHA-256\):\*\*\s*`([0-9a-fA-F]+)`")
+SPEC_DIGEST_RE = re.compile(r"^\\\* Covered-files digest \(SHA-256\):\s*([0-9a-fA-F]+)\s*$", re.M)
+SKILL_SYNC_RE = re.compile(r"\*\*Last confirmed sync commit:\*\*\s*`([0-9a-fA-F]+)`")
+SPEC_SYNC_RE = re.compile(r"^\\\* Synced to commit:\s*([0-9a-fA-F]+)\s*$", re.M)
+FULL_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
-class GitError(Exception):
+class ReadError(Exception):
     pass
 
 
-def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
-    if check and proc.returncode != 0:
-        raise GitError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
-    return proc
+def read_file(root: Path, path: str, rev: str | None) -> bytes:
+    """Raw bytes of `path` in the working tree, or at git revision `rev`."""
+    if rev is None:
+        try:
+            return (root / path).read_bytes()
+        except FileNotFoundError as err:
+            raise ReadError(f"{path} not found") from err
+    proc = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=root, capture_output=True)
+    if proc.returncode != 0:
+        raise ReadError(f"git show {rev}:{path} failed: {proc.stderr.decode(errors='replace').strip()}")
+    return proc.stdout
 
 
-def show(root: Path, rev: str, path: str) -> str | None:
-    """File contents at `rev`, or None when the file does not exist there."""
-    proc = git(root, "show", f"{rev}:{path}", check=False)
-    return proc.stdout if proc.returncode == 0 else None
+def covered_digest(root: Path, rev: str | None = None) -> str:
+    """SHA-256 over `path NUL length NUL bytes` for each covered file, in sorted path order."""
+    h = hashlib.sha256()
+    for path in COVERED:
+        data = read_file(root, path, rev)
+        h.update(f"{path}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()
 
 
-def parse_sync(text: str | None, regex: re.Pattern[str]) -> str | None:
-    m = regex.search(text or "")
+def parse(text: str, regex: re.Pattern[str]) -> str | None:
+    m = regex.search(text)
     return m.group(1).lower() if m else None
 
 
-def changed(root: Path, old: str, new: str, paths: tuple[str, ...]) -> list[str]:
-    out = git(root, "diff", "--name-only", old, new, "--", *paths).stdout
-    return sorted(line for line in out.splitlines() if line)
-
-
-def commit_exists(root: Path, sha: str) -> bool:
-    if git(root, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0:
-        return True
-    if git(root, "remote", "get-url", "origin", check=False).returncode != 0:
-        return False
-    git(root, "fetch", "--no-tags", "--quiet", "origin", sha, check=False)
-    return git(root, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
-
-
-def is_ancestor(root: Path, old: str, new: str) -> bool:
-    return git(root, "merge-base", "--is-ancestor", old, new, check=False).returncode == 0
-
-
-def resolve_base(base: str | None, env: Mapping[str, str]) -> str | None:
-    if base:
-        return base
-    ref = env.get("GITHUB_BASE_REF", "").strip()
-    return f"origin/{ref}" if ref else None
-
-
-def find_problems(root: Path, base: str | None) -> list[str]:
-    """Return one human-readable message per failed check (empty list means pass)."""
-    skill_sync = parse_sync(show(root, "HEAD", SKILL), SKILL_RE)
-    spec_sync = parse_sync(show(root, "HEAD", SPEC), SPEC_RE)
-    problems = [
-        f"{path}: no sync commit found (expected {what})."
-        for path, sync, what in [
-            (SKILL, skill_sync, "**Last confirmed sync commit:** `<40-char sha>`"),
-            (SPEC, spec_sync, "a header line `\\* Synced to commit: <40-char sha>`"),
-        ]
-        if sync is None
-    ]
+def find_problems(root: Path, rev: str | None = None) -> tuple[list[str], str]:
+    """Return (one message per failed check, current digest). An empty list means pass."""
+    digest = covered_digest(root, rev)
+    skill = read_file(root, SKILL, rev).decode()
+    spec = read_file(root, SPEC, rev).decode()
+    fields = {
+        (SKILL, "digest"): (parse(skill, SKILL_DIGEST_RE), "**Covered-files digest (SHA-256):** `<64 hex>`"),
+        (SPEC, "digest"): (parse(spec, SPEC_DIGEST_RE), "a header line `\\* Covered-files digest (SHA-256): <64 hex>`"),
+        (SKILL, "commit"): (parse(skill, SKILL_SYNC_RE), "**Last confirmed sync commit:** `<40 hex>`"),
+        (SPEC, "commit"): (parse(spec, SPEC_SYNC_RE), "a header line `\\* Synced to commit: <40 hex>`"),
+    }
+    problems = [f"{path}: no {kind} found (expected {what})." for (path, kind), (val, what) in fields.items() if val is None]
+    for (path, kind), (val, _) in fields.items():
+        pattern, size = (FULL_DIGEST, 64) if kind == "digest" else (FULL_SHA, 40)
+        if val is not None and not pattern.match(val):
+            problems.append(f"{path}: {kind} {val} must be exactly {size} hex characters.")
     if problems:
-        return problems
+        return problems, digest
+
+    skill_digest, spec_digest = fields[(SKILL, "digest")][0], fields[(SPEC, "digest")][0]
+    skill_sync, spec_sync = fields[(SKILL, "commit")][0], fields[(SPEC, "commit")][0]
+    if skill_digest != spec_digest:
+        problems.append(f"{SKILL} records digest {skill_digest} but {SPEC} records {spec_digest}. They must match.")
     if skill_sync != spec_sync:
-        return [f"{SKILL} says sync commit {skill_sync} but {SPEC} says {spec_sync}. They must match."]
-    sync = skill_sync
-    assert sync is not None
-    if not FULL_SHA.match(sync):
-        return [f"sync commit {sync} must be a full 40-character SHA."]
-    if not commit_exists(root, sync):
-        return [f"sync commit {sync} does not exist in this repository (fetch full history, or point it at a commit on main)."]
-
-    drift = changed(root, sync, "HEAD", COVERED)
-    if drift:
+        problems.append(f"{SKILL} records sync commit {skill_sync} but {SPEC} records {spec_sync}. They must match.")
+    stale = sorted({d for d in (skill_digest, spec_digest) if d != digest})
+    if stale:
         problems.append(
-            f"covered files changed since sync commit {sync[:7]} without re-verifying the model: "
-            f"{', '.join(drift)}. Follow {SKILL}, re-run everystate, then update the sync commit in both files."
+            f"covered files changed since the model was last verified: recorded digest {', '.join(stale)} "
+            f"but {', '.join(COVERED)} now hash to {digest}."
         )
-
-    if base:
-        merge_base = git(root, "merge-base", base, "HEAD").stdout.strip()
-        if pr_covered := changed(root, merge_base, "HEAD", COVERED):
-            touched = set(changed(root, merge_base, "HEAD", (SKILL, SPEC)))
-            problems += [
-                f"this PR changes {', '.join(pr_covered)} but does not update {path}."
-                for path in (SKILL, SPEC)
-                if path not in touched
-            ]
-            old_sync = parse_sync(show(root, merge_base, SKILL), SKILL_RE)
-            if old_sync == sync:
-                problems.append(f"this PR changes {', '.join(pr_covered)} but keeps the base's sync commit {sync[:7]}.")
-            elif not (is_ancestor(root, merge_base, sync) or (old_sync and is_ancestor(root, old_sync, sync))):
-                problems.append(
-                    f"sync commit {sync[:7]} is not newer than the base: it must descend from the base's sync "
-                    f"commit {(old_sync or '?')[:7]} or from the merge base {merge_base[:7]}."
-                )
-    return problems
+    return problems, digest
 
 
-def main(argv: list[str] | None = None, root: Path = REPO_ROOT, env: Mapping[str, str] = os.environ) -> int:
+def main(argv: list[str] | None = None, root: Path = REPO_ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base", help="base ref of a pull request (default: origin/$GITHUB_BASE_REF if set)")
+    parser.add_argument("--rev", help="check the files at this git revision instead of the working tree")
+    parser.add_argument("--print-digest", action="store_true", help="print the covered-files digest and exit")
     args = parser.parse_args(argv)
-    base = resolve_base(args.base, env)
     try:
-        problems = find_problems(root, base)
-    except (GitError, FileNotFoundError) as err:
+        if args.print_digest:
+            print(covered_digest(root, args.rev))
+            return 0
+        problems, digest = find_problems(root, args.rev)
+    except ReadError as err:
         print(f"ERROR {err}", file=sys.stderr)
         return 2
     for msg in problems:
         print(f"ERROR {msg}")
-    mode = f"pull request against {base}" if base else "branch"
-    print(f"Manifest model sync check ({mode}): " + ("FAILED" if problems else "OK"))
+    where = f"at {args.rev}" if args.rev else "in the working tree"
+    if problems:
+        print(
+            f"\nCurrent covered-files digest {where}: {digest}\n"
+            f"To fix: follow {SKILL}. Update {SPEC} to match the changed code, run `everystate` on every\n"
+            "config and `everystate conform` on both DST traces, then record this digest (and the commit\n"
+            f"you verified) in BOTH {SKILL} and the {SPEC} header."
+        )
+    print(f"Manifest model sync check ({where}): " + ("FAILED" if problems else "OK"))
     return 1 if problems else 0
 
 
