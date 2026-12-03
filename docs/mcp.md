@@ -1,0 +1,147 @@
+# Connect coding agents over MCP
+
+Kura ships with a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`) that exposes 10 trace-inspection, analytics, diffing, and annotation tools to coding and debugging agents.
+
+You can run MCP in two modes:
+
+- **Stdio mode (`--mcp-stdio`)** for local coding agents such as Claude Code, Cursor, and Codex.
+- **HTTP mode (`POST /mcp`)** against a running Kura HTTP server.
+
+## Choose stdio or HTTP
+
+Use **`--mcp-stdio --read-only`** when a coding agent runs on the same machine as your `--data-dir` folder or S3 credentials, and you do not want to expose a separate MCP port.
+
+Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (and optionally write annotations with `--admin-token`).
+
+> **Important for `--data-dir` users:** Kura acquires an exclusive lock (`.kura.lock`) in `--data-dir` for writers. If a Kura HTTP server is already writing to `./traces`, always pass `--read-only` to `--mcp-stdio`. Without `--read-only`, the MCP process fails fast with a lock conflict.
+
+## Configure stdio MCP
+
+### Claude Code
+
+Add a project or user MCP server entry in `.mcp.json` (or `~/.claude.json`):
+
+```json
+{
+  "mcpServers": {
+    "kura": {
+      "command": "/absolute/path/to/kura",
+      "args": ["--mcp-stdio", "--read-only", "--data-dir", "/absolute/path/to/traces"]
+    }
+  }
+}
+```
+
+To point stdio MCP at an S3 bucket instead of a local folder, omit `--data-dir` and pass S3 flags or environment variables:
+
+```json
+{
+  "mcpServers": {
+    "kura": {
+      "command": "/absolute/path/to/kura",
+      "args": [
+        "--mcp-stdio",
+        "--read-only",
+        "--s3-endpoint", "https://s3.us-east-1.amazonaws.com",
+        "--s3-bucket", "my-kura-traces",
+        "--s3-prefix", "prod",
+        "--disk-cache-dir", "/tmp/kura-mcp-cache"
+      ],
+      "env": {
+        "KURA_S3_REGION": "us-east-1",
+        "KURA_S3_ACCESS_KEY": "...",
+        "KURA_S3_SECRET_KEY": "..."
+      }
+    }
+  }
+}
+```
+
+### Cursor
+
+Add the same `mcpServers` block to `.cursor/mcp.json` in your repository or `~/.cursor/mcp.json`.
+
+### Codex
+
+Register Kura in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.kura]
+command = "/absolute/path/to/kura"
+args = ["--mcp-stdio", "--read-only", "--data-dir", "/absolute/path/to/traces"]
+```
+
+### Note on writing annotations over stdio
+
+A `--read-only` MCP process rejects `kura_annotate` because it cannot write to `CURRENT`. If you want an agent to write annotations while a Kura HTTP server is also running, send MCP requests to the HTTP server's `POST /mcp` endpoint instead of starting a second writer.
+
+All Kura log output goes to `stderr`, so `--mcp-stdio` JSON-RPC frames on `stdout` stay clean.
+
+## Call MCP over HTTP (`POST /mcp`)
+
+Any running Kura HTTP server serves MCP JSON-RPC 2.0 on `POST /mcp`:
+
+```bash
+# List available tools
+curl -s http://127.0.0.1:18095/mcp \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+# Call kura_aggregate
+curl -s http://127.0.0.1:18095/mcp \
+  -H 'content-type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+      "name": "kura_aggregate",
+      "arguments": {
+        "grain": "traces",
+        "group_by": ["agent"],
+        "sort_by": "error_rate"
+      }
+    }
+  }'
+```
+
+### Write authorization on HTTP `/mcp`
+
+Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires admin authorization:
+
+- On loopback (`127.0.0.1` / `::1`) with no `--admin-token` set, `kura_annotate` is allowed.
+- When `--admin-token` is set, or when Kura listens on a non-loopback interface, include `Authorization: Bearer <token>` on `POST /mcp` to allow `kura_annotate`. Without it, `kura_annotate` returns an MCP tool error (`isError: true`).
+
+## Available MCP tools
+
+| Tool | What it does |
+| :--- | :--- |
+| `kura_stats` | Returns live engine generation, run counts, total rows, storage bytes, and cache metrics. |
+| `kura_search` | Runs `POST /v1/search` queries (text, phrases, wildcards, boolean logic, metadata ranges, `attr.*`, `score.*`, `label.*`). |
+| `kura_aggregate` | Computes grouped and time-bucketed rollups across `spans`, `traces`, or `threads` with error rates, p50/p95/p99 latency, tokens, cost, and average scores. |
+| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, handoff depth, cost thresholds, and open/idle in-flight traces. |
+| `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. |
+| `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
+| `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
+| `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. |
+| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and admin auth on HTTP `/mcp`). |
+| `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. |
+
+## Typical agent debugging workflow
+
+When you ask a coding agent "Why did our checkout agent's error rate spike in the last 6 hours?", a strong tool sequence is:
+
+1. Call `kura_aggregate` with `q: "start:>now-6h"`, `grain: "traces"`, `bucket: "1h"`, `group_by: ["agent", "model"]` to pinpoint when the spike started and which agent or model moved.
+2. Call `kura_query_traces` (for hidden child errors, tool loops, or stuck agents) or `kura_search` (for specific error strings) to grab a failing `trace_id` and a passing baseline `trace_id`.
+3. Call `kura_diff_traces` on the passing and failing trace IDs to locate the exact step where tool calls or statuses diverged.
+4. Call `kura_get_trace` on the failing trace to read the full prompt, completion, and tool output around that step.
+5. Call `kura_annotate` (if writable) to tag the root cause (`label: "tool-timeout"`, `key: "triage"`) so the team can track every affected trace.
+
+## Agent skills for setup and debugging
+
+Kura ships two self-contained skills under [`skills/`](../skills/) that encode these workflows for Claude Code, Codex, and Cursor:
+
+- [`skills/kura-setup`](../skills/kura-setup/SKILL.md) — Guided setup, OpenTelemetry instrumentation, trace verification, and MCP wiring.
+- [`skills/kura-debug`](../skills/kura-debug/SKILL.md) — The cheap-to-deep debugging workflow over Kura's MCP tools, HTTP API, and DuckDB views.
+
+Install them into any repository with `npx skills add zenml-io/kura`.

@@ -1,0 +1,172 @@
+# Send traces to Kura
+
+Kura accepts traces over three HTTP formats:
+
+- Binary OTLP/protobuf on `POST /v1/traces` (`Content-Type: application/x-protobuf`, optional `Content-Encoding: gzip` or `zstd`).
+- OTLP/JSON on `POST /v1/traces` (`Content-Type: application/json`, optional `gzip` or `zstd`).
+- Canonical JSON batches on `POST /v1/ingest` (`Content-Type: application/json`, optional `gzip` or `zstd`).
+
+All three endpoints return HTTP `200` only after Kura writes the `.krun` object and commits it to the `CURRENT` manifest. Every request body (after decompression) must stay within 256 MiB.
+
+## Send traces with the OpenTelemetry Python SDK
+
+Install the standard OpenTelemetry HTTP protobuf exporter (`opentelemetry-api`, `opentelemetry-sdk`, and `opentelemetry-exporter-otlp-proto-http`) and point it at `/v1/traces`. Enable gzip compression to cut wire traffic on large prompts and tool outputs.
+
+```python
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+    Compression,
+    OTLPSpanExporter,
+)
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import Status, StatusCode
+
+provider = TracerProvider(
+    resource=Resource.create({"service.name": "support-agent"})
+)
+exporter = OTLPSpanExporter(
+    endpoint="http://127.0.0.1:18095/v1/traces",
+    compression=Compression.Gzip,
+    timeout=10,
+)
+provider.add_span_processor(BatchSpanProcessor(exporter))
+trace.set_tracer_provider(provider)
+tracer = trace.get_tracer("my-app")
+
+with tracer.start_as_current_span("agent.run") as root:
+    root.set_attribute("gen_ai.conversation.id", "conv-42")
+    root.set_attribute("gen_ai.agent.name", "support-agent")
+    root.set_attribute("turn_index", 0)
+    root.set_attribute("span_type", "agent")
+
+    with tracer.start_as_current_span("llm.answer") as llm:
+        llm.set_attribute("gen_ai.conversation.id", "conv-42")
+        llm.set_attribute("gen_ai.agent.name", "support-agent")
+        llm.set_attribute("turn_index", 0)
+        llm.set_attribute("gen_ai.provider.name", "anthropic")
+        llm.set_attribute("gen_ai.request.model", "claude-sonnet-4-6")
+        llm.set_attribute("gen_ai.usage.input_tokens", 1200)
+        llm.set_attribute("gen_ai.usage.output_tokens", 180)
+        llm.set_attribute("gen_ai.usage.cost_usd", 0.0063)
+        llm.add_event("gen_ai.user.message", {"content": "Where is my invoice?"})
+        llm.add_event("gen_ai.choice", {"content": "I will look up invoice #881."})
+
+    with tracer.start_as_current_span("tool.billing_lookup") as tool:
+        tool.set_attribute("gen_ai.conversation.id", "conv-42")
+        tool.set_attribute("gen_ai.agent.name", "support-agent")
+        tool.set_attribute("turn_index", 0)
+        tool.set_attribute("gen_ai.tool.name", "billing_lookup")
+        tool.set_attribute("gen_ai.tool.call.arguments", '{"invoice_id": 881}')
+        tool.set_attribute("gen_ai.tool.call.result", "HTTP 504 upstream timeout")
+        tool.set_status(Status(StatusCode.ERROR, "billing API timed out"))
+
+provider.force_flush()
+```
+
+See [examples/otel_agent_demo.py](../examples/otel_agent_demo.py) for a complete standalone runnable script.
+
+### Using OpenTelemetry environment variables
+
+If your agent framework already uses OpenTelemetry auto-instrumentation (such as OpenLLMetry, OpenInference, PydanticAI, or CrewAI), point the standard OTLP HTTP environment variables at Kura:
+
+```bash
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:18095/v1/traces"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+export OTEL_EXPORTER_OTLP_COMPRESSION="gzip"
+```
+
+When Kura receives a protobuf request, it returns a standard `ExportTraceServiceResponse` with `Content-Type: application/x-protobuf` plus two response headers: `x-kura-run-id` and `x-kura-spans-accepted`.
+
+## Map OpenTelemetry attributes into Kura columns
+
+Kura extracts known OpenTelemetry GenAI, OpenInference, Traceloop, and Kura attributes into typed columns and full-text indexes. When multiple aliases appear on the same span, higher-priority keys win (listed left to right in the table below).
+
+| Kura column | Recognized OTLP attribute keys (highest priority first) | Fallback behavior |
+| :--- | :--- | :--- |
+| `thread_id` | `gen_ai.conversation.id`, `openinference.session.id`, `session.id`, `thread_id` | `thread-<trace_ulid>` |
+| `agent` | `gen_ai.agent.name`, `agent.name`, `agent` | Resource `service.name`, then `"unknown-agent"` |
+| `model` | `gen_ai.response.model`, `gen_ai.request.model`, `llm.model_name`, `model` | `null` |
+| `provider` | `gen_ai.provider.name`, `gen_ai.system`, `llm.provider`, `provider` | Resource `service.name` |
+| `tool_name` | `gen_ai.tool.name`, `tool_name`, `tool.name`, `openinference.tool.name` | `null` |
+| `turn_index` | `turn_index` | `0` |
+| `span_type` | `span_type`, `openinference.span.kind` (lowercased) | `"llm"` if `model` is set, `"tool"` if `tool_name` is set, else `"agent"` |
+| `status` | `status` | `"error"` if OTel status code is `2` (`ERROR`), else `"ok"` |
+| `input_tokens` | `gen_ai.usage.prompt_tokens`, `gen_ai.usage.input_tokens`, `llm.token_count.prompt` | `0` |
+| `output_tokens` | `gen_ai.usage.completion_tokens`, `gen_ai.usage.output_tokens`, `llm.token_count.completion` | `0` |
+| `cost_usd` | `gen_ai.usage.cost_usd`, `gen_ai.cost.usd`, `cost_usd` | `0.0` |
+| `prompt` | `gen_ai.prompt`, `gen_ai.input.messages`, `input.value`, `traceloop.entity.input`, `prompt`, or indexed `gen_ai.prompt.<n>.content` / `llm.input_messages.<n>.message.content` | `null` |
+| `completion` | `gen_ai.completion`, `gen_ai.output.messages`, `output.value`, `traceloop.entity.output`, `completion`, or indexed `gen_ai.completion.<n>.content` / `llm.output_messages.<n>.message.content` | `null` |
+| `tool_io_text` | `tool_io_text`, `gen_ai.tool.io`, `gen_ai.tool.output`, `gen_ai.tool.call.arguments` (prefixed `args: `), `gen_ai.tool.call.result` (prefixed `result: `) | `null` |
+
+### Span events
+
+Kura also extracts OpenTelemetry span events into searchable text columns:
+
+- `gen_ai.system.message`, `gen_ai.user.message`, and `gen_ai.content.prompt` append to `prompt`.
+- `gen_ai.assistant.message`, `gen_ai.choice`, and `gen_ai.content.completion` append to `completion`.
+- `gen_ai.tool.message` appends to `tool_io_text`.
+- `exception` appends `exception: <exception.message>` to `tool_io_text` and also stores the full event under `_events` in `attributes_json`.
+
+### Custom attributes
+
+Every non-payload attribute stays in `attributes_json` and gets indexed into Kura's full-text index under `attr.<path>:<value>`. For example, setting `customer.tier = "enterprise"` on a span makes `attr.customer.tier:enterprise` searchable in `POST /v1/search` and groupable in `POST /v1/aggregate`.
+
+Kura does not copy wide payload attributes (`prompt`, `completion`, `tool_io_text`, and their aliases) into `attributes_json`, so large prompts are never stored twice.
+
+## Group multi-turn conversations
+
+To reconstruct a multi-turn conversation with `GET /v1/threads/{thread_id}` or `POST /v1/threads/query`:
+
+1. Set `gen_ai.conversation.id` (or `session.id`) to the same conversation identifier on every span in the conversation, not just the root span.
+2. Increment `turn_index` (`0`, `1`, `2`, ...) on each user turn.
+
+Kura sorts Parquet row groups by `(thread_id, turn_index, trace_id, start_time_ms, span_id)`. Setting `gen_ai.conversation.id` consistently keeps all turns of a conversation together in one contiguous row group after compaction.
+
+## Send canonical JSON batches directly
+
+If you are not using an OpenTelemetry SDK, post canonical JSON directly to `POST /v1/ingest`. Provide an optional `batch_id` to make retries idempotent (Kura tracks the last 1,000 committed `batch_id` values in `CURRENT`).
+
+```bash
+curl -s http://127.0.0.1:18095/v1/ingest \
+  -H 'content-type: application/json' \
+  -d '{
+    "batch_id": "batch-2026-12-03-001",
+    "spans": [
+      {
+        "trace_id": "01950000000070008000000000000001",
+        "span_id": "0195000000007001",
+        "parent_span_id": null,
+        "thread_id": "conv-42",
+        "turn_index": 0,
+        "agent": "support-agent",
+        "name": "agent.run",
+        "span_type": "agent",
+        "status": "ok",
+        "model": "claude-sonnet-4-6",
+        "provider": "anthropic",
+        "start_time_ms": 1764740000000,
+        "end_time_ms": 1764740001250,
+        "input_tokens": 1200,
+        "output_tokens": 180,
+        "cost_usd": 0.0063,
+        "prompt": "Where is my invoice?",
+        "completion": "Invoice #881 is paid.",
+        "attributes": {
+          "customer": { "tier": "enterprise" }
+        }
+      }
+    ]
+  }'
+```
+
+`POST /v1/ingest` accepts both 26-character ULIDs and standard OpenTelemetry hex IDs (32 hex chars for `trace_id`, 16 hex chars for `span_id` and `parent_span_id`). You can pass custom attributes either as a JSON object in `attributes` or as a pre-serialized string in `attributes_json`.
+
+## Handle retries and validation limits
+
+- **Field length caps:** `thread_id` and `name` must be 256 bytes or shorter, `agent` 128 bytes or shorter, and `span_type` and `status` 64 bytes or shorter. Oversized fields fail with HTTP `400 Bad Request`.
+- **Non-zero OTLP IDs:** Kura rejects all-zero `trace_id`, `span_id`, and `parent_span_id` values with HTTP `400`.
+- **Custom statuses:** `status` accepts any string up to 64 bytes, such as `"timeout"` or `"cancelled"`. Both `"error"` and `"timeout"` count as errors in rollups and `--retention-keep-errors`.
+- **Failover retries:** If a writer loses a manifest compare-and-swap during a failover, `/v1/traces` and `/v1/ingest` return HTTP `503 Service Unavailable` so OpenTelemetry exporters retry instead of dropping spans.
+- **Read-only instances:** Posting to a `--read-only` replica returns HTTP `405 Method Not Allowed`.
