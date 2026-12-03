@@ -29,6 +29,46 @@ use crate::model::{KuraError, Result};
 
 const STORE_NAME: &str = "LocalCasStore";
 
+/// Test-only crash points inside `put_opts`, for the crash-after-every-write suite
+/// (`crash_tests.rs`). When one fires, the blocking write task returns an injected error at once
+/// and skips every cleanup step, so the files on disk are exactly what a killed process leaves.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PutCrash {
+    /// Half the payload is written to the `.tmp` file; no `sync_all`, link or rename yet.
+    MidWrite,
+    /// The `.tmp` file is complete and `sync_all` returned; not yet linked or renamed into place.
+    AfterSync,
+    /// (`PutMode::Create` only) `hard_link` into place succeeded; the `.tmp` file is not removed.
+    AfterLink,
+}
+
+/// The error a fired `PutCrash` returns (`is_injected_crash` recognises it).
+#[cfg(test)]
+#[derive(Debug)]
+struct InjectedCrash(PutCrash);
+
+#[cfg(test)]
+impl fmt::Display for InjectedCrash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "injected test crash at {:?}", self.0)
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for InjectedCrash {}
+
+#[cfg(test)]
+fn injected_crash(at: PutCrash) -> OsError {
+    OsError::Generic { store: STORE_NAME, source: Box::new(InjectedCrash(at)) }
+}
+
+/// Whether `e` is the error of a fired `PutCrash` (as opposed to a real I/O failure).
+#[cfg(test)]
+pub(crate) fn is_injected_crash(e: &OsError) -> bool {
+    matches!(e, OsError::Generic { source, .. } if source.is::<InjectedCrash>())
+}
+
 pub(crate) struct LocalCasStore {
     root: PathBuf,
     tmp_dir: PathBuf,
@@ -37,6 +77,9 @@ pub(crate) struct LocalCasStore {
     /// Wrapped in `Arc` and cloned into every blocking write task so canceling an async future
     /// cannot release `.kura.lock` while a rename or link is still in flight.
     process_lock: Arc<Option<File>>,
+    /// The next `put_opts` to this location stops at this crash point (tests only).
+    #[cfg(test)]
+    put_crash: Mutex<Option<(ObjPath, PutCrash)>>,
 }
 
 impl fmt::Debug for LocalCasStore {
@@ -113,7 +156,15 @@ impl LocalCasStore {
             tmp_dir,
             write_lock: Arc::new(Mutex::new(())),
             process_lock: Arc::new(process_lock),
+            #[cfg(test)]
+            put_crash: Mutex::new(None),
         })
+    }
+
+    /// Make the next `put_opts` to `location` stop at `at` (one-shot; tests only).
+    #[cfg(test)]
+    pub(crate) fn crash_next_put(&self, location: &ObjPath, at: PutCrash) {
+        *self.put_crash.lock().unwrap() = Some((location.clone(), at));
     }
 
     /// Best-effort directory `fsync` so newly linked/renamed files survive power loss.
@@ -241,6 +292,17 @@ impl ObjectStore for LocalCasStore {
         let proc_lock = self.process_lock.clone();
         let loc_owned = location.clone();
         let bytes = Bytes::from(payload);
+        #[cfg(test)]
+        let crash = {
+            let mut armed = self.put_crash.lock().unwrap();
+            match armed.take() {
+                Some((loc, at)) if &loc == location => Some(at),
+                other => {
+                    *armed = other;
+                    None
+                }
+            }
+        };
 
         tokio::task::spawn_blocking(move || {
             let _keep_proc_lock = proc_lock;
@@ -253,11 +315,28 @@ impl ObjectStore for LocalCasStore {
             let new_etag = blake3::hash(&bytes).to_hex().to_string();
             let tmp_path = tmp_dir.join(format!("{}.tmp", Ulid::new()));
 
-            let write_tmp = || -> std::io::Result<()> {
-                let mut f = File::create(&tmp_path)?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
-                Ok(())
+            // Write the payload to the temp file and `fsync` it. A real I/O error removes the
+            // temp file; a test crash point returns before that cleanup, leaving it behind.
+            let write_tmp = || -> OsResult<()> {
+                let written = (|| -> std::io::Result<OsResult<()>> {
+                    let mut f = File::create(&tmp_path)?;
+                    #[cfg(test)]
+                    if crash == Some(PutCrash::MidWrite) {
+                        f.write_all(&bytes[..bytes.len() / 2])?;
+                        return Ok(Err(injected_crash(PutCrash::MidWrite)));
+                    }
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    #[cfg(test)]
+                    if crash == Some(PutCrash::AfterSync) {
+                        return Ok(Err(injected_crash(PutCrash::AfterSync)));
+                    }
+                    Ok(Ok(()))
+                })();
+                written.unwrap_or_else(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    Err(map_io_err(&loc_owned, e))
+                })
             };
 
             match opts.mode {
@@ -271,13 +350,14 @@ impl ObjectStore for LocalCasStore {
                             )),
                         });
                     }
-                    if let Err(e) = write_tmp() {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(map_io_err(&loc_owned, e));
-                    }
+                    write_tmp()?;
                     // Atomic POSIX create-if-absent via hard_link + unlink temp.
                     match fs::hard_link(&tmp_path, &target) {
                         Ok(()) => {
+                            #[cfg(test)]
+                            if crash == Some(PutCrash::AfterLink) {
+                                return Err(injected_crash(PutCrash::AfterLink));
+                            }
                             let _ = fs::remove_file(&tmp_path);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -325,20 +405,14 @@ impl ObjectStore for LocalCasStore {
                             )),
                         });
                     }
-                    if let Err(e) = write_tmp() {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(map_io_err(&loc_owned, e));
-                    }
+                    write_tmp()?;
                     if let Err(e) = fs::rename(&tmp_path, &target) {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(map_io_err(&loc_owned, e));
                     }
                 }
                 PutMode::Overwrite => {
-                    if let Err(e) = write_tmp() {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(map_io_err(&loc_owned, e));
-                    }
+                    write_tmp()?;
                     if let Err(e) = fs::rename(&tmp_path, &target) {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(map_io_err(&loc_owned, e));

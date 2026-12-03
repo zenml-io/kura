@@ -4,30 +4,36 @@
 //! calls (`put_if_absent`, `put_if_match` on `CURRENT`, `delete`). Then for every i in 1..=N and
 //! every crash state that write can leave (`crash_harness::outcomes_for`), it replays the
 //! workload from scratch (`--data-dir`: from a copy of the data dir its setup left), kills the
-//! writer at write i without any cleanup, reopens a fresh `Kura`
-//! on what is left in storage (and, in S3 mode, on the NVMe disk cache exactly as it was at the
-//! moment of death) and checks against a plain in-memory reference:
+//! writer at write i without any cleanup, reopens a fresh `Kura` on what is left in storage
+//! (and, in S3 mode, on the NVMe disk cache exactly as it was at the moment of death) and checks
+//! against a plain in-memory reference (`crash_checks.rs`):
 //!
 //! 1. every object listed in `CURRENT` (`live_runs`, `annotation_runs`) exists;
-//! 2. queries (search, every trace, every thread, annotations) return exactly the acknowledged
-//!    state, or that state plus the one unacknowledged call fully applied, never part of it;
-//!    so acknowledged writes are present and acknowledged deletes stay deleted, cache included,
-//!    and no NVMe cache file holds bytes of an object an acknowledged GDPR delete erased;
-//! 3. after GC (with the grace windows elapsed) storage holds exactly the objects `CURRENT`
-//!    references, queries are unchanged, `<data-dir>/.tmp` is empty, and the disk cache holds no
-//!    bytes of any object `CURRENT` no longer references;
-//! 4. the reopened writer is not wedged: a new ingest commits and reads back.
+//! 2. queries (search count and hits, every trace and thread with every span field, every
+//!    annotation field) return exactly the acknowledged state if `CURRENT` did not move during
+//!    the interrupted call, or exactly that state plus the call fully applied if it did;
+//!    `CURRENT` holds one row per reference span (no publication kept both its inputs and their
+//!    replacement); every compaction publication kept its inputs or installed all its outputs;
+//! 3. after a GDPR delete committed, the run range API refuses every run it revoked even though
+//!    the frozen NVMe cache may still hold its bytes, and no NVMe cache file holds bytes of an
+//!    object an acknowledged GDPR delete erased;
+//! 4. every live `CURRENT` reference, and every grace-retained run the range API still serves,
+//!    exists before GC; after GC (grace windows elapsed) every live reference is still there,
+//!    storage holds exactly the objects `CURRENT` references, queries are unchanged,
+//!    `<data-dir>/.tmp` is empty, and the disk cache holds no bytes of unreferenced objects;
+//! 5. the reopened writer is not wedged: a new ingest commits and reads back.
 //!
 //!   `CARGO_BUILD_JOBS=6 cargo test --manifest-path kura-engine/Cargo.toml --locked crash_`
 //!
-//! Reproduce one crash point (names come from the failure message):
-//!   `KURA_CRASH_OP=3 KURA_CRASH_MODE=applied cargo test --manifest-path kura-engine/Cargo.toml --locked crash_s3_gdpr_delete -- --nocapture`
+//! Reproduce one crash point (the failure message prints this command):
+//!   `KURA_CRASH_ITERS=1 KURA_CRASH_OP=3 KURA_CRASH_MODE=applied cargo test --manifest-path kura-engine/Cargo.toml --locked crash_s3_gdpr_delete -- --nocapture`
 //!
-//! `KURA_CRASH_ITERS=<n>` (default 1) makes every workload n times larger (more batches, runs and
+//! `KURA_CRASH_ITERS=<n>` (default 1) makes every workload larger (more batches, runs and
 //! subjects), so N and the number of crash points grow. `KURA_CRASH_WORKLOAD=<name>` and
-//! `KURA_CRASH_BACKEND=s3|local` skip the other tests.
+//! `KURA_CRASH_BACKEND=s3|local` skip the other tests. Bad values, `KURA_CRASH_OP=0`, and filters
+//! that select no crash point fail the test instead of passing silently.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,28 +45,43 @@ use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use ulid::Ulid;
 
 use crate::catalog::Clock;
+use crate::crash_checks::{
+    census, check_compaction_atomic, check_revoked_ranges, check_row_accounting, check_search_hits,
+    disk_cache_tags, expected, files_in, key_tag, observe, referenced_keys, serveable_retired,
+    stored_keys, warm_run_ranges, RefAnn, RefState, Universe, PREFIX,
+};
 use crate::crash_harness::{outcomes_for, CrashStore, OpRecord, Outcome};
 use crate::dst::FakeClock;
 use crate::engine::{Config, Kura};
 use crate::local_store::LocalCasStore;
 use crate::model::{
-    AnnotationInput, DeleteRequest, KuraError, Result, RetentionRequest, SearchCountMode,
-    SearchRequest, SearchReturnMode, Span, SpanBatch, SpanId, ThreadId, TraceId,
+    AnnotationInput, DeleteRequest, KuraError, Result, RetentionRequest, Span, SpanBatch, SpanId,
+    ThreadId, TraceId,
 };
 use crate::ref_model::{apply_delete, delete_matches};
 
-const PREFIX: &str = "crash";
+const WORKLOADS: [&str; 7] = ["ingest", "annotate", "compact", "compact_annotations", "content_retention", "gdpr_delete", "gc"];
 const GRACE_SECS: u64 = 30;
 const GRACE_MS: i64 = (GRACE_SECS as i64) * 1_000;
 const DAY_MS: i64 = 86_400_000;
 const PROBE_TRACE: u128 = 999_999;
 
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+/// A numeric env var; set but not a whole number fails loudly instead of being ignored.
+fn env_num(name: &str) -> Option<usize> {
+    let v = std::env::var(name).ok()?;
+    Some(v.trim().parse().unwrap_or_else(|_| panic!("{name}={v:?} is not a whole number")))
 }
 
 fn scale() -> usize {
-    env_usize("KURA_CRASH_ITERS").unwrap_or(1).max(1)
+    let n = env_num("KURA_CRASH_ITERS").unwrap_or(1);
+    assert!(n >= 1, "KURA_CRASH_ITERS must be at least 1");
+    n
+}
+
+fn env_choice(name: &str, allowed: &[&str]) -> Option<String> {
+    let v = std::env::var(name).ok()?.trim().to_string();
+    assert!(allowed.contains(&v.as_str()), "{name}={v:?} is not one of {allowed:?}");
+    Some(v)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,8 +115,8 @@ fn sp(trace: u128, id: u128, thread: &str, status: &str) -> Span {
         name: "llm.chat".into(),
         span_type: "llm".into(),
         status: status.into(),
-        model: Some("claude-sonnet-4-6".into()),
-        provider: Some("anthropic".into()),
+        model: Some("test-model".into()),
+        provider: Some("test-provider".into()),
         tool_name: None,
         start_time_ms: 0,
         end_time_ms: 0,
@@ -117,13 +138,17 @@ fn stamp(spans: &[Span], now_ms: i64) -> Vec<Span> {
         .collect()
 }
 
+/// An annotation whose score, label and comment all differ per key, so a mix-up shows.
 fn ann(key: &str, trace: Option<u128>, thread: Option<&str>) -> AnnotationInput {
+    let n = key.bytes().map(u32::from).sum::<u32>();
     AnnotationInput {
         trace_id: trace.map(|t| TraceId(t).to_ulid_string()),
         thread_id: thread.map(str::to_string),
         key: key.into(),
-        score: Some(0.5),
-        source: "evaluator".into(),
+        score: Some(f64::from(n % 97) / 8.0),
+        label: Some(format!("label-{key}")),
+        comment: Some(format!("comment on {key}")),
+        source: if n % 2 == 0 { "evaluator".into() } else { "human".into() },
         idempotency_key: Some(format!("idem-{key}")),
         ..Default::default()
     }
@@ -185,7 +210,7 @@ fn plan(name: &'static str, s: usize) -> Plan {
         "compact" => {
             setup.push(Act(ingest("w0", vec![sp(1, 11, "th-a", "ok"), sp(2, 21, "th-b", "ok")])));
             setup.push(Act(Action::Compact));
-            for k in 1..=n + 2 {
+            for k in 1..=2 * n + 1 {
                 setup.push(Act(ingest(format!("w{k}"), vec![sp(k % 3 + 1, 100 * k, "th-a", "ok"), sp(10 + k, 100 * k + 1, "th-c", "error")])));
             }
             actions.push(Action::Compact);
@@ -255,19 +280,12 @@ fn plan(name: &'static str, s: usize) -> Plan {
     Plan { name, retention_days, setup, actions }
 }
 
-/// What the store must contain: the reference spans plus annotations by key -> (trace, thread).
-#[derive(Clone, Default)]
-struct RefState {
-    spans: Vec<Span>,
-    anns: BTreeMap<String, (Option<u128>, Option<String>)>,
-}
-
 /// Content-aware retention as documented: rows older than the cutoff go, unless their trace has
 /// an error (`keep_errors`) or their trace or thread carries an annotation (`keep_annotated`).
 fn expire(st: &mut RefState, cutoff_ms: i64, keep_errors: bool, keep_annotated: bool) {
     let err: BTreeSet<u128> = st.spans.iter().filter(|s| keep_errors && s.status == "error").map(|s| s.trace_id.0).collect();
-    let ann_traces: BTreeSet<u128> = st.anns.values().filter_map(|(t, _)| t.filter(|_| keep_annotated)).collect();
-    let ann_threads: BTreeSet<String> = st.anns.values().filter_map(|(_, h)| h.clone().filter(|_| keep_annotated)).collect();
+    let ann_traces: BTreeSet<u128> = st.anns.values().filter_map(|a| a.trace.filter(|_| keep_annotated)).collect();
+    let ann_threads: BTreeSet<String> = st.anns.values().filter_map(|a| a.thread.clone().filter(|_| keep_annotated)).collect();
     st.spans.retain(|s| {
         s.arrival_time_ms >= cutoff_ms
             || err.contains(&s.trace_id.0)
@@ -281,7 +299,8 @@ fn apply(st: &mut RefState, a: &Action, now_ms: i64, gc_retention_days: Option<u
         Action::Ingest(_, spans) => st.spans.extend(stamp(spans, now_ms)),
         Action::Annotate(i) => {
             let trace = i.trace_id.as_deref().map(|t| TraceId::parse(t).unwrap().0);
-            st.anns.insert(i.key.clone(), (trace, i.thread_id.clone()));
+            let a = RefAnn { trace, thread: i.thread_id.clone(), score: i.score, label: i.label.clone(), comment: i.comment.clone(), source: i.source.clone() };
+            st.anns.insert(i.key.clone(), a);
         }
         Action::Compact => {}
         Action::Retention(r) => expire(st, now_ms - i64::from(r.retention_days) * DAY_MS, r.keep_errors, r.keep_annotated),
@@ -305,9 +324,9 @@ fn apply(st: &mut RefState, a: &Action, now_ms: i64, gc_retention_days: Option<u
             // completely deleted thread.
             traces.retain(|t| !st.spans.iter().any(|s| s.trace_id.0 == *t));
             threads.retain(|h| !st.spans.iter().any(|s| s.thread_id.0 == *h));
-            st.anns.retain(|_, (t, h)| match t {
-                Some(t) => !traces.contains(t),
-                None => !h.as_ref().is_some_and(|h| threads.contains(h)),
+            st.anns.retain(|_, a| match a.trace {
+                Some(t) => !traces.contains(&t),
+                None => !a.thread.as_ref().is_some_and(|h| threads.contains(h)),
             });
         }
     }
@@ -327,14 +346,8 @@ async fn run_action(k: &Kura, a: &Action, now_ms: i64) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Observation: what queries return, compared field by field with the reference
+// Engine config and reopen
 // ---------------------------------------------------------------------------------------------
-
-#[derive(Default)]
-struct Universe {
-    traces: BTreeSet<u128>,
-    threads: BTreeSet<String>,
-}
 
 fn universe(p: &Plan) -> Universe {
     let mut u = Universe::default();
@@ -349,108 +362,6 @@ fn universe(p: &Plan) -> Universe {
         }
     }
     u
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Obs {
-    search_total: u64,
-    search_ids: Vec<u128>,
-    traces: BTreeMap<u128, Vec<u128>>,
-    threads: BTreeMap<String, Vec<u128>>,
-    ann_keys: Vec<String>,
-}
-
-fn sorted(mut v: Vec<u128>) -> Vec<u128> {
-    v.sort_unstable();
-    v
-}
-
-fn expected(st: &RefState, u: &Universe) -> Obs {
-    let ids = |f: &dyn Fn(&Span) -> bool| sorted(st.spans.iter().filter(|s| f(s)).map(|s| s.span_id.0).collect());
-    Obs {
-        search_total: st.spans.len() as u64,
-        search_ids: ids(&|_| true),
-        traces: u.traces.iter().map(|&t| (t, ids(&|s| s.trace_id.0 == t))).collect(),
-        threads: u.threads.iter().map(|h| (h.clone(), ids(&|s| s.thread_id.0 == *h))).collect(),
-        ann_keys: st.anns.keys().cloned().collect(),
-    }
-}
-
-async fn observe(k: &Kura, u: &Universe) -> Obs {
-    let req = SearchRequest {
-        q: String::new(),
-        limit: 1_000,
-        count: SearchCountMode::Exact,
-        group_by: None,
-        return_mode: SearchReturnMode::Spans,
-    };
-    let resp = k.search(&req).await.expect("search");
-    let mut traces = BTreeMap::new();
-    for &t in &u.traces {
-        let rows = k.query_trace(TraceId(t)).await.expect("query_trace");
-        traces.insert(t, sorted(rows.iter().map(|r| r.span_id.0).collect()));
-    }
-    let mut threads = BTreeMap::new();
-    for h in &u.threads {
-        let rows = k.query_thread(&ThreadId(h.clone())).await.expect("query_thread");
-        threads.insert(h.clone(), sorted(rows.iter().map(|r| r.span_id.0).collect()));
-    }
-    let mut ann_keys: Vec<String> = k.list_annotations(None, None, None).await.expect("annotations").into_iter().map(|a| a.key).collect();
-    ann_keys.sort();
-    Obs {
-        search_total: resp.total_matches,
-        search_ids: sorted(resp.hits.iter().map(|h| SpanId::parse(&h.span_id).unwrap().0).collect()),
-        traces,
-        threads,
-        ann_keys,
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Storage-level checks
-// ---------------------------------------------------------------------------------------------
-
-/// Every object key under `runs/` and `annotations/`.
-async fn stored_keys(store: &Arc<dyn ObjectStore>) -> BTreeSet<String> {
-    use futures::TryStreamExt;
-    let metas: Vec<_> = store.list(Some(&ObjPath::from(PREFIX))).try_collect().await.expect("list store");
-    metas
-        .into_iter()
-        .map(|m| m.location.to_string())
-        .filter(|k| k.starts_with(&format!("{PREFIX}/runs/")) || k.starts_with(&format!("{PREFIX}/annotations/")))
-        .collect()
-}
-
-fn referenced_keys(k: &Kura) -> BTreeSet<String> {
-    let m = k.pin_manifest();
-    m.live_runs.iter().map(|r| r.object_key.clone()).chain(m.annotation_runs.iter().map(|a| a.object_key.clone())).collect()
-}
-
-fn files_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |rd| rd.flatten().count())
-}
-
-/// The object-key tags (first 16 hex chars of blake3(key), as `DiskRangeCache` names its files)
-/// of every cached range on disk.
-fn disk_cache_tags(dir: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for shard in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if shard.file_name() == "tmp" || !shard.path().is_dir() {
-            continue;
-        }
-        for f in std::fs::read_dir(shard.path()).into_iter().flatten().flatten() {
-            let p = f.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("rng") {
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-                out.insert(stem.split('_').next().unwrap_or_default().to_string());
-            }
-        }
-    }
-    out
-}
-
-fn key_tag(key: &str) -> String {
-    blake3::hash(key.as_bytes()).to_hex().as_str()[..16].to_string()
 }
 
 fn config(retention_days: Option<u32>, disk_cache_dir: Option<PathBuf>) -> Config {
@@ -550,7 +461,7 @@ async fn local_template(p: &Plan) -> Template {
     let local = Arc::new(LocalCasStore::open(data_dir.clone(), false).unwrap());
     let opener = Opener {
         cfg: config(p.retention_days, None),
-        store: CrashStore::new(local, Some(data_dir.clone())),
+        store: CrashStore::local(local),
         clock: Arc::new(FakeClock::new(start_ms())),
     };
     let mut engine = opener.open().await;
@@ -561,18 +472,25 @@ async fn local_template(p: &Plan) -> Template {
     Template { _tmp: tmp, data_dir, clock_ms: opener.clock.now_ms(), made_at_ms: start_ms(), model }
 }
 
+/// How the action the crash interrupted ended, from the reference's point of view.
+struct Interrupted {
+    /// The acknowledged state plus the interrupted call fully applied.
+    applied: RefState,
+    /// A `CURRENT` CAS landed during the call, so its effect must be visible after the reopen.
+    current_moved: bool,
+    delete: bool,
+}
+
 async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Option<(usize, Outcome, OpRecord)>, n_ops: usize) -> Vec<OpRecord> {
     let ctx = match &crash {
         None => format!("[crash workload={} backend={} clean run]", p.name, backend.name()),
         Some((i, o, rec)) => format!(
-            "[crash workload={} backend={} op={i}/{n_ops} ({}) outcome={}] reproduce: KURA_CRASH_OP={i} KURA_CRASH_MODE={} cargo test --locked crash_{}_{} -- --nocapture",
-            p.name,
-            backend.name(),
-            rec.class(),
-            o.name(),
-            o.name(),
-            backend.name(),
-            p.name
+            "[crash workload={name} backend={b} op={i}/{n_ops} ({class}) outcome={o}] reproduce: KURA_CRASH_ITERS={iters} KURA_CRASH_OP={i} KURA_CRASH_MODE={o} cargo test --manifest-path kura-engine/Cargo.toml --locked crash_{b}_{name} -- --nocapture",
+            name = p.name,
+            b = backend.name(),
+            class = rec.class(),
+            o = o.name(),
+            iters = scale(),
         ),
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -589,7 +507,7 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
         Backend::S3 => {
             let opener = Opener {
                 cfg: config(days, s3_cache.clone()),
-                store: CrashStore::new(mem.clone(), None),
+                store: CrashStore::s3(mem.clone()),
                 clock: Arc::new(FakeClock::new(start_ms())),
             };
             let mut engine = opener.open().await;
@@ -604,7 +522,7 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
             // Move the fake clock on by the real time since the template was made, so ULIDs minted
             // now (fresh uploads) never look newer than the engine's clock to orphan GC.
             let clock = Arc::new(FakeClock::new(t.clock_ms + (start_ms() - t.made_at_ms)));
-            (CrashStore::new(local, Some(data_root.clone())), clock, t.model.clone())
+            (CrashStore::local(local), clock, t.model.clone())
         }
     };
     // The last `Restart`: reopen, then run whatever setup follows it.
@@ -614,9 +532,14 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
     drop(opener);
     // Sanity before the crash; in S3 mode the restart has put the live objects on NVMe.
     assert_eq!(observe(&engine, &u).await, expected(&model, &u), "{ctx} setup state differs from reference");
+    // GDPR workloads read a range of every live run first, so the cache holds bytes of the runs
+    // the delete will revoke.
+    let has_delete = p.actions.iter().any(|a| matches!(a, Action::Delete(_)));
+    let pre_live = if has_delete { warm_run_ranges(&engine, &ctx).await } else { BTreeSet::new() };
     if backend == Backend::S3 {
         assert!(!disk_cache_tags(&cache_dir).is_empty(), "{ctx} disk cache was not warmed");
     }
+    let pre_census = census(&engine);
 
     if let Some((i, o, rec)) = &crash {
         crash_store.set_crash(*i, *o, rec.class());
@@ -627,34 +550,37 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
     crash_store.arm();
     let now = clock.now_ms();
     let mut acked = model.clone();
-    let mut unacked: Option<RefState> = None;
+    let mut interrupted: Option<Interrupted> = None;
+    let mut acked_delete = false;
     // Objects an acknowledged GDPR delete took out of CURRENT: their bytes must leave the cache.
     let mut erased: BTreeSet<String> = BTreeSet::new();
     for a in &p.actions {
         let before = referenced_keys(&engine);
-        match run_action(&engine, a, now).await {
-            Ok(()) => {
-                apply(&mut acked, a, now, days);
-                if matches!(a, Action::Delete(_)) {
-                    erased.extend(before.difference(&referenced_keys(&engine)).cloned());
-                }
+        let updates_before = crash_store.updates_landed();
+        let res = run_action(&engine, a, now).await;
+        // A call during which the store died is unacknowledged even if the engine returned
+        // `Ok` (e.g. `delete_data` swallowing a failed best-effort purge after its commit).
+        if res.is_ok() && !crash_store.crashed() {
+            apply(&mut acked, a, now, days);
+            if matches!(a, Action::Delete(_)) {
+                acked_delete = true;
+                erased.extend(before.difference(&referenced_keys(&engine)).cloned());
             }
-            Err(e) => {
-                assert!(crash.is_some(), "{ctx} workload failed without a crash: {e}");
-                let mut alt = acked.clone();
-                apply(&mut alt, a, now, days);
-                unacked = Some(alt);
-                break;
-            }
+            continue;
         }
-        if crash_store.crashed() {
-            break;
-        }
+        assert!(crash.is_some() && crash_store.crashed(), "{ctx} workload failed without a crash: {:?}", res.err());
+        let mut applied = acked.clone();
+        apply(&mut applied, a, now, days);
+        let current_moved = crash_store.updates_landed() > updates_before;
+        interrupted = Some(Interrupted { applied, current_moved, delete: matches!(a, Action::Delete(_)) });
+        break;
     }
     let ops = crash_store.ops();
     if let Some((i, _, _)) = &crash {
         assert!(crash_store.crashed(), "{ctx} only {} writes happened; crash point {i} never reached", ops.len());
     }
+    let harness_errors = crash_store.errors();
+    assert!(harness_errors.is_empty(), "{ctx} the harness could not build the crash state: {harness_errors:?}");
     // SIGKILL: no shutdown(), no cleanup. Drop every handle on the dead engine's store.
     drop(engine);
     drop(crash_store);
@@ -682,38 +608,69 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
 
     // 1. Every object CURRENT lists exists.
     let keys = stored_keys(&reopen_store).await;
-    for k in referenced_keys(&engine) {
-        assert!(keys.contains(&k), "{ctx} DANGLING CURRENT REF after reopen: {k}");
+    let live_refs = referenced_keys(&engine);
+    for k in &live_refs {
+        assert!(keys.contains(k), "{ctx} DANGLING CURRENT REF after reopen: {k}");
     }
-    // 2. Acknowledged state, or acknowledged state plus the unacknowledged call fully applied.
+    // 2. Exactly the acknowledged state, plus the interrupted call iff CURRENT moved during it.
+    let delete_committed = acked_delete || interrupted.as_ref().is_some_and(|i| i.delete && i.current_moved);
+    let (survived, which) = match interrupted {
+        Some(Interrupted { applied, current_moved: true, .. }) => (applied, "acknowledged state plus the interrupted call (CURRENT moved during it)"),
+        Some(_) => (acked, "acknowledged state (CURRENT did not move during the interrupted call)"),
+        None => (acked, "acknowledged state"),
+    };
     let got = observe(&engine, &u).await;
-    let want = expected(&acked, &u);
-    let alt = unacked.as_ref().map(|st| expected(st, &u));
-    assert!(
-        got == want || alt.as_ref() == Some(&got),
-        "{ctx} reopened state is neither the acknowledged state nor that plus the unacknowledged call\n got: {got:?}\n acked: {want:?}\n with unacked call: {alt:?}"
-    );
-    let survived = if got == want { acked } else { unacked.unwrap() };
+    let want = expected(&survived, &u);
+    assert!(got == want, "{ctx} reopened state is not the {which}\n got: {got:?}\n want: {want:?}");
+    check_search_hits(&engine, &survived, &ctx).await;
+    let post_census = census(&engine);
+    check_row_accounting(&post_census, &survived, &ctx);
+    if p.actions.iter().all(|a| matches!(a, Action::Compact)) {
+        check_compaction_atomic(&pre_census, &post_census, &ctx);
+    }
+    // 3. A committed GDPR delete is enforced by the range API before any GC runs.
+    if delete_committed {
+        check_revoked_ranges(&engine, &pre_live, &ctx).await;
+    }
     if let Some(dir) = &reopen_cache {
         let erased_tags: BTreeSet<String> = erased.iter().map(|k| key_tag(k)).collect();
         let left: Vec<String> = disk_cache_tags(dir).intersection(&erased_tags).cloned().collect();
         assert!(left.is_empty(), "{ctx} NVMe cache still holds ranges of GDPR-erased objects (tags {left:?})");
     }
 
-    // 3. GC after both grace windows removes every leftover and nothing live.
+    // 4. Live references (and grace-retained runs the range API serves) exist before GC; GC after
+    // both grace windows removes every leftover and nothing live.
+    // A retired run the range API advertises is served from its object while that exists. Kura
+    // deletes reclaimed retired objects before a later commit prunes them from
+    // `CURRENT.retired_runs` (and `reclaim_revoked_immediately` purges retired copies after a
+    // GDPR delete without pruning them), so a reopen can advertise a run whose object is gone;
+    // the range API must then serve no bytes of it, stale NVMe cache files included.
+    for (id, key) in serveable_retired(&engine) {
+        let got = engine.read_run_range(&id, 0, 1).await;
+        if keys.contains(&key) {
+            let got = got.unwrap_or_else(|e| panic!("{ctx} range read of retired run {id}: {e}"));
+            assert!(got.is_some(), "{ctx} retired run {id} vanished from the range API before GC");
+        } else {
+            assert!(!matches!(got, Ok(Some(_))), "{ctx} range API serves bytes of retired run {id} whose object is gone");
+        }
+    }
     clock.advance_ms(GRACE_MS + 5_000);
     engine.gc_and_retention().await.unwrap_or_else(|e| panic!("{ctx} GC after reopen failed: {e}"));
     engine.reclaim_retired_now().await;
     let referenced = referenced_keys(&engine);
-    assert_eq!(stored_keys(&reopen_store).await, referenced, "{ctx} after GC, storage != objects CURRENT references");
-    assert_eq!(observe(&engine, &u).await, expected(&survived, &u), "{ctx} GC after reopen changed query results");
+    let stored = stored_keys(&reopen_store).await;
+    for k in &live_refs {
+        assert!(referenced.contains(k) && stored.contains(k), "{ctx} GC after reopen dropped live reference {k}");
+    }
+    assert_eq!(stored, referenced, "{ctx} after GC, storage != objects CURRENT references");
+    assert_eq!(observe(&engine, &u).await, want, "{ctx} GC after reopen changed query results");
     if let Some(dir) = &reopen_cache {
         let live_tags: BTreeSet<String> = referenced.iter().map(|k| key_tag(k)).collect();
         let stale: Vec<String> = disk_cache_tags(dir).difference(&live_tags).cloned().collect();
         assert!(stale.is_empty(), "{ctx} disk cache still holds ranges of unreferenced objects (tags {stale:?})");
     }
 
-    // 4. The reopened writer still commits.
+    // 5. The reopened writer still commits.
     let probe = sp(PROBE_TRACE, PROBE_TRACE, "probe", "ok");
     engine.ingest(SpanBatch { batch_id: Some("probe".into()), spans: stamp(&[probe], clock.now_ms()) }).await
         .unwrap_or_else(|e| panic!("{ctx} writer wedged after reopen: {e}"));
@@ -723,14 +680,17 @@ async fn run_case(p: &Plan, backend: Backend, tpl: Option<&Template>, crash: Opt
 }
 
 async fn crash_every_write(name: &'static str, backend: Backend) {
-    if std::env::var("KURA_CRASH_WORKLOAD").is_ok_and(|w| w.trim() != name)
-        || std::env::var("KURA_CRASH_BACKEND").is_ok_and(|b| b.trim() != backend.name())
-    {
+    let only_workload = env_choice("KURA_CRASH_WORKLOAD", &WORKLOADS);
+    let only_backend = env_choice("KURA_CRASH_BACKEND", &["s3", "local"]);
+    let only_op = env_num("KURA_CRASH_OP");
+    assert_ne!(only_op, Some(0), "KURA_CRASH_OP counts writes from 1");
+    let modes: Vec<&str> = Outcome::ALL.iter().map(|o| o.name()).collect();
+    let only_mode = env_choice("KURA_CRASH_MODE", &modes).map(|m| Outcome::parse(&m).unwrap());
+    let iters = scale();
+    if only_workload.is_some_and(|w| w != name) || only_backend.is_some_and(|b| b != backend.name()) {
         return;
     }
-    let only_op = env_usize("KURA_CRASH_OP");
-    let only_mode = std::env::var("KURA_CRASH_MODE").ok();
-    let p = plan(name, scale());
+    let p = plan(name, iters);
     let tpl = match backend {
         Backend::Local => Some(local_template(&p).await),
         Backend::S3 => None,
@@ -744,12 +704,18 @@ async fn crash_every_write(name: &'static str, backend: Backend) {
             continue;
         }
         for o in outcomes_for(rec.kind, backend == Backend::Local) {
-            if only_mode.as_deref().is_none_or(|m| m.trim() == o.name()) {
+            if only_mode.is_none_or(|m| m == o) {
                 cases.push((i, o, rec.clone()));
             }
         }
     }
     let points = cases.len();
+    assert!(
+        points > 0,
+        "KURA_CRASH_OP={only_op:?} KURA_CRASH_MODE={only_mode:?} select no crash point: workload {name} ({}) has {} writes",
+        backend.name(),
+        ops.len()
+    );
     // Every case has its own store, disk cache and engine, so they can overlap: `--data-dir`
     // cases spend most of their time in fsync. Four at a time keeps the laptop responsive.
     futures::stream::iter(cases.into_iter().map(|c| run_case(&p, backend, tpl.as_ref(), Some(c), ops.len())))
@@ -760,7 +726,7 @@ async fn crash_every_write(name: &'static str, backend: Backend) {
         assert!(points >= 2 * ops.len(), "{name}: fewer than two crash states per write");
     }
     let classes: Vec<String> = ops.iter().map(OpRecord::class).collect();
-    eprintln!("[crash] workload={name} backend={} writes={} crash_points={points}: {classes:?}", backend.name(), ops.len());
+    eprintln!("[crash] workload={name} backend={} iters={iters} writes={} crash_points={points}: {classes:?}", backend.name(), ops.len());
 }
 
 macro_rules! crash_suite {

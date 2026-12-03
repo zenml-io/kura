@@ -43,6 +43,8 @@ mod auth_runtime_tests;
 #[cfg(test)]
 mod annotation_order_tests;
 #[cfg(test)]
+mod crash_checks;
+#[cfg(test)]
 mod crash_harness;
 #[cfg(test)]
 mod crash_tests;

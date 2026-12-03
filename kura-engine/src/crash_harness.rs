@@ -7,13 +7,15 @@
 //! reads included, fail at once, so the dying engine can change nothing more.
 //!
 //! Crash states (`Outcome`):
-//! - `Applied`: the write landed, then the process died before it saw the reply.
+//! - `Applied`: the write landed (the real backend call must succeed), then the process died
+//!   before it saw the reply.
 //! - `Lost`: the process died before the write reached storage.
-//! - `TmpPartial` / `TmpSynced` (`--data-dir` puts only): `LocalCasStore` had written half / all
-//!   of its `.tmp/<ulid>.tmp` file but not linked or renamed it into place. `TmpSynced` is also
-//!   the state a power cut leaves when the rename was done but not yet durable.
-//! - `LinkedTmpLeft` (`--data-dir` create-puts only): the hard link into place landed but the
-//!   process died before it unlinked the temp file.
+//! - `TmpPartial` / `TmpSynced` (`--data-dir` puts only): the real `LocalCasStore::put_opts` runs
+//!   and stops at a test crash point (`local_store::PutCrash`): after writing half the payload to
+//!   its `.tmp/<ulid>.tmp` file, or after `sync_all` on the complete file, before any link or
+//!   rename. `TmpSynced` is also the state a power cut leaves when the rename was not yet durable.
+//! - `LinkedTmpLeft` (`--data-dir` create-puts only): the real `put_opts` stops right after its
+//!   `hard_link` into place succeeded, before it removes the temp file.
 //!
 //! When the store dies it can also copy the NVMe disk-cache directory, so the reopened engine
 //! sees the cache exactly as it was at the moment of death (the dying engine may still touch its
@@ -34,6 +36,8 @@ use object_store::{
     PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OsResult,
 };
 use ulid::Ulid;
+
+use crate::local_store::{is_injected_crash, LocalCasStore, PutCrash};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpKind {
@@ -96,6 +100,23 @@ impl Outcome {
         }
     }
 
+    pub(crate) const ALL: [Outcome; 5] =
+        [Outcome::Applied, Outcome::Lost, Outcome::TmpPartial, Outcome::TmpSynced, Outcome::LinkedTmpLeft];
+
+    pub(crate) fn parse(name: &str) -> Option<Outcome> {
+        Outcome::ALL.into_iter().find(|o| o.name() == name)
+    }
+
+    /// The `LocalCasStore::put_opts` crash point that produces this state, if it is one.
+    fn put_crash(self) -> Option<PutCrash> {
+        match self {
+            Outcome::TmpPartial => Some(PutCrash::MidWrite),
+            Outcome::TmpSynced => Some(PutCrash::AfterSync),
+            Outcome::LinkedTmpLeft => Some(PutCrash::AfterLink),
+            Outcome::Applied | Outcome::Lost => None,
+        }
+    }
+
     /// Whether this state leaves a file in `<data-dir>/.tmp` for the reopen to sweep.
     pub(crate) fn leaves_tmp(self) -> bool {
         matches!(self, Outcome::TmpPartial | Outcome::TmpSynced | Outcome::LinkedTmpLeft)
@@ -126,12 +147,16 @@ struct State {
     crash: Option<CrashPoint>,
     crashed: bool,
     freeze_dirs: Option<(PathBuf, PathBuf)>,
+    /// `put_if_match` calls (the `CURRENT` CAS) that landed while armed, crash write included.
+    updates_landed: usize,
+    /// The harness could not build the crash state it was asked for; the test must fail.
+    errors: Vec<String>,
 }
 
 pub(crate) struct CrashStore {
     inner: Arc<dyn ObjectStore>,
-    /// `Some(data-dir)` when `inner` is a `LocalCasStore`, to build its file-level crash states.
-    local_root: Option<PathBuf>,
+    /// `Some` when `inner` is a `LocalCasStore`, whose crash points build the `.tmp` states.
+    local: Option<Arc<LocalCasStore>>,
     state: Mutex<State>,
 }
 
@@ -165,15 +190,25 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else {
             // A concurrent cache write may rename or remove a file mid-copy; a killed process
             // would have left either version, so skipping a vanished file is a valid state too.
-            let _ = fs::copy(ent.path(), &to);
+            match fs::copy(ent.path(), &to) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
 }
 
 impl CrashStore {
-    pub(crate) fn new(inner: Arc<dyn ObjectStore>, local_root: Option<PathBuf>) -> Arc<Self> {
-        Arc::new(Self { inner, local_root, state: Mutex::new(State::default()) })
+    /// Wrap a backend with no file-level crash states (`InMemory` standing in for S3).
+    pub(crate) fn s3(inner: Arc<dyn ObjectStore>) -> Arc<Self> {
+        Arc::new(Self { inner, local: None, state: Mutex::new(State::default()) })
+    }
+
+    /// Wrap a `--data-dir` backend; `.tmp` crash states run inside its real `put_opts`.
+    pub(crate) fn local(store: Arc<LocalCasStore>) -> Arc<Self> {
+        Arc::new(Self { inner: store.clone(), local: Some(store), state: Mutex::new(State::default()) })
     }
 
     /// Crash at the `index`-th (1-based) counted write, leaving `outcome`. `expect_class` is the
@@ -198,6 +233,27 @@ impl CrashStore {
 
     pub(crate) fn ops(&self) -> Vec<OpRecord> {
         self.state.lock().unwrap().ops.clone()
+    }
+
+    /// How many `CURRENT` CAS writes have landed since `arm()`.
+    pub(crate) fn updates_landed(&self) -> usize {
+        self.state.lock().unwrap().updates_landed
+    }
+
+    /// Crash states the harness failed to build (each one fails the test case).
+    pub(crate) fn errors(&self) -> Vec<String> {
+        self.state.lock().unwrap().errors.clone()
+    }
+
+    fn record_error(&self, msg: String) {
+        self.state.lock().unwrap().errors.push(msg);
+    }
+
+    fn note_landed(&self, kind: OpKind) {
+        let mut st = self.state.lock().unwrap();
+        if st.armed && kind == OpKind::Update {
+            st.updates_landed += 1;
+        }
     }
 
     fn check_alive(&self) -> OsResult<()> {
@@ -242,21 +298,6 @@ impl CrashStore {
             copy_dir_all(&src, &dst).expect("freeze disk cache at crash");
         }
     }
-
-    fn local_tmp_path(&self) -> PathBuf {
-        let root = self.local_root.as_ref().expect("tmp crash states need a --data-dir backend");
-        let tmp = root.join(".tmp");
-        fs::create_dir_all(&tmp).expect("create .tmp");
-        tmp.join(format!("{}.tmp", Ulid::new()))
-    }
-
-    fn local_target(&self, location: &ObjPath) -> PathBuf {
-        let mut p = self.local_root.clone().expect("--data-dir backend");
-        for part in location.parts() {
-            p.push(part.as_ref());
-        }
-        p
-    }
 }
 
 #[async_trait]
@@ -268,26 +309,29 @@ impl ObjectStore for CrashStore {
             PutMode::Overwrite => OpKind::Overwrite,
         };
         let Some(outcome) = self.begin_write(kind, location)? else {
-            return self.inner.put_opts(location, payload, opts).await;
-        };
-        let bytes = Bytes::from(payload);
-        match outcome {
-            Outcome::Applied => {
-                let _ = self.inner.put_opts(location, PutPayload::from(bytes), opts).await;
+            let res = self.inner.put_opts(location, payload, opts).await;
+            if res.is_ok() {
+                self.note_landed(kind);
             }
-            Outcome::LinkedTmpLeft => {
-                if self.inner.put_opts(location, PutPayload::from(bytes), opts).await.is_ok() {
-                    fs::hard_link(self.local_target(location), self.local_tmp_path())
-                        .expect("leave linked temp file behind");
+            return res;
+        };
+        match (outcome, outcome.put_crash()) {
+            (Outcome::Applied, _) => match self.inner.put_opts(location, payload, opts).await {
+                Ok(_) => self.note_landed(kind),
+                Err(e) => self.record_error(format!("applied {kind:?} {location} did not land: {e}")),
+            },
+            (_, Some(at)) => {
+                let local = self.local.as_ref().expect("file-level crash states need a --data-dir backend");
+                local.crash_next_put(location, at);
+                match self.inner.put_opts(location, payload, opts).await {
+                    Err(e) if is_injected_crash(&e) => {}
+                    other => self.record_error(format!(
+                        "{} {kind:?} {location}: LocalCasStore crash point {at:?} did not fire: {other:?}",
+                        outcome.name()
+                    )),
                 }
             }
-            Outcome::TmpPartial => {
-                fs::write(self.local_tmp_path(), &bytes[..bytes.len() / 2]).expect("write partial tmp");
-            }
-            Outcome::TmpSynced => {
-                fs::write(self.local_tmp_path(), &bytes).expect("write full tmp");
-            }
-            Outcome::Lost => {}
+            (_, None) => {} // Lost
         }
         self.die();
         Err(killed())
@@ -315,7 +359,15 @@ impl ObjectStore for CrashStore {
             return self.inner.delete(location).await;
         };
         if outcome == Outcome::Applied {
-            let _ = self.inner.delete(location).await;
+            // An already-purged key is a valid delete; anything else means it did not land.
+            match self.inner.delete(location).await {
+                Ok(()) | Err(OsError::NotFound { .. }) => {}
+                Err(e) => self.record_error(format!("applied delete {location} failed: {e}")),
+            }
+            match self.inner.head(location).await {
+                Err(OsError::NotFound { .. }) => {}
+                other => self.record_error(format!("applied delete {location} left the key: {other:?}")),
+            }
         }
         self.die();
         Err(killed())
