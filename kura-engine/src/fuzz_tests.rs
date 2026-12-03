@@ -892,6 +892,7 @@ async fn differential_search_matches_independent_reference() {
 #[tokio::test]
 async fn stateful_ingest_compact_delete_matches_model() {
     use crate::model::DeleteRequest;
+    use crate::ref_model::apply_delete;
 
     let mut rng = Rng::new(6);
     let engine = Kura::open_in_memory(Config {
@@ -945,14 +946,9 @@ async fn stateful_ingest_compact_delete_matches_model() {
                         ..Default::default()
                     }
                 };
-                let before = model.len();
-                model.retain(|s| match (&req.thread_id, &req.trace_id) {
-                    (Some(th), _) => s.thread_id.0 != *th,
-                    (_, Some(_)) => s.trace_id != victim.trace_id,
-                    _ => true,
-                });
+                let removed = apply_delete(&mut model, &req);
                 let report = engine.delete_data(&req).await.unwrap();
-                assert_eq!(report.spans_deleted, before - model.len(), "step {step}: delete count {req:?}");
+                assert_eq!(report.spans_deleted, removed, "step {step}: delete count {req:?}");
             }
             _ if !model.is_empty() => {
                 let tier = *rng.pick(TIERS);
@@ -961,10 +957,9 @@ async fn stateful_ingest_compact_delete_matches_model() {
                     attr_value: Some(tier.into()),
                     ..Default::default()
                 };
-                let before = model.len();
-                model.retain(|s| !s.attributes_json.contains(&format!("\"tier\":\"{tier}\"")));
+                let removed = apply_delete(&mut model, &req);
                 let report = engine.delete_data(&req).await.unwrap();
-                assert_eq!(report.spans_deleted, before - model.len(), "step {step}: attr delete {tier}");
+                assert_eq!(report.spans_deleted, removed, "step {step}: attr delete {tier}");
             }
             _ => {}
         }

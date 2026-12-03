@@ -43,6 +43,10 @@ mod auth_runtime_tests;
 #[cfg(test)]
 mod annotation_order_tests;
 #[cfg(test)]
+mod crash_harness;
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
 mod dst;
 #[cfg(test)]
 mod dst_conform;
@@ -54,6 +58,8 @@ mod fuzz_tests;
 mod gdpr_delete_tests;
 #[cfg(test)]
 mod grace_timer_tests;
+#[cfg(test)]
+mod ref_model;
 #[cfg(test)]
 mod step_pattern_engine_tests;
 #[cfg(test)]
