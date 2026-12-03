@@ -445,6 +445,35 @@ pub(crate) fn first_page_cursor(req: &PagedSearchRequest, resp: &SearchResponse,
     cursor::encode(kind, cursor::query_hash(kind, req)?, now_ms, CursorPos::Boundary(b)).map(Some)
 }
 
+/// `next_cursor` right after the first `kept.len()` hits of a page that an MCP byte budget cut
+/// short. `now_ms` is the clock page 1 used (ignored when the request carries a cursor).
+pub(crate) fn cursor_after_hits(req: &PagedSearchRequest, kept: &[SearchSpanHit], now_ms: i64) -> Result<Option<String>> {
+    let Some(last) = kept.last() else { return Ok(None) };
+    let kind = search_kind(req);
+    let query = cursor::query_hash(kind, req)?;
+    let traces = kind == CursorKind::SearchTraces;
+    let (prev, now_ms) = match req.cursor.as_deref().filter(|c| !c.is_empty()) {
+        Some(c) => cursor::decode(kind, query, c).map(|(p, now)| (Some(p), now))?,
+        None => (None, now_ms),
+    };
+    let pos = match (req.sample, prev) {
+        (Some(spec), _) => {
+            let t = ulid_u128(&last.trace_id, false);
+            CursorPos::Sample { hash: spec.hash(t), trace: t }
+        }
+        (None, None) => {
+            let rows: Vec<(i64, TieKey)> = kept.iter().map(|h| hit_key(h, traces)).collect();
+            CursorPos::Boundary(Boundary::subset_next(&rows).ok_or_else(cursor::wrong_position)?)
+        }
+        (None, Some(CursorPos::Boundary(b))) => {
+            let (ts, k) = hit_key(last, traces);
+            CursorPos::Boundary(Boundary::strict_next(Some(&b), ts, k))
+        }
+        (None, Some(_)) => return Err(cursor::wrong_position()),
+    };
+    cursor::encode(kind, query, now_ms, pos).map(Some)
+}
+
 /// A cursor page or a sampled request (never page 1 of a plain search). `now_ms` is used for
 /// relative times unless the cursor carries page 1's clock.
 pub(crate) async fn execute_search_page(io: &RunIo, manifest: &Manifest, req: &PagedSearchRequest, now_ms: i64) -> Result<PagedSearchResponse> {
@@ -491,6 +520,11 @@ impl Kura {
     /// `POST /v1/search` with optional `cursor` and `sample`. Page 1 of a plain search runs the
     /// existing executor unchanged and only adds `next_cursor`.
     pub async fn search_paged(&self, req: &PagedSearchRequest) -> Result<PagedSearchResponse> {
+        self.search_paged_now(req).await.map(|(resp, _)| resp)
+    }
+
+    /// `search_paged` plus the clock a first page evaluated relative times against.
+    pub(crate) async fn search_paged_now(&self, req: &PagedSearchRequest) -> Result<(PagedSearchResponse, i64)> {
         if let Some(s) = req.sample {
             s.validate()?;
         }
@@ -498,7 +532,7 @@ impl Kura {
         if !has_cursor(&req.cursor) && req.sample.is_none() {
             let page = self.search_at(&req.search, now_ms).await?;
             let next_cursor = first_page_cursor(req, &page, now_ms)?;
-            return Ok(PagedSearchResponse { page, next_cursor });
+            return Ok((PagedSearchResponse { page, next_cursor }, now_ms));
         }
         // Same counters as `Kura::search`, so later pages and samples show up in `/metrics`.
         let t0 = Instant::now();
@@ -511,6 +545,6 @@ impl Kura {
             .await;
         self.metrics.q_fts_count.fetch_add(1, Ordering::Relaxed);
         self.metrics.q_fts_us_sum.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-        res
+        res.map(|r| (r, now_ms))
     }
 }

@@ -36,6 +36,8 @@ pub struct TraceDiffRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceStepSummary {
     pub step_index: usize,
+    /// 1-based step number (`step_index + 1`) in the fixed order of `step_order.rs`.
+    pub step: u32,
     pub span_id: String,
     pub agent: String,
     pub name: String,

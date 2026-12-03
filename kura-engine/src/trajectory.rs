@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::catalog::{effective_annotations, Manifest};
 use crate::model::{
-    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span, SpanId,
+    Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span,
     ThreadPatternHit, ThreadPatternQuery, ThreadPatternResponse, TraceDiffRequest,
     TraceDiffResponse, TraceId, TracePatternHit, TracePatternQuery, TracePatternResponse,
     TraceStepSummary,
 };
 use crate::query::execute_trace_detail_query;
-use crate::run::{hash_opt_text64, hash_span_id64, load_cols, load_routes, ColsSidecar, RoutesSidecar};
+use crate::run::{hash_opt_text64, load_cols, load_routes, ColsSidecar, RoutesSidecar};
 use crate::step_pattern::CompiledStepPattern;
 use crate::store::RunIo;
 use crate::trace_align::{align_steps, MAX_ALIGN_CELLS};
@@ -125,56 +125,7 @@ pub(crate) fn compute_tree_depths(
         })
         .collect();
 
-    let mut depths = vec![0usize; spans.len()];
-    let mut computed = vec![false; spans.len()];
-    for i in 0..spans.len() {
-        if computed[i] {
-            continue;
-        }
-        let mut chain = Vec::new();
-        let mut cur = i;
-        let mut seen = HashSet::new();
-        let mut cycle_start: Option<usize> = None;
-        let base_depth = loop {
-            if computed[cur] {
-                break depths[cur];
-            }
-            if !seen.insert(cur) {
-                // Malformed cycle: every node on the cycle gets depth 1, independent of start node.
-                cycle_start = chain.iter().position(|&n| n == cur);
-                break 1;
-            }
-            chain.push(cur);
-            match parent_idx[cur] {
-                Some(p) => cur = p,
-                None => break if is_root[cur] { 0 } else { 1 },
-            }
-        };
-        if let Some(cs) = cycle_start {
-            for &node in &chain[cs..] {
-                depths[node] = 1;
-                computed[node] = true;
-            }
-            let mut d = 2;
-            for &node in chain[..cs].iter().rev() {
-                depths[node] = d;
-                computed[node] = true;
-                d += 1;
-            }
-            continue;
-        }
-        let mut d = base_depth;
-        if let Some(&top) = chain.last() {
-            if parent_idx[top].is_some() && computed[parent_idx[top].unwrap()] {
-                d += 1;
-            }
-        }
-        for &node in chain.iter().rev() {
-            depths[node] = d;
-            computed[node] = true;
-            d += 1;
-        }
-    }
+    let depths = crate::step_order::tree_depths(&parent_idx, &is_root);
     (depths, parent_idx, is_root)
 }
 
@@ -1039,79 +990,12 @@ pub(crate) async fn scan_thread_patterns(
 }
 
 fn spans_to_steps(spans: Vec<Span>) -> Vec<TraceStepSummary> {
-    let mut id_to_idx: HashMap<SpanId, usize> = HashMap::with_capacity(spans.len());
-    for (i, s) in spans.iter().enumerate() {
-        id_to_idx.entry(s.span_id).or_insert(i);
-    }
-    let mut depths = vec![0usize; spans.len()];
-    let mut computed = vec![false; spans.len()];
-    for i in 0..spans.len() {
-        if computed[i] {
-            continue;
-        }
-        let mut chain = Vec::new();
-        let mut cur = i;
-        let mut seen = HashSet::new();
-        let mut cycle_start: Option<usize> = None;
-        let base_depth = loop {
-            if computed[cur] {
-                break depths[cur];
-            }
-            if !seen.insert(cur) {
-                cycle_start = chain.iter().position(|&n| n == cur);
-                break 1;
-            }
-            chain.push(cur);
-            match spans[cur]
-                .parent_span_id
-                .and_then(|pid| id_to_idx.get(&pid).copied())
-                .filter(|&p| p != cur)
-            {
-                Some(p) => cur = p,
-                None => break if spans[cur].parent_span_id.is_none() { 0 } else { 1 },
-            }
-        };
-        if let Some(cs) = cycle_start {
-            for &node in &chain[cs..] {
-                depths[node] = 1;
-                computed[node] = true;
-            }
-            let mut d = 2;
-            for &node in chain[..cs].iter().rev() {
-                depths[node] = d;
-                computed[node] = true;
-                d += 1;
-            }
-            continue;
-        }
-        let mut d = base_depth;
-        if let Some(&top) = chain.last() {
-            if let Some(p) = spans[top]
-                .parent_span_id
-                .and_then(|pid| id_to_idx.get(&pid).copied())
-                .filter(|&p| p != top)
-            {
-                if computed[p] {
-                    d += 1;
-                }
-            }
-        }
-        for &node in chain.iter().rev() {
-            depths[node] = d;
-            computed[node] = true;
-            d += 1;
-        }
-    }
-    let mut order: Vec<usize> = (0..spans.len()).collect();
-    order.sort_by_key(|&i| step_sort_key(spans[i].start_time_ms, depths[i], hash_span_id64(spans[i].span_id)));
-    let mut indexed: Vec<Option<Span>> = spans.into_iter().map(Some).collect();
-    order
+    crate::step_order::into_steps(spans)
         .into_iter()
-        .enumerate()
-        .map(|(step_index, orig_idx)| {
-            let s = indexed[orig_idx].take().unwrap();
+        .map(|crate::step_order::Step { step, span: s, .. }| {
             TraceStepSummary {
-                step_index,
+                step_index: step as usize - 1,
+                step,
                 span_id: s.span_id.to_ulid_string(),
                 agent: s.agent,
                 name: s.name,

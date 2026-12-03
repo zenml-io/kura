@@ -159,6 +159,7 @@ pub(crate) fn route_table() -> RouteTable<ServerState> {
         .head("/v1/runs/{run_file}", handle_head_run_range)
         .get("/v1/duckdb/view.sql", handle_duckdb_view_sql)
         .get("/v1/traces/{trace_id}", handle_get_trace)
+        .get("/v1/traces/{trace_id}/spans/{span_id}/field", handle_get_span_field)
         .get("/v1/threads/{thread_id}", handle_get_thread)
         .post("/v1/spans/filter", handle_filter)
         .post("/v1/search", handle_complex_search)
@@ -421,6 +422,16 @@ async fn handle_get_trace(
     }
     let spans = state.engine.query_trace(tid).await.map_err(map_err)?;
     Ok(stream_spans_ndjson(spans))
+}
+
+/// One byte range of one text field of one span (`span_field.rs`).
+async fn handle_get_span_field(
+    State(state): State<ServerState>,
+    Path((trace_id, span_id)): Path<(String, String)>,
+    Query(params): Query<crate::span_field::FieldParams>,
+) -> std::result::Result<Response, Response> {
+    let body = crate::span_field::http(&state.engine, trace_id, span_id, params).await.map_err(map_err)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 async fn handle_get_thread(

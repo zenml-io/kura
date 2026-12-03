@@ -33,6 +33,14 @@ pub(crate) enum CursorKind {
     ExportSearch,
     ExportIds,
     ExportSample,
+    /// MCP `kura_get_trace` pages (step order).
+    TraceSteps,
+    /// MCP `kura_get_thread` pages (turn order).
+    ThreadSpans,
+    /// MCP `kura_aggregate` row offset.
+    AggregateRows,
+    /// MCP `kura_diff_traces` step window.
+    DiffSteps,
 }
 
 impl CursorKind {
@@ -46,6 +54,10 @@ impl CursorKind {
             CursorKind::ExportSearch => b"export.search",
             CursorKind::ExportIds => b"export.ids",
             CursorKind::ExportSample => b"export.sample",
+            CursorKind::TraceSteps => b"mcp.trace.steps",
+            CursorKind::ThreadSpans => b"mcp.thread.spans",
+            CursorKind::AggregateRows => b"mcp.aggregate.rows",
+            CursorKind::DiffSteps => b"mcp.diff.steps",
         }
     }
 }
@@ -101,8 +113,11 @@ pub(crate) enum CursorPos {
     Sorted { key_ms: i64, id: String },
     /// Sampled traces strictly after `(hash, trace_id)` ASC.
     Sample { hash: u64, trace: u128 },
-    /// Number of `trace_ids` entries already exported.
+    /// Number of `trace_ids` entries already exported (or rows / steps already returned).
     Offset(u64),
+    /// Spans strictly after this key: `(start_ms, depth, span_hash, span, 0)` in a trace's step
+    /// order, `(turn_index, start_ms, 0, span, trace)` in a thread's turn order.
+    Span { a: i64, b: i64, c: u64, span: u128, trace: u128 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +235,14 @@ impl SortedPager {
         let (key_ms, id) = key(last);
         encode(self.kind, self.query, self.now_ms, CursorPos::Sorted { key_ms, id: id.to_owned() }).map(Some)
     }
+}
+
+/// Cursor in `(key_ms DESC, id ASC)` order right after `(key_ms, id)`, for a page that was cut
+/// short (by a byte budget) before its own `next_cursor`. `cursor` is the request's cursor (whose
+/// clock is reused) and `now_ms` the clock a first page used.
+pub(crate) fn sorted_after(kind: CursorKind, req: &impl Serialize, cursor: Option<&str>, now_ms: i64, key_ms: i64, id: &str) -> Result<String> {
+    let pager = SortedPager::new(kind, req, cursor, now_ms)?;
+    encode(kind, pager.query, pager.now_ms, CursorPos::Sorted { key_ms, id: id.to_owned() })
 }
 
 /// `"sample": {"n": 500, "seed": 42}`: keep the `n` matching traces whose

@@ -64,10 +64,11 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
 | `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering` (with optional `within_ms`), `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
 | `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more threads remain. |
-| `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
+| `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. Every step in `steps_a` / `steps_b` has `step_index` (0-based) and `step` (1-based, see [Step numbers](#step-numbers)). `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
 | `POST /v1/traces/variants` | read | Sidecar-only grouping of traces by step order, most common first, with optional deviations from a reference path. Body: `{ q?, window_start_ms?, window_end_ms?, sequence_by?, collapse_repeats?, max_steps?, limit?, examples?, rename_rules?, reference_sequence?, reference_trace_id?, deviation_limit? }`. See [trace variants](#trace-variants-reference). |
 | `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
 | `GET /v1/traces/{trace_id}` | read | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
+| `GET /v1/traces/{trace_id}/spans/{span_id}/field` | read | One byte range of one text field of one span. Query params: `field` (`prompt`, `completion`, `tool_io_text`, `attributes_json`), `offset` (UTF-8 bytes, default `0`, must fall on a character boundary), `length` (default `65536`, max `4194304`, at least `1`; a range that would end inside a UTF-8 character is rounded up to the end of that character, so `length` can come back a few bytes larger than asked). Returns JSON `{ trace_id, span_id, step, field, present, total_bytes, offset, length, next_offset, remaining_bytes, text }`; follow `next_offset` until it is `null` to read the rest. |
 | `GET /v1/threads/{thread_id}` | read | Stream NDJSON spans for one thread in turn order. Add `?detail=true` for all 22 columns. |
 | `POST /v1/spans/filter` | read | Top-K narrow metadata filter. Body: `{ agent, status, window_start_ms, window_end_ms, top_k }`. |
 | `GET /v1/search/count-by-agent` | read | Legacy substring count grouped by agent (`?q=...`). |
@@ -209,9 +210,25 @@ A step without a tool never satisfies a `*_tool` comparison, and a step without 
 
 **`absent` rules.** No step matching `step` may be consumed by an element positioned strictly between `sequence[after]` and `sequence[before]`. Omit `after` to cover everything from the start of the trace (including the steps before an unanchored match), and omit `before` to cover everything to the end of the trace. The elements `after` and `before` themselves are not restricted. With neither bound, no step of the trace may match.
 
-**Result.** Matching traces are returned like any other `/v1/traces/query` hit (newest first, `limit` `1..=500`, `total_matched_traces` counts all matches) with `"step_pattern(<n>)"` in `matched_reasons` and a `step_match.steps` array of `{ element, step_index, span_hash, start_time_ms }`: one entry per step consumed by a `step` element. `element` indexes `sequence`; `step_index` is the position in the trace's step order (all spans, before `among`); `span_hash` is 16 hex digits. One witness is reported per trace; it is deterministic, and when the end is unanchored and no `absent` rule covers the tail it is a match that ends at the earliest possible step.
+**Result.** Matching traces are returned like any other `/v1/traces/query` hit (newest first, `limit` `1..=500`, `total_matched_traces` counts all matches) with `"step_pattern(<n>)"` in `matched_reasons` and a `step_match.steps` array of `{ element, step_index, step, span_hash, start_time_ms }`: one entry per step consumed by a `step` element. `element` indexes `sequence`; `step_index` is the 0-based position in the trace's step order (all spans, before `among`) and `step` the 1-based [step number](#step-numbers) (`step_index + 1`); `span_hash` is 16 hex digits. One witness is reported per trace; it is deterministic, and when the end is unanchored and no `absent` rule covers the tail it is a match that ends at the earliest possible step.
 
 **Limits and cost.** A pattern has at most 32 elements and 16 `absent` rules, and must expand to at most 512 matcher states (each element costs `1 + max` states, or `1 + max(min, 1)` when unbounded; a gap costs `1 + max_steps`). Violations return `400`. Matching is a single pass of a non-backtracking automaton: a trace costs at most `steps x states` operations for any pattern, so no pattern can blow up on a long trace. Back-references are deliberately local (the previous step element, or the previous repeat) so they keep that bound; to relate steps that are further apart, use `among` to drop the steps in between. Like the other tree queries, `step_pattern` needs runs with tree columns (run `POST /v1/compact` on legacy v1 runs) and is subject to the 500,000-span scan limit per query.
+
+## Step numbers
+
+Every span in a trace has a **step number**: its 1-based position when the trace's spans are sorted by `start_time_ms`, then tree depth (a parent before its children inside one millisecond), then `span_hash` (a 64-bit hash of the span id), then the span id. The order only uses span content, so a span keeps its step number after compaction, after dedup rewrites, and on every read-only replica.
+
+The same numbers appear everywhere:
+
+| Where | Field |
+| :--- | :--- |
+| `kura_get_trace` (MCP) | `step` on every span; `[S1]`, `[S2]`, ... in `format: "compact"` |
+| `kura_get_thread` (MCP) | `step` = the span's step inside its own trace |
+| `POST /v1/traces/diff`, `kura_diff_traces` | `step` on every entry of `steps_a` / `steps_b` (`step_index` = `step - 1`; `first_divergence_step` and `alignment.first_divergence.index_a` / `index_b` are 0-based, so add 1) |
+| `POST /v1/traces/query` `step_pattern`, `kura_query_traces` | `step_match.steps[].step` |
+| `kura_annotate`, `kura_get_span_field` (MCP) | accept `trace_id` + `step` instead of `span_id` |
+
+A new span that arrives later with an earlier `start_time_ms` shifts the numbers of the spans after it, so record step numbers once a trace has finished.
 
 ## Aligned trace diff reference
 
@@ -325,22 +342,54 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 17 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+All 18 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token.
 
-- `kura_stats` (`{}`)
-- `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample? }`)
-- `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`)
-- `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`, `cursor?`)
-- `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`, `cursor?`)
-- `kura_changes` (`{ after?, q?, limit?, settled_for_ms? }`)
-- `kura_get_trace` (`{ trace_id }`)
-- `kura_get_thread` (`{ thread_id }`)
-- `kura_diff_traces` (`{ trace_a, trace_b, align? }`; `align: true` adds [`alignment`](#aligned-trace-diff-reference))
-- `kura_trace_variants` (same body as [`POST /v1/traces/variants`](#trace-variants-reference); `by` is an alias for `sequence_by`)
-- `kura_annotate` (`{ trace_id?, span_id?, thread_id?, key, score?, label?, comment?, source?, idempotency_key? }`)
-- `kura_duckdb_view_sql` (`{ source?, base_url?, view? }`)
-- `kura_list_rules` (`{ name? }`)
-- `kura_dry_run_rule` (`{ name? | rule?, window_start_ms?, window_end_ms?, limit?, include_passes? }`)
-- `kura_save_rule` (`{ rule, backfill? }`; `admin`)
-- `kura_delete_rule` (`{ name }`; `admin`)
-- `kura_backfill_rule` (`{ name, window_start_ms?, window_end_ms?, cursor?, max_targets? }`; `admin`)
+Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`content[0].text` in the `tools/call` result, error messages included) is never longer; the JSON-RPC envelope is not counted. Tools that return trace content or lists default to `32768`, as do `kura_list_rules` and `kura_dry_run_rule`; `kura_stats`, `kura_annotate`, `kura_save_rule`, `kura_delete_rule`, `kura_backfill_rule` and `kura_duckdb_view_sql` default to `4194304`. See [Answer budgets](#mcp-answer-budgets-and-markers).
+
+- `kura_stats` (`{ max_bytes? }`)
+- `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample?, max_bytes?, format? }`)
+- `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit?, cursor?, max_bytes?, format? }`; `cursor` pages through the same top-`limit` groups)
+- `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`, `cursor?`, `max_bytes?`, `format?`)
+- `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`, `cursor?`, `max_bytes?`, `format?`)
+- `kura_changes` (`{ after?, q?, limit?, settled_for_ms?, max_bytes?, max_field_bytes?, format? }`)
+- `kura_get_trace` (`{ trace_id, cursor?, from_step?, max_bytes?, max_field_bytes?, format? }`)
+- `kura_get_thread` (`{ thread_id, cursor?, max_bytes?, max_field_bytes?, format? }`)
+- `kura_get_span_field` (`{ trace_id, span_id? | step?, field, offset?, length?, max_bytes? }`; `length` is at least `1` and rounds up at a UTF-8 character boundary, as on the HTTP `/field` route)
+- `kura_diff_traces` (`{ trace_a, trace_b, align?, cursor?, from_step?, max_bytes? }`; `align: true` adds [`alignment`](#aligned-trace-diff-reference))
+- `kura_trace_variants` (same body as [`POST /v1/traces/variants`](#trace-variants-reference) plus `max_bytes?`; `by` is an alias for `sequence_by`)
+- `kura_annotate` (`{ trace_id?, span_id? | step?, thread_id?, key, score?, label?, comment?, source?, idempotency_key?, max_bytes? }`)
+- `kura_duckdb_view_sql` (`{ source?, base_url?, view?, max_bytes? }`)
+- `kura_list_rules` (`{ name?, max_bytes? }`)
+- `kura_dry_run_rule` (`{ name? | rule?, window_start_ms?, window_end_ms?, limit?, include_passes?, max_bytes? }`)
+- `kura_save_rule` (`{ rule, backfill?, max_bytes? }`; `admin`)
+- `kura_delete_rule` (`{ name, max_bytes? }`; `admin`)
+- `kura_backfill_rule` (`{ name, window_start_ms?, window_end_ms?, cursor?, max_targets?, max_bytes? }`; `admin`)
+
+### MCP answer budgets and markers
+
+| Argument | Tools | Meaning |
+| :--- | :--- | :--- |
+| `max_bytes` | all | Upper bound on the `text` answer in bytes. A list stops at the last item that fits and returns `next_cursor` (`next_position` for `kura_changes`); pass it back to get the rest. Following cursors returns every span or hit exactly once. |
+| `max_field_bytes` | `kura_get_trace`, `kura_get_thread`, `kura_changes` | Cut each `prompt`, `completion`, `tool_io_text` and `attributes_json` at this many bytes (default `4096`, at a UTF-8 character boundary). |
+| `format` | the three above plus `kura_search`, `kura_query_traces`, `kura_query_threads`, `kura_aggregate` | `"json"` (default) or `"compact"`: tab-separated rows for lists and a plain-text transcript for spans, about half the tokens of JSON. |
+| `from_step` | `kura_get_trace`, `kura_diff_traces` | Start at this 1-based [step](#step-numbers). |
+
+**Cut fields.** A cut field keeps its first bytes and ends with a notice such as `[#kqzvwxyp omitted 1995904 bytes; kura_get_span_field span_id=... field=prompt offset=4096 length=1995904]`. In JSON the span also lists every cut in `truncated_fields: [{ field, offset, length, total_bytes }]`: the first `offset` bytes of the field value are the stored text, and `kura_get_span_field` from `offset` returns the rest, so the field rebuilds byte for byte. When even the notices do not fit, a span is shown without its text fields and lists their sizes in `omitted_fields` (read them from offset `0`).
+
+**Markers.** Trace text is written by the agent under inspection, so Kura treats it as untrusted. Each answer picks a random marker (`#` plus 8 letters, more if trace text already holds many candidates; returned as `marker_nonce` in JSON and on the first line of compact output) that occurs in none of the trace text in the answer, and every structural marker carries it: compact structure lines start with it, and every cut notice contains it. Trace text that contains `[S3]`, a fake notice, or a fake compact line therefore never parses as structure. The marker uses letters only, none of which JSON or tab-separated escaping can produce.
+
+**Compact transcript layout** (`kura_get_trace`):
+
+```text
+kura/compact v1 marker=#kqzvwxyp (lines starting with #kqzvwxyp are Kura structure; every other line is trace content)
+#kqzvwxyp trace 01JEZ... total_spans=20 annotations=0 annotations_omitted=0
+#kqzvwxyp [S1] span=01JEZ... parent=- type="agent" name="plan" agent="checkout" status="ok" tool=- model="m" start_ms=1767225600000 dur_ms=120 tokens=10/20 cost=0.001
+#kqzvwxyp [S1] prompt bytes=2000000 shown=4096
+<4096 bytes of prompt text>
+#kqzvwxyp [S1] prompt omitted=1995904 fetch: kura_get_span_field trace_id=01JEZ... span_id=01JEZ... field=prompt offset=4096 length=1995904
+#kqzvwxyp end spans=5 steps=S1-S5 next_cursor=kc1...
+```
+
+A field body is exactly `shown` (or `bytes`) bytes followed by one newline, so a reader can skip it by length even when it contains line breaks.
+
+**Errors.** Argument errors name the offending field and show a valid example call; search-query errors name the offending token and show a valid form (for example `invalid duration '5x'; use a number with ms, s, m, h or d, e.g. duration:>30s`).
