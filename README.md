@@ -50,6 +50,23 @@ Numbers in the chart below come from a 2-vCPU / 8 GB cloud container; rerun `uv 
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
+### 4. Versus ClickHouse full-text search (Bench v2 + ClickHouse)
+
+`uv run scripts/bench_clickhouse.py --spans 20000` loads the same 20,000 rows (read from Kura's own `.krun` files) into embedded ClickHouse 26.11 (`chdb`): a MergeTree ordered by `(start_time_ms, span_id)` with GA `text` (inverted) indexes on lowercased `prompt`, `completion`, and `tool_io_text`. ClickHouse queries let the index prune with `hasAllTokens(...)` and then verify with the same exact regex/substring as the DuckDB oracle. All three engines agree **exactly** on counts and newest-20 IDs/order.
+
+| Query (5-run median, ms) | Kura count | ClickHouse count | Kura count + top 20 | ClickHouse count + top 20 |
+| :--- | ---: | ---: | ---: | ---: |
+| Exact identifier `rate_limit_exceeded` | **0.52** | 5.39 | 59.8 | **29.5** |
+| Prefix `rate_limit*` | **0.38** | 5.31 | 55.8 | **9.8** |
+| Metadata + range + JSON | **1.08** | 6.01 | 62.5 | **14.9** |
+| NOT phrase + agent + tier | **0.95** | 12.16 | 58.1 | **11.6** |
+| Scoped phrase | 13.40 | **7.77** | 87.7 | **19.2** |
+| `*infix*` (no index help for ClickHouse) | 14.75 | **7.63** | 79.2 | **24.9** |
+| Boolean OR + NOT | 14.35 | **11.77** | 79.4 | **18.8** |
+| Boolean combo (phrase + tier + >24h) | 15.16 | **8.96** | 85.2 | **29.0** |
+
+Storage is similar (Kura 15.6 MB vs ClickHouse 15.0 MB on disk, incl. 2.9 MB of text indexes). Read it honestly: Kura's sidecar indexes win token and metadata **counts** by 6–13×, but a well-configured ClickHouse is ~2× faster on phrase-verified counts and `*infix*`, and much faster at returning the newest 20 rows with text. This comparison is warm, local-disk, single-node ClickHouse; Kura's design targets cold S3 reads with no database to operate, which this table does not measure. Same 2-vCPU / 8 GB container as Bench v2.
+
 ### Scorecard
 
 | What matters | Kura | DuckDB Parquet | DuckDB Vortex | Zenith |
