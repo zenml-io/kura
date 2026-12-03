@@ -39,14 +39,15 @@ use crate::store::RunIo;
 
 const MAX_ROW_GROUP_ROWS: usize = 2_048;
 const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
-/// Target uncompressed data-page size. Small pages on the wide text columns (`prompt`,
-/// `completion`, `tool_io_text`) let offset-index-aware reads (`load_page_skip_metadata`)
-/// decompress only the pages holding selected rows: fetching the newest 20 search hits went from
-/// ~50-100 ms to ~15-37 ms on Bench v2 for ~1% more storage. Narrow columns stay single-page.
-const DATA_PAGE_SIZE_LIMIT: usize = 512 * 1024;
-/// The page-size limit is only checked between write mini-batches, so the batch must be small
-/// enough that ~32 multi-KB prompts cannot overshoot a page by much.
-const WRITE_BATCH_ROWS: usize = 32;
+/// Target uncompressed data-page size. Kept large on purpose: Zstd compresses each page
+/// independently, and agent prompts repeat long shared context (system prompts, conversation
+/// history) across spans, so big pages let it deduplicate across rows. On the Phase 1 50k dataset,
+/// 512 KiB pages made Parquet 2.8x larger (18.7 -> 52.4 MB) and 2 MiB pages ~1.5x larger.
+/// Multi-page column chunks still benefit from offset-index page skipping in `TextColumnReader`
+/// (`load_page_skip_metadata`).
+const DATA_PAGE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
+/// Rows per write mini-batch (the page-size limit is checked between mini-batches).
+const WRITE_BATCH_ROWS: usize = 1024;
 /// Magic header for versioned `RoutesSidecar` payloads (`KRRT` + format version 2).
 const ROUTES_V2_MAGIC: &[u8; 8] = b"KRRT\x00\x02\x00\x00";
 /// Magic header for row-aligned `ColsSidecar` payloads (`KRCL` v1 legacy, v2 adds tree/turn columns).
@@ -1184,11 +1185,10 @@ fn offset_index_range(md: &ParquetMetaData) -> Option<(u64, u64)> {
 
 /// Arrow reader metadata that includes per-page offset indexes for a run, cached per run.
 ///
-/// With offset indexes, a row selection lets the reader skip whole data pages that hold none of
-/// the selected rows *without decompressing them*. That matters for wide text columns: a search
-/// hit or phrase verification that needs one row no longer inflates the whole row group's
-/// `prompt` column chunk. Returns `None` (callers fall back to footer-only metadata) for runs
-/// written without offset indexes or whose page index cannot be decoded.
+/// With offset indexes, a row selection lets `TextColumnReader` skip whole data pages that hold
+/// none of the selected rows *without decompressing them* during phrase verification. Returns
+/// `None` (callers fall back to footer-only metadata) for runs written without offset indexes or
+/// whose page index cannot be decoded.
 pub(crate) async fn load_page_skip_metadata(
     io: &RunIo,
     run: &RunRef,
@@ -1277,20 +1277,6 @@ impl<'a> PageMetaLoader<'a> {
 
     fn meta(&self) -> Option<ArrowReaderMetadata> {
         self.meta.clone()
-    }
-}
-
-/// Build a single-row-group reader, using offset-index metadata (page skipping) when available.
-fn rg_reader_builder(
-    reader: SingleRowGroupReader,
-    page_meta: Option<&ArrowReaderMetadata>,
-) -> parquet::errors::Result<ParquetRecordBatchReaderBuilder<SingleRowGroupReader>> {
-    match page_meta {
-        Some(meta) => Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
-            reader,
-            meta.clone(),
-        )),
-        None => ParquetRecordBatchReaderBuilder::try_new(reader),
     }
 }
 
@@ -1521,22 +1507,17 @@ async fn read_row_groups_trace_spans_impl(
         windows.push((rg_start, rg_end, vec![rg]));
     }
 
-    let mut page_meta = PageMetaLoader::new(io, run, routes);
     let mut out = Vec::new();
     for (win_start, win_end, win_rgs) in windows {
         let win_len = win_end - win_start;
         let abs_off = run.parquet.offset.checked_add(win_start).ok_or_else(|| {
             KuraError::CorruptData("parquet window offset overflow".into())
         })?;
-        let win_bytes = page_meta
-            .fetch_with(async {
-                if cached {
-                    io.get_range_cached(&run.object_key, abs_off, win_len).await
-                } else {
-                    io.get_range_uncached(&run.object_key, abs_off, win_len).await
-                }
-            })
-            .await?;
+        let win_bytes = if cached {
+            io.get_range_cached(&run.object_key, abs_off, win_len).await?
+        } else {
+            io.get_range_uncached(&run.object_key, abs_off, win_len).await?
+        };
         let mut rg_jobs: Vec<(RowGroupRange, Bytes)> = Vec::with_capacity(win_rgs.len());
         for rg in win_rgs {
             let rel_s = (rg.byte_offset - win_start) as usize;
@@ -1556,7 +1537,6 @@ async fn read_row_groups_trace_spans_impl(
         let footer_offset = routes.parquet_footer_offset;
         let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
         let intervals_owned = row_intervals.to_vec();
-        let page_meta_job = page_meta.meta();
         let decoded = tokio::task::spawn_blocking(move || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
@@ -1567,7 +1547,6 @@ async fn read_row_groups_trace_spans_impl(
                     &rg,
                     rg_slice,
                     &intervals_owned,
-                    page_meta_job.as_ref(),
                 )?);
             }
             Ok::<_, KuraError>(batch_out)
@@ -1586,7 +1565,6 @@ fn decode_row_group_trace_spans(
     rg: &RowGroupRange,
     rg_bytes: Bytes,
     row_intervals: &[(u32, u32)],
-    page_meta: Option<&ArrowReaderMetadata>,
 ) -> Result<Vec<TraceSpan>> {
     let reader = SingleRowGroupReader {
         parquet_len,
@@ -1595,7 +1573,7 @@ fn decode_row_group_trace_spans(
         footer_offset,
         footer_bytes,
     };
-    let builder = rg_reader_builder(reader, page_meta)
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
     if rg.rg_index >= builder.metadata().num_row_groups() {
         return Err(KuraError::CorruptData(format!(
@@ -1656,16 +1634,13 @@ pub(crate) async fn read_row_groups_full_spans(
         windows.push((rg_start, rg_end, vec![rg]));
     }
 
-    let mut page_meta = PageMetaLoader::new(io, run, routes);
     let mut out = Vec::new();
     for (win_start, win_end, win_rgs) in windows {
         let win_len = win_end - win_start;
         let abs_off = run.parquet.offset.checked_add(win_start).ok_or_else(|| {
             KuraError::CorruptData("parquet window offset overflow".into())
         })?;
-        let win_bytes = page_meta
-            .fetch_with(io.get_range_cached(&run.object_key, abs_off, win_len))
-            .await?;
+        let win_bytes = io.get_range_cached(&run.object_key, abs_off, win_len).await?;
         let mut rg_jobs: Vec<(RowGroupRange, Bytes)> = Vec::with_capacity(win_rgs.len());
         for rg in win_rgs {
             let rel_s = (rg.byte_offset - win_start) as usize;
@@ -1685,7 +1660,6 @@ pub(crate) async fn read_row_groups_full_spans(
         let footer_offset = routes.parquet_footer_offset;
         let footer_bytes = Bytes::copy_from_slice(&routes.parquet_footer_bytes);
         let intervals_owned = row_intervals.to_vec();
-        let page_meta_job = page_meta.meta();
         let decoded = tokio::task::spawn_blocking(move || {
             let mut batch_out = Vec::new();
             for (rg, rg_slice) in rg_jobs {
@@ -1696,7 +1670,7 @@ pub(crate) async fn read_row_groups_full_spans(
                     footer_offset,
                     footer_bytes: footer_bytes.clone(),
                 };
-                let builder = rg_reader_builder(reader, page_meta_job.as_ref()).map_err(|e| {
+                let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
                     KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index))
                 })?;
                 if rg.rg_index >= builder.metadata().num_row_groups() {

@@ -22,90 +22,94 @@
   <text x="41" y="87" class="legend">Kura count + newest 20 hits</text>
   <rect x="326" y="78" width="10" height="10" rx="2.5" fill="#CBD5E1"/>
   <text x="341" y="87" class="legend">DuckDB count + newest 20 rows</text>
-  <line x1="365.7" y1="102" x2="365.7" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="365.7" y="543.6" text-anchor="middle" class="tick">0.5 ms</text>
-  <line x1="415.4" y1="102" x2="415.4" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="415.4" y="543.6" text-anchor="middle" class="tick">1 ms</text>
-  <line x1="465.1" y1="102" x2="465.1" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="465.1" y="543.6" text-anchor="middle" class="tick">2 ms</text>
-  <line x1="530.9" y1="102" x2="530.9" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="530.9" y="543.6" text-anchor="middle" class="tick">5 ms</text>
-  <line x1="580.6" y1="102" x2="580.6" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="580.6" y="543.6" text-anchor="middle" class="tick">10 ms</text>
-  <line x1="630.3" y1="102" x2="630.3" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
-  <text x="630.3" y="543.6" text-anchor="middle" class="tick">20 ms</text>
+  <line x1="345.8" y1="102" x2="345.8" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="345.8" y="543.6" text-anchor="middle" class="tick">0.5 ms</text>
+  <line x1="380.5" y1="102" x2="380.5" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="380.5" y="543.6" text-anchor="middle" class="tick">1 ms</text>
+  <line x1="415.1" y1="102" x2="415.1" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="415.1" y="543.6" text-anchor="middle" class="tick">2 ms</text>
+  <line x1="460.9" y1="102" x2="460.9" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="460.9" y="543.6" text-anchor="middle" class="tick">5 ms</text>
+  <line x1="495.6" y1="102" x2="495.6" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="495.6" y="543.6" text-anchor="middle" class="tick">10 ms</text>
+  <line x1="541.4" y1="102" x2="541.4" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="541.4" y="543.6" text-anchor="middle" class="tick">25 ms</text>
+  <line x1="610.7" y1="102" x2="610.7" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="610.7" y="543.6" text-anchor="middle" class="tick">100 ms</text>
+  <line x1="656.5" y1="102" x2="656.5" y2="529.6" stroke="#E2E8F0" stroke-dasharray="3,3"/>
+  <text x="656.5" y="543.6" text-anchor="middle" class="tick">250 ms</text>
   <text x="26" y="130.0" class="group-label">Prefix wildcard (tool:rate_limit*)</text>
-  <rect x="300" y="112.0" width="38.1" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="342.1" y="119.5" class="val-kura">0.34 ms</text>
-  <rect x="300" y="122.3" width="129.7" height="8.5" rx="2" fill="#475569"/>
-  <text x="433.7" y="129.8" class="val">1.22 ms</text>
-  <rect x="300" y="132.6" width="236.1" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="540.1" y="140.1" class="val-kura">5.38 ms</text>
-  <rect x="300" y="142.9" width="237.3" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="541.3" y="150.4" class="val">5.47 ms</text>
+  <rect x="300" y="112.0" width="39.4" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="343.4" y="119.5" class="val-kura">0.44 ms</text>
+  <rect x="300" y="122.3" width="167.9" height="8.5" rx="2" fill="#475569"/>
+  <text x="471.9" y="129.8" class="val">5.75 ms</text>
+  <rect x="300" y="132.6" width="281.8" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="585.8" y="140.1" class="val-kura">56.1 ms</text>
+  <rect x="300" y="142.9" width="275.6" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="579.6" y="150.4" class="val">49.5 ms</text>
   <text x="26" y="183.2" class="group-label">Exact error ID (tool:rate_limit_exceeded)</text>
-  <rect x="300" y="165.2" width="46.0" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="350.0" y="172.7" class="val-kura">0.38 ms</text>
-  <rect x="300" y="175.5" width="130.3" height="8.5" rx="2" fill="#475569"/>
-  <text x="434.3" y="183.0" class="val">1.23 ms</text>
-  <rect x="300" y="185.8" width="243.6" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="547.6" y="193.3" class="val-kura">5.97 ms</text>
-  <rect x="300" y="196.1" width="239.5" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="543.5" y="203.6" class="val">5.64 ms</text>
+  <rect x="300" y="165.2" width="72.3" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="376.3" y="172.7" class="val-kura">0.85 ms</text>
+  <rect x="300" y="175.5" width="184.8" height="8.5" rx="2" fill="#475569"/>
+  <text x="488.8" y="183.0" class="val">8.06 ms</text>
+  <rect x="300" y="185.8" width="285.7" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="589.7" y="193.3" class="val-kura">60.7 ms</text>
+  <rect x="300" y="196.1" width="291.0" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="595.0" y="203.6" class="val">67.4 ms</text>
   <text x="26" y="236.4" class="group-label">Metadata + range + JSON (duration>30s)</text>
-  <rect x="300" y="218.4" width="61.3" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="365.3" y="225.9" class="val-kura">0.47 ms</text>
-  <rect x="300" y="228.7" width="123.6" height="8.5" rx="2" fill="#475569"/>
-  <text x="427.6" y="236.2" class="val">1.12 ms</text>
-  <rect x="300" y="239.0" width="245.4" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="549.4" y="246.5" class="val-kura">6.12 ms</text>
-  <rect x="300" y="249.3" width="237.4" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="541.4" y="256.8" class="val">5.48 ms</text>
+  <rect x="300" y="218.4" width="76.3" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="380.3" y="225.9" class="val-kura">0.92 ms</text>
+  <rect x="300" y="228.7" width="154.3" height="8.5" rx="2" fill="#475569"/>
+  <text x="458.3" y="236.2" class="val">4.38 ms</text>
+  <rect x="300" y="239.0" width="283.8" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="587.8" y="246.5" class="val-kura">58.4 ms</text>
+  <rect x="300" y="249.3" width="285.4" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="589.4" y="256.8" class="val">60.3 ms</text>
   <text x="26" y="289.6" class="group-label">NOT quoted phrase + agent + JSON tier</text>
-  <rect x="300" y="271.6" width="68.5" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="372.5" y="279.1" class="val-kura">0.52 ms</text>
-  <rect x="300" y="281.9" width="154.3" height="8.5" rx="2" fill="#475569"/>
-  <text x="458.3" y="289.4" class="val">1.72 ms</text>
-  <rect x="300" y="292.2" width="231.3" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="535.3" y="299.7" class="val-kura">5.03 ms</text>
-  <rect x="300" y="302.5" width="241.6" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="545.6" y="310.0" class="val">5.81 ms</text>
-  <text x="26" y="342.8" class="group-label">Boolean combo (scoped phrase + JSON + >24h)</text>
-  <rect x="300" y="324.8" width="221.4" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="525.4" y="332.3" class="val-kura">4.38 ms</text>
-  <rect x="300" y="335.1" width="163.3" height="8.5" rx="2" fill="#475569"/>
-  <text x="467.3" y="342.6" class="val">1.95 ms</text>
-  <rect x="300" y="345.4" width="283.6" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="587.6" y="352.9" class="val-kura">10.4 ms</text>
-  <rect x="300" y="355.7" width="248.1" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="552.1" y="363.2" class="val">6.36 ms</text>
-  <text x="26" y="396.0" class="group-label">Scoped refusal phrase (skips 20% sys prompt)</text>
-  <rect x="300" y="378.0" width="231.9" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="535.9" y="385.5" class="val-kura">5.07 ms</text>
-  <rect x="300" y="388.3" width="170.3" height="8.5" rx="2" fill="#475569"/>
-  <text x="474.3" y="395.8" class="val">2.15 ms</text>
-  <rect x="300" y="398.6" width="286.2" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="590.2" y="406.1" class="val-kura">10.8 ms</text>
-  <rect x="300" y="408.9" width="255.2" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="559.2" y="416.4" class="val">7.02 ms</text>
+  <rect x="300" y="271.6" width="83.8" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="387.8" y="279.1" class="val-kura">1.07 ms</text>
+  <rect x="300" y="281.9" width="194.4" height="8.5" rx="2" fill="#475569"/>
+  <text x="498.4" y="289.4" class="val">9.76 ms</text>
+  <rect x="300" y="292.2" width="290.7" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="594.7" y="299.7" class="val-kura">67.0 ms</text>
+  <rect x="300" y="302.5" width="294.3" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="598.3" y="310.0" class="val">72.0 ms</text>
+  <text x="26" y="342.8" class="group-label">Scoped refusal phrase (skips 20% sys prompt)</text>
+  <rect x="300" y="324.8" width="198.0" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="502.0" y="332.3" class="val-kura">10.5 ms</text>
+  <rect x="300" y="335.1" width="201.1" height="8.5" rx="2" fill="#475569"/>
+  <text x="505.1" y="342.6" class="val">11.2 ms</text>
+  <rect x="300" y="345.4" width="306.5" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="610.5" y="352.9" class="val-kura">92.0 ms</text>
+  <rect x="300" y="355.7" width="285.5" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="589.5" y="363.2" class="val">60.4 ms</text>
+  <text x="26" y="396.0" class="group-label">Boolean combo (scoped phrase + JSON + >24h)</text>
+  <rect x="300" y="378.0" width="203.5" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="507.5" y="385.5" class="val-kura">11.7 ms</text>
+  <rect x="300" y="388.3" width="209.5" height="8.5" rx="2" fill="#475569"/>
+  <text x="513.5" y="395.8" class="val">13.2 ms</text>
+  <rect x="300" y="398.6" width="307.2" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="611.2" y="406.1" class="val-kura">93.3 ms</text>
+  <rect x="300" y="408.9" width="296.8" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="600.8" y="416.4" class="val">75.7 ms</text>
   <text x="26" y="449.2" class="group-label">Infix wildcard (*watchdog* across all fields)</text>
-  <rect x="300" y="431.2" width="244.9" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="548.9" y="438.7" class="val-kura">6.08 ms</text>
-  <rect x="300" y="441.5" width="328.0" height="8.5" rx="2" fill="#475569"/>
-  <text x="632.0" y="449.0" class="val">19.4 ms</text>
-  <rect x="300" y="451.8" width="294.4" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="598.4" y="459.3" class="val-kura">12.1 ms</text>
-  <rect x="300" y="462.1" width="342.2" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="646.2" y="469.6" class="val">23.6 ms</text>
+  <rect x="300" y="431.2" width="207.3" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="511.3" y="438.7" class="val-kura">12.6 ms</text>
+  <rect x="300" y="441.5" width="347.2" height="8.5" rx="2" fill="#475569"/>
+  <text x="651.2" y="449.0" class="val">208 ms</text>
+  <rect x="300" y="451.8" width="302.9" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="606.9" y="459.3" class="val-kura">85.5 ms</text>
+  <rect x="300" y="462.1" width="358.2" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="662.2" y="469.6" class="val">259 ms</text>
   <text x="26" y="502.4" class="group-label">Boolean OR + NOT (rate_limit* OR *watchdog*)</text>
-  <rect x="300" y="484.4" width="247.2" height="8.5" rx="2" fill="#0F766E"/>
-  <text x="551.2" y="491.9" class="val-kura">6.28 ms</text>
-  <rect x="300" y="494.7" width="237.3" height="8.5" rx="2" fill="#475569"/>
-  <text x="541.3" y="502.2" class="val">5.47 ms</text>
-  <rect x="300" y="505.0" width="293.4" height="8.5" rx="2" fill="#5EEAD4"/>
-  <text x="597.4" y="512.5" class="val-kura">11.9 ms</text>
-  <rect x="300" y="515.3" width="278.3" height="8.5" rx="2" fill="#CBD5E1"/>
-  <text x="582.3" y="522.8" class="val">9.69 ms</text>
+  <rect x="300" y="484.4" width="208.3" height="8.5" rx="2" fill="#0F766E"/>
+  <text x="512.3" y="491.9" class="val-kura">12.9 ms</text>
+  <rect x="300" y="494.7" width="289.9" height="8.5" rx="2" fill="#475569"/>
+  <text x="593.9" y="502.2" class="val">66.0 ms</text>
+  <rect x="300" y="505.0" width="310.7" height="8.5" rx="2" fill="#5EEAD4"/>
+  <text x="614.7" y="512.5" class="val-kura">100.0 ms</text>
+  <rect x="300" y="515.3" width="318.1" height="8.5" rx="2" fill="#CBD5E1"/>
+  <text x="622.1" y="522.8" class="val">116 ms</text>
   <rect x="26" y="563" width="728" height="30" rx="8" class="pill-bg"/>
-  <text x="390" y="582" text-anchor="middle" class="pill-txt">Apple M5 Pro · Token/metadata counts: 0.34–0.52 ms (2.4–3.6× faster) · Count + newest 20 hits: 5.0–12.1 ms</text>
+  <text x="390" y="582" text-anchor="middle" class="pill-txt">2-vCPU container · Token/metadata counts: 0.44–1.07 ms (4.8–13.1× faster) · Count + newest 20 hits: 56–100 ms</text>
 </svg>

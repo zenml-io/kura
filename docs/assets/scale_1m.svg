@@ -13,7 +13,7 @@
   </style>
   <rect x="0.5" y="0.5" width="779" height="461" rx="10" fill="#FFFFFF" stroke="#E2E8F0"/>
   <text x="26" y="31" class="title">At 1,000,000 Spans (26.7 GB raw): Kura vs. Sorted DuckDB Parquet</text>
-  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 462 MB total on S3</text>
+  <text x="26" y="49" class="sub">Lower is better · log scale · 20 ms S3 RTT · 3-run median · 100% DuckDB parity · 746 MB total on S3</text>
   <rect x="26" y="62" width="10" height="10" rx="2.5" fill="#0F766E"/>
   <text x="40" y="70.5" class="legend">Kura Warm RAM (0 S3)</text>
   <rect x="169" y="62" width="10" height="10" rx="2.5" fill="#14B8A6"/>
@@ -79,5 +79,5 @@
   <rect x="220" y="376.0" width="305.0" height="10" rx="2.5" fill="#94A3B8"/>
   <text x="530.0" y="384.5" class="val">292 ms</text>
   <rect x="26" y="418" width="728" height="30" rx="8" class="pill-bg"/>
-  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 462 MB on S3 (58× smaller than raw) · Query RSS: 93–131 MB (DuckDB: 1.5–1.7 GB) · Concurrent load: 943 QPS (0 errors)</text>
+  <text x="390" y="437" text-anchor="middle" class="pill-txt">1M storage: 746 MB on S3 (36× smaller than raw) · Query RSS: 93–131 MB (DuckDB: 1.5–1.7 GB) · Concurrent load: 943 QPS (0 errors)</text>
 </svg>
