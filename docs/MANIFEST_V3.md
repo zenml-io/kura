@@ -357,8 +357,8 @@ Every PR touching the covered files follows `.agents/skills/verify-kura-manifest
 1,000-line limit and may not grow).
 
 0. **This doc.**
-1. **Spec only.** Bring the TLA+ model back in sync with today's v2 code (see §13), then add the
-   v3 variables, actions and invariants above. No Rust.
+1. **Spec only.** Add the v3 variables, actions, and invariants above on top of the synced v2 TLA+
+   model (`#39` / Issue `#8`), with bounded CI configs that stay under 4.5 GB RSS. No Rust.
 2. **No-format-change refactor.** `op_id` for WAL and compaction commits with root-only
    reconcile; `Arc`-shared run metadata so a commit does not copy every Bloom. Still writes v2.
    Re-run `bench_manifest_scale.py` to see how much of the 5 ms/MB was clone + encode.
@@ -381,9 +381,10 @@ Every PR touching the covered files follows `.agents/skills/verify-kura-manifest
    trade cold-start GETs against copy-on-write cost. Decide from measurements in phase 5.
 3. **`recent_receipts` now dominates the root** (~260 KB estimated at the 1,000 cap). Shrink the
    entry (auto batch ids repeat the digest), lower the cap, or accept it?
-4. **Model-checking budget.** The current check is 49.0M generated states in ~19 s. Segments,
-   a non-atomic replica and a three-step writer open will multiply that. Are a second, smaller
-   `.cfg` for merge/migration paths and a longer CI run acceptable?
+4. **Model-checking budget.** CI currently runs four bounded `everystate 0.4.2` configs (each up to
+   4.68M distinct states and < 4.5 GB RSS on 2-vCPU GitHub runners). Segments, a non-atomic replica
+   and a three-step writer open will multiply states; should merge/migration paths live in separate
+   targeted `.cfg` files so every CI matrix leg stays under 4.5 GB?
 5. **Downgrade.** Do we commit to a supported v3 → v2 path, and until what size?
 6. **Stale v2 writers** stay `ready` after migration (§8). Is "upgrade everything first" enough,
    or should a v2 point release treat an unsupported version as fenced?
@@ -397,10 +398,10 @@ Every PR touching the covered files follows `.agents/skills/verify-kura-manifest
 
 ## 13. Things found in the current tree that affect this work
 
-- The TLA+ model and the skill's sync record point at `9d8d134`, while the covered files have
-  changed heavily since (annotations, `recent_ops`, `revoked_run_ids`, `replace_runs_and_annotations`,
-  zero-match GDPR `fencing_cas` in `#29`, and delayed-PUT grace flooring in `#30`). Issue `#8` is
-  bringing the v2 TLA+ model back in sync first; v3 spec work builds on top of `#8`.
+- PR `#39` (Issue `#8`) synced `formal/KuraManifestProtocol.tla` to `ac88cd2` (covering annotations,
+  `recent_ops`, `revoked_run_ids`, `replace_runs_and_annotations`, `#29`'s zero-match GDPR
+  `fencing_cas`, and `#30`'s delayed-PUT grace floor) and added a SHA-256 content-digest guard
+  (`scripts/check_manifest_sync.py`) in CI. Phase 1 builds v3 directly on top of that synced spec.
 - `ReplicaRefresh` and `WriterBOpen` are single atomic steps in the model; v3 makes both
   multi-step, which is where the new interleavings are.
 - A manifest decode error during reconcile returns before `fenced_out` is set
