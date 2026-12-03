@@ -42,8 +42,9 @@ const MAX_ROW_GROUP_RAW_BYTES: usize = 32 * 1024 * 1024;
 /// Target uncompressed data-page size. Kept large on purpose: Zstd compresses each page
 /// independently, and agent prompts repeat long shared context (system prompts, conversation
 /// history) across spans, so big pages let it deduplicate across rows. On the Phase 1 50k dataset,
-/// 512 KiB pages made Parquet 2.9x larger (18.7 -> 55.0 MB) and 2 MiB pages 1.5x larger.
-/// Multi-page column chunks still benefit from offset-index page skipping (`load_page_skip_metadata`).
+/// 512 KiB pages made Parquet 2.8x larger (18.7 -> 52.4 MB) and 2 MiB pages ~1.5x larger.
+/// Multi-page column chunks still benefit from offset-index page skipping in `TextColumnReader`
+/// (`load_page_skip_metadata`).
 const DATA_PAGE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
 /// Rows per write mini-batch (the page-size limit is checked between mini-batches).
 const WRITE_BATCH_ROWS: usize = 1024;
@@ -1184,11 +1185,10 @@ fn offset_index_range(md: &ParquetMetaData) -> Option<(u64, u64)> {
 
 /// Arrow reader metadata that includes per-page offset indexes for a run, cached per run.
 ///
-/// With offset indexes, a row selection lets the reader skip whole data pages that hold none of
-/// the selected rows *without decompressing them*. That matters for wide text columns: a search
-/// hit or phrase verification that needs one row no longer inflates the whole row group's
-/// `prompt` column chunk. Returns `None` (callers fall back to footer-only metadata) for runs
-/// written without offset indexes or whose page index cannot be decoded.
+/// With offset indexes, a row selection lets `TextColumnReader` skip whole data pages that hold
+/// none of the selected rows *without decompressing them* during phrase verification. Returns
+/// `None` (callers fall back to footer-only metadata) for runs written without offset indexes or
+/// whose page index cannot be decoded.
 pub(crate) async fn load_page_skip_metadata(
     io: &RunIo,
     run: &RunRef,
@@ -1277,20 +1277,6 @@ impl<'a> PageMetaLoader<'a> {
 
     fn meta(&self) -> Option<ArrowReaderMetadata> {
         self.meta.clone()
-    }
-}
-
-/// Build a single-row-group reader, using offset-index metadata (page skipping) when available.
-fn rg_reader_builder(
-    reader: SingleRowGroupReader,
-    page_meta: Option<&ArrowReaderMetadata>,
-) -> parquet::errors::Result<ParquetRecordBatchReaderBuilder<SingleRowGroupReader>> {
-    match page_meta {
-        Some(meta) => Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
-            reader,
-            meta.clone(),
-        )),
-        None => ParquetRecordBatchReaderBuilder::try_new(reader),
     }
 }
 
@@ -1561,7 +1547,6 @@ async fn read_row_groups_trace_spans_impl(
                     &rg,
                     rg_slice,
                     &intervals_owned,
-                    None,
                 )?);
             }
             Ok::<_, KuraError>(batch_out)
@@ -1580,7 +1565,6 @@ fn decode_row_group_trace_spans(
     rg: &RowGroupRange,
     rg_bytes: Bytes,
     row_intervals: &[(u32, u32)],
-    page_meta: Option<&ArrowReaderMetadata>,
 ) -> Result<Vec<TraceSpan>> {
     let reader = SingleRowGroupReader {
         parquet_len,
@@ -1589,7 +1573,7 @@ fn decode_row_group_trace_spans(
         footer_offset,
         footer_bytes,
     };
-    let builder = rg_reader_builder(reader, page_meta)
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index)))?;
     if rg.rg_index >= builder.metadata().num_row_groups() {
         return Err(KuraError::CorruptData(format!(
@@ -1686,7 +1670,7 @@ pub(crate) async fn read_row_groups_full_spans(
                     footer_offset,
                     footer_bytes: footer_bytes.clone(),
                 };
-                let builder = rg_reader_builder(reader, None).map_err(|e| {
+                let builder = ParquetRecordBatchReaderBuilder::try_new(reader).map_err(|e| {
                     KuraError::CorruptData(format!("parquet open rg {}: {e}", rg.rg_index))
                 })?;
                 if rg.rg_index >= builder.metadata().num_row_groups() {

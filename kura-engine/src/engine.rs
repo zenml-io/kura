@@ -3035,8 +3035,9 @@ mod tests {
         }
     }
 
-    /// Offset-index page skipping must be a pure optimization: for any row selection, decoding
-    /// with page-skip metadata returns exactly the rows a full decode returns.
+    /// Multi-page row selections must match a full decode: `TextColumnReader` loads and uses the
+    /// Parquet offset index (verified via cold GET count), and `read_row_groups_trace_spans`
+    /// decodes the same rows without loading the offset index.
     #[tokio::test]
     async fn page_skip_reads_match_full_decode_on_wide_prompts() {
         use crate::run::{
@@ -3044,7 +3045,7 @@ mod tests {
         };
 
         let engine = Kura::open_in_memory(Config::default()).await.unwrap();
-        // 1,500 rows x ~8.5 KB prompts in one row group (~12.7 MB raw): the writer checks the
+        // 1,500 rows x ~9.8 KB prompts in one row group (~14.6 MB raw): the writer checks the
         // 8 MiB page limit after each 1,024-row mini-batch, so `prompt` spans two data pages.
         let n: u128 = 1_500;
         let mut spans = Vec::new();
@@ -3052,24 +3053,9 @@ mod tests {
             let prompt = format!("row-{i} marker{} ", i % 7).repeat(600);
             let status = if i % 13 == 0 { "error" } else { "ok" };
             let thread = format!("thread-{:03}", i / 18);
-            spans.push(make_span(
-                1_000 + i / 6,
-                50_000 + i,
-                &thread,
-                (i % 6) as i32,
-                "agent-wide",
-                status,
-                10_000 + i as i64 * 7,
-                &prompt,
-            ));
+            spans.push(make_span(1_000 + i / 6, 50_000 + i, &thread, (i % 6) as i32, "agent-wide", status, 10_000 + i as i64 * 7, &prompt));
         }
-        engine
-            .ingest(SpanBatch {
-                batch_id: Some("wide".into()),
-                spans,
-            })
-            .await
-            .unwrap();
+        engine.ingest(SpanBatch { batch_id: Some("wide".into()), spans }).await.unwrap();
         engine.compact_all().await.unwrap();
 
         let snap = engine.catalog.pin();
@@ -3077,13 +3063,6 @@ mod tests {
         let run = snap.live_runs[0].clone();
         assert_eq!(run.kind, RunKind::Compacted);
         let routes = load_routes(&engine.io, &run).await.unwrap();
-        let meta = load_page_skip_metadata(&engine.io, &run, &routes)
-            .await
-            .unwrap()
-            .expect("new runs must carry Parquet offset indexes");
-        let offsets = meta.metadata().offset_index().expect("offset index loaded");
-        let prompt_pages = offsets[0][18].page_locations.len();
-        assert!(prompt_pages >= 2, "prompt column should span several pages, got {prompt_pages}");
 
         // Reference: full uncached decode of every row, in row order.
         let all = read_all_run_spans_uncached(&engine.io, &run).await.unwrap();
@@ -3097,7 +3076,7 @@ mod tests {
             (0..1_500).step_by(37).collect(),
             (0..1_500).filter(|o| o % 13 == 0 || o % 50 == 49).collect(),
         ];
-        for ords in selections {
+        for (idx, ords) in selections.into_iter().enumerate() {
             let mut intervals: Vec<(u32, u32)> = Vec::new();
             for &o in &ords {
                 match intervals.last_mut() {
@@ -3121,17 +3100,28 @@ mod tests {
                 assert_eq!(span.completion, want.completion, "completion at ordinal {o}");
             }
 
+            let before_text_gets = engine.io.s3_range_gets();
             let texts = TextColumnReader::new(&engine.io, &run, &routes, true, true, true)
                 .filter_map_ordinals(&ords, |o, p, c, t| {
-                    Some((
-                        o,
-                        p.map(str::to_owned),
-                        c.map(str::to_owned),
-                        t.map(str::to_owned),
-                    ))
+                    Some((o, p.map(str::to_owned), c.map(str::to_owned), t.map(str::to_owned)))
                 })
                 .await
                 .unwrap();
+            if idx == 0 {
+                // First TextColumnReader call fetches the offset index via get_decoded_cached
+                // (1 cached GET; column window uses get_range_uncached), so load_page_skip_metadata
+                // hits cache (0 extra GETs).
+                assert_eq!(engine.io.s3_range_gets() - before_text_gets, 1, "TextColumnReader should fetch and cache the offset index");
+                let before_meta = engine.io.s3_range_gets();
+                let meta = load_page_skip_metadata(&engine.io, &run, &routes)
+                    .await
+                    .unwrap()
+                    .expect("new runs must carry Parquet offset indexes");
+                assert_eq!(engine.io.s3_range_gets() - before_meta, 0, "offset index should already be cached by TextColumnReader");
+                let offsets = meta.metadata().offset_index().expect("offset index loaded");
+                let prompt_pages = offsets[0][18].page_locations.len();
+                assert!(prompt_pages >= 2, "prompt column should span several pages, got {prompt_pages}");
+            }
             assert_eq!(texts.len(), ords.len());
             for (o, p, c, t) in texts {
                 let want = &all[o as usize];
@@ -3477,6 +3467,9 @@ mod tests {
         let gets_used = engine.io.s3_range_gets() - before_gets;
         // 1 GET for routes + 1 GET for row group in the 1 matching run = 2 GETs (not 4+!)
         assert_eq!(gets_used, 2, "bloom filter should prune overlapping non-matching runs");
+        let before_detail = engine.io.s3_range_gets();
+        assert_eq!(engine.query_thread_detail(&ThreadId("thread-000051".into())).await.unwrap().len(), 1);
+        assert_eq!(engine.io.s3_range_gets() - before_detail, 0, "full-span detail read must not fetch offset index");
     }
 
     #[tokio::test]

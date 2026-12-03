@@ -11,9 +11,9 @@ Before writing engine code, we built a realistic agent-trace benchmark and teste
 - **[Zenith](https://github.com/Polarityinc/zenith)** (a Rust trace store): fast once data is in RAM, *but* it inflated 1.27 GB of traces into **634 MB** (30× bigger than Parquet), downloaded the entire 634 MB file just to show 9 spans (**2.2 s** cold), required Postgres, rejected binary OTLP (`HTTP 415`), and returned empty reads for ~1 s right after compaction.
 - **DuckDB over Parquet & Vortex on S3:** Parquet compressed those same traces to **21 MB**, *but* searching prompts for a keyword scanned every file linearly (**5.3–6.3 s** at 1M spans), warm queries still hit S3 to check headers (~50–80 ms floor), Vortex inflated text 8×, and neither ships with OpenTelemetry ingestion.
 
-**What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**36 MB** at 50k spans and **746 MB** for 1M spans / 26.7 GB raw, of which Parquet is 19 MB / 386 MB and the rest is the search sidecars), packs 4 tiny sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
+**What Kura does instead:** Kura combines the best half of each. It writes traces to standard compressed Parquet on S3 (**36 MB** at 50k spans and **746 MB** for 1M spans / 26.7 GB raw, of which Parquet is 19 MB / 386 MB and the rest is the search sidecars), packs 4 Zstd-compressed sidecar indexes inside each file, and tracks live files in one S3 manifest (zero Postgres).
 
-- **28× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
+- **18× smaller S3 storage than Zenith** and **30–55× faster cold reads** (36–72 ms vs. 2.0–2.3 s).
 - **23× faster cold and 2,750× faster warm full-text search than DuckDB** at 1M spans (**1.94 ms** warm RAM / **48 ms** NVMe restart / **278 ms** cold vs. **5.3–6.3 s**).
 - **Zero S3 calls after a container restart** with local NVMe caching (**6–48 ms** across all 4 queries at 1M spans).
 - **943 QPS sustained concurrent reads** (16 readers across writer + stateless `--read-only` replica, `p50 = 10.9 ms`, `p99 = 63.2 ms`) while committing live gzipped OTLP/protobuf writes (`p95 = 66.9 ms`, **0 errors**).
@@ -55,8 +55,8 @@ At 20× the data (1,000,008 spans, 746 MB on S3), DuckDB's linear prompt search 
 
 On 20,000 realistic 45k-vocabulary agent spans in local `--data-dir` mode (no Docker/S3; 15.62 MB total; measured on a 2-vCPU / 8 GB cloud container), `POST /v1/search` is checked against stock DuckDB reading the exact same footer-last `.krun` files with zero ETL. Parity is **8/8 exact on counts *and* on the newest-20 hit IDs and order**, using a token-boundary-aware DuckDB oracle and planted near-miss identifiers (`xrate_limit_exceeded`, `pre.rate_limit_exceeded`, `rate_limit_exceeded_v2`) that a naive substring check would wrongly count.
 
-- **Counts:** token and metadata queries answer in **0.44–1.07 ms** over local HTTP (5–13× faster than in-process DuckDB); phrase-verified queries take **10.5–12.9 ms** (at par with DuckDB); `*infix*` takes **12.6 ms** (16× faster).
-- **Count + newest 20 hits** (what a UI needs): **56–100 ms**, roughly at par with DuckDB (0.7–1.2×; 3.0× faster on `*infix*`). This path decodes the wide `prompt` column of every touched row group to build snippets, and is the main open optimization target. Runs keep 8 MiB data pages on purpose: smaller pages made these hits 3× faster but grew Parquet 2.9× on the Phase 1 dataset, because Zstd only deduplicates the long shared context agent prompts repeat across spans within a single page.
+- **Counts:** token and metadata queries answer in **0.44–1.07 ms** over local HTTP (5–13× faster than in-process DuckDB); phrase-verified queries take **10.5–11.7 ms** (at par with DuckDB); `*infix*` and `OR + NOT` take **12.6–12.9 ms** (5–16× faster).
+- **Count + newest 20 hits** (what a UI needs): **56–100 ms**, roughly at par with DuckDB (0.7–1.2×; 3.0× faster on `*infix*`). This path decodes the wide `prompt` column of every touched row group to build snippets, and is the main open optimization target. Runs keep 8 MiB data pages on purpose: smaller pages made these hits 3× faster on Bench v2 but grew Parquet 2.8× on the Phase 1 dataset, because Zstd only deduplicates the long shared context agent prompts repeat across spans within a single page.
 
 ![Bench v2 Complex Text Search: Kura POST /v1/search vs DuckDB 2.0.1](docs/assets/complex_search_bench.svg)
 
