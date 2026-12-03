@@ -283,6 +283,7 @@ mod tests {
             completion: (i % 3 != 0).then(|| text(2)),
             tool_io_text: (i % 2 != 0).then(|| text(3)),
             attributes_json: "{}".into(),
+            feed_ms: None,
         }
     }
 

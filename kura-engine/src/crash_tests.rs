@@ -128,6 +128,7 @@ fn sp(trace: u128, id: u128, thread: &str, status: &str) -> Span {
         completion: Some(format!("crash reply {id}")),
         tool_io_text: None,
         attributes_json: r#"{"crash":true}"#.into(),
+        feed_ms: None,
     }
 }
 

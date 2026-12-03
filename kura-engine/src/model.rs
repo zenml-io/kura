@@ -1,7 +1,6 @@
 //! Domain types, canonical ordering, Arrow schema, and error taxonomy.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema};
 use serde::{Deserialize, Serialize};
@@ -142,6 +141,8 @@ pub struct Span {
     pub completion: Option<String>,
     pub tool_io_text: Option<String>,
     pub attributes_json: String,
+    /// Server-assigned change-feed stamp (`feed.rs`): never on the wire or in Parquet; kept in `cols`.
+    #[serde(skip)] pub feed_ms: Option<i64>,
 }
 
 impl Span {
@@ -475,6 +476,8 @@ pub struct TracePatternQuery {
     pub open: Option<OpenTraceRule>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -507,6 +510,8 @@ pub struct TracePatternResponse {
     pub total_matched_traces: usize,
     pub traces_scanned: usize,
     pub hits: Vec<TracePatternHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Request for `POST /v1/threads/query` (session frustration & multi-turn thread analysis).
@@ -532,6 +537,8 @@ pub struct ThreadPatternQuery {
     pub score_filter: Option<ScoreFilter>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -553,6 +560,8 @@ pub struct ThreadPatternHit {
 pub struct ThreadPatternResponse {
     pub total_matched_threads: usize,
     pub hits: Vec<ThreadPatternHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Request for `POST /v1/traces/diff` (compare two run trajectories step-by-step).
@@ -738,6 +747,11 @@ pub struct ExportRequest {
     pub format: ExportFormat,
     #[serde(default = "default_export_limit")]
     pub limit: usize,
+    /// Paging: `""` starts a paged export; then pass back `X-Kura-Next-Cursor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<crate::cursor::SampleSpec>,
 }
 
 /// JSON-safe span wire representation using ULID strings for `trace_id`/`span_id`/`parent_span_id`

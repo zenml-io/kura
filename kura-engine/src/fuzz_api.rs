@@ -74,6 +74,7 @@ pub fn seed_spans(n: usize) -> Vec<Span> {
                 completion: (i % 5 != 0).then(|| TEXT[(i + 1) % 4].to_string()),
                 tool_io_text: tool.then(|| format!("code=rate_limit_exceeded attempt {}", i % 3)),
                 attributes_json: format!(r#"{{"customer":{{"tier":"{}"}}}}"#, ["pro", "free"][i % 2]),
+                feed_ms: None,
             }
         })
         .collect()

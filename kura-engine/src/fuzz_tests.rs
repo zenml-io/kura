@@ -389,6 +389,7 @@ pub(crate) fn random_spans(rng: &mut Rng, n: usize) -> Vec<Span> {
                     rng.pick(TIERS),
                     rng.pick(&["prod", "staging"])
                 ),
+                feed_ms: None,
             }
         })
         .collect()

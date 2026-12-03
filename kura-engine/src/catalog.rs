@@ -22,6 +22,7 @@ pub(crate) use crate::annotation_order::{
     effective_annotations, encode_annotations_zstd, load_all_annotations,
     stamped_annotation_batches,
 };
+use crate::feed::{stamp_floor, FeedTicket};
 use crate::model::{Annotation, CommitReceipt, KuraError, Result};
 use crate::run::RunRef;
 use crate::store::{PutOutcome, RunIo};
@@ -111,6 +112,9 @@ pub(crate) struct Manifest {
     /// even before physical object deletion completes.
     #[serde(default)]
     pub revoked_run_ids: Vec<String>,
+    /// Change-feed horizon (`feed.rs`): every row with a stamp <= this has committed. Only rises.
+    #[serde(default)]
+    pub feed_safe_ms: Option<i64>,
 }
 
 impl Manifest {
@@ -125,6 +129,7 @@ impl Manifest {
             annotation_runs: Vec::new(),
             recent_ops: VecDeque::new(),
             revoked_run_ids: Vec::new(),
+            feed_safe_ms: None,
         }
     }
 
@@ -298,6 +303,10 @@ impl Catalog {
                     let new_nonce = Ulid::new().to_string();
                     manifest.version = MANIFEST_FORMAT_VERSION;
                     manifest.fence_nonce = new_nonce.clone();
+                    // The fenced writer can commit nothing more, so every stamp it issued is settled.
+                    if !manifest.live_runs.is_empty() || manifest.feed_safe_ms.is_some() {
+                        manifest.feed_safe_ms = Some(stamp_floor(&manifest));
+                    }
                     let body = encode_manifest(&manifest)?;
                     match io.put_if_match(&current_key, &etag, body).await {
                         Ok(PutOutcome::Stored { etag: new_etag }) => {
@@ -1020,13 +1029,22 @@ impl Catalog {
     /// Automatically recovers from a stale local ETag when S3 still bears our `fence_nonce`,
     /// never un-fences a fenced writer, and never signals safe WAL deletion while `expected_etag`
     /// remains eligible for a delayed conditional PUT.
-    pub(crate) async fn publish_wal(
+    /// `feed` is settled while `publish_gate` is still held, so the next publish sees it done.
+    pub(crate) async fn publish_wal(&self, run_ref: RunRef, batch_id: Option<String>, digest_hex: String, feed: Option<&mut FeedTicket>) -> std::result::Result<WalPublishResult, WalPublishError> {
+        let mut gate = self.publish_gate.lock().await;
+        let res = self.publish_wal_locked(&mut gate, run_ref, batch_id, digest_hex, feed.as_deref()).await;
+        if let Some(f) = feed { f.settle(&res); }
+        res
+    }
+
+    async fn publish_wal_locked(
         &self,
+        gate: &mut tokio::sync::MutexGuard<'_, PublisherState>,
         run_ref: RunRef,
         batch_id: Option<String>,
         digest_hex: String,
+        feed: Option<&FeedTicket>,
     ) -> std::result::Result<WalPublishResult, WalPublishError> {
-        let mut gate = self.publish_gate.lock().await;
         for _attempt in 0..2 {
             if self.is_fenced_out() {
                 // A fenced writer must never issue S3 DELETEs (leave any unreferenced WAL to the
@@ -1058,6 +1076,9 @@ impl Catalog {
             let our_nonce = gate.manifest.fence_nonce.clone();
             let mut next = gate.manifest.clone();
             next.generation += 1;
+            if let Some(safe) = feed.map(FeedTicket::safe_point) {
+                next.feed_safe_ms = Some(next.feed_safe_ms.map_or(safe, |p| p.max(safe)));
+            }
             let run_id = run_ref.id.clone();
             let receipt = CommitReceipt {
                 run_id: run_id.clone(),
@@ -1198,6 +1219,46 @@ impl Catalog {
         Err(WalPublishError::Uncertain(KuraError::ManifestConflict(
             "failed to publish WAL into CURRENT after retry".into(),
         )))
+    }
+
+    /// Release a stamped batch (`feed.rs`). When it did not publish and was the last batch in
+    /// flight, raise `CURRENT.feed_safe_ms` to the newest stamp with one data-only CAS (no run,
+    /// receipt or retirement changes), so rows a concurrent batch committed above the old horizon
+    /// do not wait for the next ingest. Best effort: a lost response, a fence or a 412 from
+    /// another owner leaves the horizon to the next WAL publish.
+    pub(crate) async fn finish_feed(&self, mut ticket: FeedTicket) {
+        let mut gate = self.publish_gate.lock().await;
+        let Some(target) = ticket.release() else { return };
+        for _attempt in 0..2 {
+            if self.is_fenced_out() || gate.manifest.feed_safe_ms.is_some_and(|p| p >= target) {
+                return;
+            }
+            let (expected_etag, our_nonce) = (gate.etag.clone(), gate.manifest.fence_nonce.clone());
+            let mut next = gate.manifest.clone();
+            next.generation += 1;
+            next.feed_safe_ms = Some(target);
+            let Ok(body) = encode_manifest(&next) else { return };
+            match self.io.put_if_match(&self.current_key, &expected_etag, body).await {
+                Ok(PutOutcome::Stored { etag }) => {
+                    gate.etag = etag;
+                    gate.manifest = next.clone();
+                    self.install_view(next, Vec::new());
+                    return;
+                }
+                Ok(PutOutcome::PreconditionFailed) => {
+                    let raised = |m: &Manifest| m.feed_safe_ms.is_some_and(|p| p >= target);
+                    match self.reconcile_current(&our_nonce, &expected_etag, raised).await {
+                        Ok(ReconcileState::Committed { etag, manifest } | ReconcileState::SameOwnerAdvanced { etag, manifest }) => {
+                            gate.etag = etag;
+                            gate.manifest = manifest.clone();
+                            self.install_view(manifest, Vec::new());
+                        }
+                        _ => return,
+                    }
+                }
+                Err(_) => return,
+            }
+        }
     }
 
     /// Atomically replace exactly `replaced_ids` with `new_runs` while carrying forward any
@@ -1931,6 +1992,7 @@ mod tests {
             cols: None,
             commit_gen: 0,
             deduped: true,
+            max_feed_ms: 0,
         }
     }
 
@@ -1953,7 +2015,7 @@ mod tests {
         io.put_if_match("test/CURRENT", &etag, body).await.unwrap();
 
         let res = catalog
-            .publish_wal(run_lost, None, "d1".into())
+            .publish_wal(run_lost, None, "d1".into(), None)
             .await
             .unwrap_or_else(|_| panic!("expected reconcile to recover committed run"));
         assert!(res.used_uploaded_run);
@@ -1962,7 +2024,7 @@ mod tests {
 
         // Next publish succeeds cleanly using the reconciled ETag.
         let res2 = catalog
-            .publish_wal(dummy_run("run-next"), None, "d2".into())
+            .publish_wal(dummy_run("run-next"), None, "d2".into(), None)
             .await
             .unwrap_or_else(|_| panic!("subsequent publish should succeed"));
         assert!(res2.used_uploaded_run);
@@ -1976,7 +2038,7 @@ mod tests {
         io.put_if_match("test/CURRENT", &etag2, body2).await.unwrap();
 
         let err = catalog
-            .publish_wal(dummy_run("run-blocked"), None, "d3".into())
+            .publish_wal(dummy_run("run-blocked"), None, "d3".into(), None)
             .await;
         assert!(matches!(
             err,
@@ -2015,7 +2077,7 @@ mod tests {
         // Reconcile can acknowledge the proven durable commit, MUST fence A out, and MUST NOT
         // adopt Writer B's ETag/nonce so A's next write cannot succeed under B's fence!
         let res = catalog
-            .publish_wal(run_a, None, "da".into())
+            .publish_wal(run_a, None, "da".into(), None)
             .await
             .unwrap_or_else(|_| panic!("expected proven commit acknowledgment"));
         assert!(res.used_uploaded_run);
@@ -2025,7 +2087,7 @@ mod tests {
         );
 
         let err2 = catalog
-            .publish_wal(dummy_run("run-a-illegal"), None, "db".into())
+            .publish_wal(dummy_run("run-a-illegal"), None, "db".into(), None)
             .await;
         assert!(matches!(
             err2,
@@ -2063,7 +2125,7 @@ mod tests {
         // Next publish gets 412 against our stale local ETag, sees OUR fence_nonce on live CURRENT,
         // adopts the authoritative live ETag, and retries cleanly instead of wedging forever!
         let res = catalog
-            .publish_wal(dummy_run("run-fresh"), None, "df".into())
+            .publish_wal(dummy_run("run-fresh"), None, "df".into(), None)
             .await
             .unwrap_or_else(|_| panic!("writer should self-heal stale same-owner ETag"));
         assert!(res.used_uploaded_run);
@@ -2116,7 +2178,7 @@ mod tests {
             .await
             .unwrap();
         cat_a
-            .publish_wal(run_old.clone(), None, "d-old".into())
+            .publish_wal(run_old.clone(), None, "d-old".into(), None)
             .await
             .unwrap_or_else(|_| panic!("wal publish failed"));
 

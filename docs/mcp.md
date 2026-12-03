@@ -1,6 +1,6 @@
 # Connect coding agents over MCP
 
-Kura ships with a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`) that exposes 10 trace-inspection, analytics, diffing, and annotation tools to coding and debugging agents.
+Kura ships with a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`) that exposes 11 trace-inspection, analytics, change-feed, diffing, and annotation tools to coding and debugging agents.
 
 You can run MCP in two modes:
 
@@ -112,7 +112,7 @@ curl -s http://127.0.0.1:18095/mcp \
 Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
 - Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
-- The nine read tools work with a `read` token.
+- The ten read tools work with a `read` token.
 - `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
 - On a loopback listener with no tokens configured, everything is allowed without a token.
 
@@ -123,10 +123,11 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | Tool | What it does |
 | :--- | :--- |
 | `kura_stats` | Returns live engine generation, run counts, total rows, storage bytes, and cache metrics. |
-| `kura_search` | Runs `POST /v1/search` queries (text, phrases, wildcards, boolean logic, metadata ranges, `attr.*`, `score.*`, `label.*`). |
+| `kura_search` | Runs `POST /v1/search` queries (text, phrases, wildcards, boolean logic, metadata ranges, `attr.*`, `score.*`, `label.*`). Pass `cursor` (the previous `next_cursor`) to page through every hit, or `sample: { n, seed }` for a repeatable random sample of matching traces. |
 | `kura_aggregate` | Computes grouped and time-bucketed rollups across `spans`, `traces`, or `threads` with error rates, p50/p95/p99 latency, tokens, cost, and average scores. |
-| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, ordered step patterns (`step_pattern`: retries, loops, missing steps), handoff depth, cost thresholds, and open/idle in-flight traces. |
-| `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. |
+| `kura_query_traces` | Finds agent failure patterns without reading Parquet: hidden child tool errors, tool retry loops, stuck growing-token streaks, ordering violations, ordered step patterns (`step_pattern`: retries, loops, missing steps), handoff depth, cost thresholds, and open/idle in-flight traces. Pass `cursor` to fetch the next page. |
+| `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. Pass `cursor` to fetch the next page. |
+| `kura_changes` | Resumable change feed (`GET /v1/changes`): committed spans after `after`, in commit order, with full content. Pass `next_position` back as `after`; `settled_for_ms` returns only traces whose newest span was ingested at least that long ago. |
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
 | `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |

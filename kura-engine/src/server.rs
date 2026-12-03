@@ -20,13 +20,15 @@ use prost::Message;
 use serde::Deserialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::changes::ChangesRequest;
+use crate::paged_search::PagedSearchRequest;
 use crate::auth::{with_duckdb_auth, AuthConfig, Authenticator, Caller, RouteTable, TokenGrant};
 use crate::engine::{Kura, TailItem, TailSubscription};
 use crate::http_util::parse_byte_range;
 use crate::mcp::{handle_rpc_value_with_access, McpAccess};
 use crate::model::{
     AggregateRequest, AnnotationInput, DeleteRequest, ExportRequest, KuraError, MetadataFilter,
-    RetentionRequest, SearchRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent,
+    RetentionRequest, Span, SpanDetailWireOut, TailGapEvent, TailSpanEvent,
     ThreadId, ThreadPatternQuery, TraceDiffRequest, TraceId, TracePatternQuery, TraceSpan,
     TraceSpanWireOut,
 };
@@ -159,6 +161,7 @@ pub(crate) fn route_table() -> RouteTable<ServerState> {
         .post("/v1/spans/filter", handle_filter)
         .post("/v1/search", handle_complex_search)
         .get("/v1/tail", handle_tail_sse)
+        .get("/v1/changes", handle_changes)
         .get("/v1/search/count-by-agent", handle_fts_count)
         .get("/v1/search/spans", handle_fts_search_spans)
 }
@@ -461,10 +464,17 @@ async fn handle_fts_count(
 
 async fn handle_complex_search(
     State(state): State<ServerState>,
-    Json(req): Json<SearchRequest>,
+    Json(req): Json<PagedSearchRequest>,
 ) -> std::result::Result<impl IntoResponse, Response> {
-    let resp = state.engine.search(&req).await.map_err(map_err)?;
+    let resp = state.engine.search_paged(&req).await.map_err(map_err)?;
     Ok(Json(resp))
+}
+
+async fn handle_changes(
+    State(state): State<ServerState>,
+    Query(req): Query<ChangesRequest>,
+) -> std::result::Result<impl IntoResponse, Response> {
+    Ok(Json(state.engine.changes(&req).await.map_err(map_err)?))
 }
 
 async fn handle_aggregate(
@@ -801,13 +811,13 @@ async fn handle_export(
     State(state): State<ServerState>,
     Json(req): Json<ExportRequest>,
 ) -> std::result::Result<Response, Response> {
-    let (bytes, content_type) = state.engine.export_dataset(&req).await.map_err(map_err)?;
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, content_type)],
-        bytes,
-    )
-        .into_response())
+    let page = state.engine.export_page(&req).await.map_err(map_err)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(page.content_type));
+    if let Some(c) = page.next_cursor.and_then(|c| HeaderValue::from_str(&c).ok()) {
+        headers.insert(HeaderName::from_static("x-kura-next-cursor"), c);
+    }
+    Ok((StatusCode::OK, headers, page.bytes).into_response())
 }
 
 async fn handle_mcp_rpc(

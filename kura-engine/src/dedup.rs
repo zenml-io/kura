@@ -536,7 +536,7 @@ pub(crate) fn runs_by_commit_order(runs: &[RunRef]) -> Vec<&RunRef> {
     order.into_iter().map(|i| &runs[i]).collect()
 }
 
-/// Hash every client-supplied span field EXCEPT server-assigned `arrival_time_ms` so identical
+/// Hash every client-supplied span field EXCEPT server-assigned `arrival_time_ms` and `feed_ms` so identical
 /// OTLP retries separated in time produce the exact same `auto:{digest}` idempotency key.
 pub(crate) fn batch_digest_hex(spans: &[Span]) -> Result<String> {
     #[derive(Serialize)]
@@ -592,6 +592,7 @@ pub(crate) fn batch_digest_hex(spans: &[Span]) -> Result<String> {
             completion,
             tool_io_text,
             attributes_json,
+            feed_ms: _,
         } = s;
         let view = CanonicalSpanView {
             trace_id: *trace_id,

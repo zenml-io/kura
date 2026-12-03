@@ -38,7 +38,38 @@ Key query patterns:
 
 Set `"return": "traces"` to deduplicate hits by trace ID. Set `"count": "bound"` or `"none"` when you only need top hits and want to skip exact full-corpus counting.
 
+When more hits exist than `limit`, the response carries `next_cursor`. Send the same body again with `"cursor": "<next_cursor>"` to get the next page; see [Page through every result](#page-through-every-result). Add `"sample": {"n": 500, "seed": 42}` to get a repeatable random sample of matching traces instead of the newest ones.
+
 See [the search grammar reference](reference.md#search-query-grammar) for every operator and edge case.
+
+## Page through every result
+
+`POST /v1/search`, `POST /v1/traces/query`, `POST /v1/threads/query` and `POST /v1/export` all page the same way. Each response that has more results carries an opaque `next_cursor`. Resend the **same request body** with `"cursor"` set to it, and stop when a response has no `next_cursor`.
+
+```bash
+# Page through every tool error, 500 spans at a time
+body='{"q": "status:error AND span_type:tool", "limit": 500, "count": "none"}'
+cursor=""
+while :; do
+  page=$(curl -s http://127.0.0.1:18095/v1/search -H 'content-type: application/json' \
+    -d "$(echo "$body" | jq --arg c "$cursor" 'if $c == "" then . else . + {cursor: $c} end')")
+  echo "$page" | jq -c '.hits[]'
+  cursor=$(echo "$page" | jq -r '.next_cursor // empty')
+  [ -z "$cursor" ] && break
+done
+```
+
+What a cursor guarantees:
+
+- **Every matching row exactly once.** A cursor stores the last returned sort key (search: `start_time_ms` newest first, then `span_id`, then `trace_id`; trace queries: `start_time_ms`, `trace_id`; thread queries: `last_start_ms`, `thread_id`), never a file or row offset. Compaction between two pages changes nothing.
+- **Bound to its query.** The cursor holds a hash of the request without `cursor` and `limit`. Sending it with a different `q`, filter, `return` mode or `sample`, or to a different endpoint, fails with `400`. You may change `limit` between pages.
+- **Same clock on every page.** The cursor also holds the time page 1 was evaluated at, so relative filters such as `start:>now-1h` (and `open` trace rules) cover the same window on every page.
+- **One pass.** Spans that arrive during the pass with a newer start time sort before the cursor and are not returned; use the [change feed](#follow-new-spans-with-the-change-feed) to pick them up. In `"return": "traces"` mode, a trace whose newest match arrives mid-pass moves before the cursor the same way.
+- Pages can be shorter than `limit`; only a missing `next_cursor` means you are done. On later search pages `total_matches` still counts the whole query, except for `"return": "spans"` with `"count": "none"`, where it only covers what is left.
+
+### Repeatable samples
+
+`"sample": {"n": 500, "seed": 42}` on `POST /v1/search` or `POST /v1/export` keeps the `n` matching traces with the lowest `BLAKE3(seed, trace_id)`. The result depends only on the data and the seed: the same traces come back after compaction, after a restart, and on a replica, so two evaluation runs can score exactly the same sample. Search returns one hit per sampled trace (its newest matching span) in sample order, `limit` per page with `next_cursor`. `n` must be between 1 and 100,000.
 
 ## Compute sidecar rollups with `/v1/aggregate`
 
@@ -296,6 +327,26 @@ Kura emits two Server-Sent Event types (plus a `: keepalive` comment every 15 se
 
 Up to 64 concurrent `/v1/tail` subscribers can connect at once (the 65th receives `503 Service Unavailable`).
 
+## Follow new spans with the change feed
+
+`GET /v1/tail` is live but can skip spans and cannot resume after a disconnect. For an importer or a sweeping agent that needs "everything committed since my last run", use the change feed:
+
+```bash
+# First call: start from the beginning
+curl -s "http://127.0.0.1:18095/v1/changes?limit=100"
+# Later calls: pass back next_position as after
+curl -s "http://127.0.0.1:18095/v1/changes?after=p1.1764770000123.01J...&limit=100&q=status:error"
+```
+
+Each response holds `changes` (full spans, each with its `position`), `next_position`, `has_more`, `horizon_ms` and `held_back_traces`. Store `next_position` after you have processed a page; if your importer crashes, restart from the stored value and you get every span exactly once from there on.
+
+- **Order and position.** Spans come in commit order: `(feed_ms, trace_id, span_id)`. `feed_ms` is a stamp the writer gives every span of an ingest request when it arrives: the server clock, or one more than the previous stamp if the clock has not moved on. It is separate from `arrival_time_ms`, which keeps the value the client (or the OTLP decoder) set, because [repeated-span](reference.md#ingest) handling and retention use that. Stamps never go backwards, even after a failover to a writer whose clock is 10 s behind: the new writer continues above the highest stamp in `CURRENT`. Kura stores each span's stamp in the run's `cols` sidecar, and compaction, retention rewrites and GDPR rewrites copy it, so positions stay valid. Spans written before stamps existed use their `arrival_time_ms` (capped at the time their file was written) as their stamp.
+- **Horizon.** Concurrent ingest requests can commit in a different order than they were stamped. Kura only returns spans up to `horizon_ms`, the point below which every span that will ever commit already has; newer spans appear on a later call. When an ingest fails, the horizon moves past it at once. When an ingest ends with an uncertain outcome (the storage response was lost, so its commit may still land), spans that other requests committed while it was in flight can wait for the next ingest.
+- **Whole traces.** Add `settled_for_ms=60000` to return only spans of traces whose newest span was stamped at least 60 s ago. The stamp is the server's ingest time, so a backfill of spans with old timestamps waits too. The feed stops at the first span of a trace that is still active, so `next_position` never moves past it; `held_back_traces` counts the active traces that stopped the page. A trace can still be split across two pages when its spans straddle an active trace, so import by `trace_id` and upsert.
+- **Repeated spans.** The feed shows each span once, like every query. When a span is sent again and the new copy wins (a later `arrival_time_ms`), the new copy appears at its own, later position, so an importer sees the update; a losing copy never appears.
+- **Deletes.** After `POST /v1/admin/delete` returns, the writer never returns deleted spans, including to readers that resume from an older position. A read-only replica keeps serving its previous snapshot until its next poll (`--replica-poll-ms`), so for up to one poll interval it can still return deleted spans, or fail the page once the files are gone.
+- `q` filters with the [search grammar](reference.md#search-query-grammar); URL-encode it (`q=status%3Aerror`). Relative times such as `start:>now-1h` use the server clock at each call. `limit` defaults to `100` (max `1000`).
+
 ## Attach evaluator scores and labels
 
 Evaluators and human reviewers often score traces or threads hours after ingestion. `POST /v1/annotations` writes scores, labels, and comments into immutable `.kannot` objects without rewriting Parquet runs. You can post either one JSON object or an array of up to 1,000 objects.
@@ -369,7 +420,19 @@ curl -s http://127.0.0.1:18095/v1/export \
   > eval_subset.parquet
 ```
 
-Exports enforce safety caps of 2,000 traces, 50,000 spans, and 64 MiB per request. For larger bulk analytics, query the Parquet files directly through DuckDB.
+Exports enforce safety caps of 2,000 traces, 50,000 spans, and 64 MiB per request. To export more, page: send `"cursor": ""` for the first page, then pass back the `X-Kura-Next-Cursor` response header as `cursor` until the header is absent. A paged export ends a page cleanly before the trace that would cross a cap instead of failing, and never splits a trace across pages. The 64 MiB cap is checked against the encoded bytes (escaped JSONL lines, or the final Parquet file), so only a single trace that alone exceeds a cap returns `400`. The cursor stays about 120 bytes even when thousands of traces share one millisecond. Page either `q` or `trace_ids`, not both. `"sample": {"n": ..., "seed": ...}` exports a [repeatable sample](#repeatable-samples) of the matching (or listed) traces.
+
+```bash
+cursor=""; i=0
+while :; do
+  curl -s -D headers.txt http://127.0.0.1:18095/v1/export -H 'content-type: application/json' \
+    -d "{\"q\": \"status:error\", \"limit\": 2000, \"cursor\": \"$cursor\"}" > "errors_$i.jsonl"
+  cursor=$(grep -i '^x-kura-next-cursor:' headers.txt | cut -d' ' -f2 | tr -d '\r')
+  [ -z "$cursor" ] && break; i=$((i+1))
+done
+```
+
+For bulk analytics, query the Parquet files directly through DuckDB.
 
 ## Query live runs directly with DuckDB, PyArrow, or Polars
 

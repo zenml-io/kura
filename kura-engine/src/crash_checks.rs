@@ -14,7 +14,7 @@ use crate::engine::Kura;
 use crate::model::{SearchCountMode, SearchRequest, SearchReturnMode, Span, SpanId, ThreadId, TraceId};
 
 pub(crate) const PREFIX: &str = "crash";
-/// `POST /v1/search` returns at most this many hits (`execute_complex_search`'s cap).
+/// `POST /v1/search` returns at most this many hits (`execute_complex_search_with_max_limit`'s cap in `Kura::search`).
 const SEARCH_HIT_CAP: usize = 500;
 /// Bytes read from the start of each run through the range API (`GET /v1/runs/{id}.krun`).
 const RANGE_PROBE_LEN: u64 = 64;

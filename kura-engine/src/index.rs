@@ -1006,6 +1006,7 @@ mod tests {
             completion: None,
             tool_io_text: tool.map(str::to_string),
             attributes_json: attrs.into(),
+            feed_ms: None,
         }
     }
 

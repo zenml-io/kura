@@ -43,6 +43,7 @@ const LOGGED_FIELDS: &[(&str, &str)] = &[
     ("run_file", "run_id"),
     ("agent", "agent"),
     ("key", "annotation_key"),
+    ("after", "feed_position"),
 ];
 
 fn truncate(s: &str) -> String {
@@ -81,6 +82,10 @@ impl Details {
             Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
             _ => return,
         };
+        // A feed position is logged only once it parses, so arbitrary text never reaches the log.
+        if *key == "feed_position" && !strings.first().is_some_and(|p| crate::changes::decode_position(Some(p)).is_ok()) {
+            return;
+        }
         if *key == "trace_ids" {
             let ids = self.fields.entry("trace_ids").or_insert_with(|| Value::Array(Vec::new()));
             if let Value::Array(ids) = ids {

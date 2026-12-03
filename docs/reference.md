@@ -58,10 +58,10 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 
 | Method & Path | Role | Description |
 | :--- | :---: | :--- |
-| `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. |
+| `POST /v1/search` | read | Complex full-text, metadata, JSON attribute, and annotation search. Body: `{ q, limit?, count?, group_by?, return?, cursor?, sample? }`. `limit` defaults to `50` (max `500`); `count` is `"exact"`, `"bound"`, or `"none"`; `return` is `"spans"` or `"traces"`. Returns `next_cursor` while more hits remain; `sample: { n, seed }` returns a [seeded sample](#paging-cursors-sampling-and-the-change-feed). |
 | `POST /v1/aggregate` | read | Sidecar-only grouped and time-bucketed rollups. Body: `{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`. `grain`: `"spans"` \| `"traces"` \| `"threads"`. `bucket`: `1m..=30d`. Max 4 `group_by` dims, 8 `score_keys`, `limit` `1..=1000` (default `100`). |
-| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`). |
-| `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`). |
+| `POST /v1/traces/query` | read | Sidecar-only trace tree and trajectory pattern queries (`root`, `any_child`, `any_node`, `no_node`, `tool_count`, `min_depth`, `min_handoff_depth`, `sequence`, [`step_pattern`](#step-pattern-reference), `ordering`, `min_repeat_tool_loop`, `stuck_agent`, `score_filter`, `min_total_cost_usd`, `open`, `agent`, `window_start_ms`, `window_end_ms`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more traces remain. |
+| `POST /v1/threads/query` | read | Sidecar-only multi-turn thread pattern queries (`agent`, `window_start_ms`, `window_end_ms`, `min_repeated_prompts`, `ended_after_error`, `min_traces`, `score_filter`, `limit` `1..=500`, `cursor`). Returns `next_cursor` while more threads remain. |
 | `POST /v1/traces/diff` | read | Step-by-step trajectory diff. Body: `{ "trace_a": "...", "trace_b": "...", "align"?: false }`. `"align": true` adds a sequence-aligned [`alignment`](#aligned-trace-diff-reference). |
 | `GET /v1/threads` | read | List recent threads from sidecars. Query params: `limit` (default `50`), `agent`, `status`. |
 | `GET /v1/traces/{trace_id}` | read | Stream NDJSON spans for one trace (ULID or 32-char hex). Add `?detail=true` for all 22 columns. |
@@ -70,6 +70,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `GET /v1/search/count-by-agent` | read | Legacy substring count grouped by agent (`?q=...`). |
 | `GET /v1/search/spans` | read | Legacy substring search with snippets (`?q=...&limit=50`). |
 | `GET /v1/tail` | read | Live Server-Sent Events stream of newly committed spans matching `?q=...`. It emits each ingested batch as it commits, so a re-sent span is emitted again (no [repeated-span](#ingest) dedup). Emits `span` and `gap` events plus 15s keepalives. Max 64 concurrent subscribers. |
+| `GET /v1/changes` | read | Resumable change feed: committed spans after `?after=<position>` in commit order. Query params: `after`, `q` (URL-encoded [search grammar](#search-query-grammar)), `limit` (default `100`, max `1000`), `settled_for_ms`. Returns `{ changes, next_position, has_more, horizon_ms, held_back_traces }`. |
 
 ### Annotations, export, DuckDB, and MCP
 
@@ -78,7 +79,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | `GET /v1/annotations` | read | List effective live annotations (one per target, `key`, and `source`), newest commit first. Optional filters: `trace_id`, `thread_id`, `key`. See [Which annotation wins](querying.md#which-annotation-wins). |
 | `POST /v1/annotations` | admin | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
 | `GET /v1/annotations.parquet` | read | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
-| `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit? }`) as `"jsonl"` (default) or `"parquet"`. Caps: 2,000 traces, 50,000 spans, 64 MiB. |
+| `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit?, cursor?, sample? }`) as `"jsonl"` (default) or `"parquet"`. Caps per page: 2,000 traces, 50,000 spans, 64 MiB. `"cursor": ""` starts a paged export; the next cursor comes back in the `X-Kura-Next-Cursor` header. |
 | `GET /v1/duckdb/view.sql` | read | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. With `source=http` on a server that enforces tokens, the SQL starts with a DuckDB `CREATE OR REPLACE SECRET` that sends `Authorization: Bearer <KURA_READ_TOKEN>`; replace the placeholder with a real token. |
 | `GET /v1/runs` | read | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
 | `GET /v1/runs/{id}.parquet` | read | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
@@ -102,7 +103,7 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 
 | Status | Meaning |
 | :--- | :--- |
-| `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, or field length violation. |
+| `400 Bad Request` | Invalid JSON, bad search syntax, unknown request field, field length violation, malformed cursor or feed position, or a cursor sent with a different query. |
 | `401 Unauthorized` | Missing or unknown bearer token, more than one `Authorization` header, or off loopback with no tokens configured. |
 | `403 Forbidden` | Valid token whose role does not cover the route (for example an `ingest` token on `POST /v1/search`). |
 | `405 Method Not Allowed` | Write or admin mutation sent to a `--read-only` replica, or a method the route does not support (for example `GET /v1/search`). |
@@ -153,6 +154,13 @@ Used by `POST /v1/search`, `POST /v1/aggregate` (`q`), `POST /v1/export` (`q`), 
 Comparison operators `<cmp>`: `>`, `>=`, `<`, `<=`, `=` (omitting `<cmp>` defaults to `=`).
 
 **Effective annotations.** Annotations with the same target (`trace_id`, `span_id`, `thread_id`), `key`, and `source` (`key` and `source` ASCII case-insensitive) replace each other; the one committed last wins. Commit order is `(generation, index)`: the `CURRENT` generation that committed the batch, then the item's index in the batch. Writer clocks (`created_at_ms`) and compaction do not change the winner; only annotations written before commit positions existed fall back to `created_at_ms` (preserving manifest order on ties). Different sources never replace each other: `score.<key>`, `label:<val>`, `label.<key>`, and `score_filter` match if any source matches (search unions matches across applicable span, trace, and thread targets); `POST /v1/aggregate` uses the most recently committed effective annotation carrying the requested field (`score` or `label`) per key and target across sources (span roll-ups count each span once); `GET /v1/annotations` and `kura_annotations` return one row per source. Raw batches are stored as `.kannot` v1 (trace and span targets only) or v2 (with thread targets); compaction and GDPR rewrites write v3, which also stores each annotation's commit position. Upgrade readers/replicas before upgraded writers compact to v3. All three versions stay readable.
+## Paging cursors, sampling, and the change feed
+
+| Feature | Endpoints | Order and position | Notes |
+| :--- | :--- | :--- | :--- |
+| `cursor` / `next_cursor` | `POST /v1/search`, `/v1/traces/query`, `/v1/threads/query`, `/v1/export` (`X-Kura-Next-Cursor` header) | Search spans: `start_time_ms` DESC, `span_id`, `trace_id`. Search traces: newest matching span DESC, `trace_id`. Trace queries: `start_time_ms` DESC, `trace_id`. Thread queries: `last_start_ms` DESC, `thread_id`. Export: like search traces, `trace_ids` order, or sample order. | Opaque (`kc1...`). Holds the last sort key, page 1's clock (for `now-...` filters and `open` rules), and a BLAKE3 hash of the request minus `cursor` and `limit`; a cursor sent with another query or to another endpoint gets `400`. Survives compaction. Missing `next_cursor` = last page. |
+| `sample: { n, seed }` | `POST /v1/search`, `POST /v1/export` | `BLAKE3(seed, trace_id)` ascending | Keeps the `n` lowest-hash matching traces (`1..=100000`). Same traces after compaction and restart. Search returns one hit (newest matching span) per trace. |
+| `GET /v1/changes` | HTTP and MCP `kura_changes` | `(feed_ms, trace_id, span_id)` ascending; position strings look like `p1.<feed_ms>.<trace>.<span>` | The writer stamps every span of an ingest request with `feed_ms = max(now, previous stamp + 1)`, reading the floor from `CURRENT` after failover; `arrival_time_ms` is left as sent. Stamps live in the `cols` sidecar (`KRCL` v3) and survive compaction and rewrites; older runs use `arrival_time_ms` capped at their file's creation time. Rows are served up to `horizon_ms` (`CURRENT.feed_safe_ms`), below which nothing can still commit. `settled_for_ms` holds back traces whose newest span was stamped within that window, without skipping them. Superseded copies and deleted rows never appear (a replica catches up on its next poll). |
 
 ## Step pattern reference
 
@@ -246,13 +254,14 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 10 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
+All 11 tools are served on both `POST /mcp` and `kura --mcp-stdio`. Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate` needs `admin`; stdio needs no token. `kura_get_trace` and `kura_get_thread` cap returned spans at `500` and set `"truncated": true` when more spans exist.
 
 - `kura_stats` (`{}`)
-- `kura_search` (`{ q, limit?, count?, group_by?, return? }`)
+- `kura_search` (`{ q, limit?, count?, group_by?, return?, cursor?, sample? }`)
 - `kura_aggregate` (`{ q?, window_start_ms?, window_end_ms?, grain?, bucket?, group_by?, score_keys?, sort_by?, limit? }`)
-- `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`)
-- `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`)
+- `kura_query_traces` (`TracePatternQuery` including [`step_pattern`](#step-pattern-reference), `limit` default `25`, `cursor?`)
+- `kura_query_threads` (`ThreadPatternQuery`, `limit` default `25`, `cursor?`)
+- `kura_changes` (`{ after?, q?, limit?, settled_for_ms? }`)
 - `kura_get_trace` (`{ trace_id }`)
 - `kura_get_thread` (`{ thread_id }`)
 - `kura_diff_traces` (`{ trace_a, trace_b, align? }`; `align: true` adds [`alignment`](#aligned-trace-diff-reference))
