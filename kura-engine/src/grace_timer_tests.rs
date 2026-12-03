@@ -44,6 +44,7 @@ fn config(read_only: bool) -> Config {
     cfg.auto_compact_wal_runs = 0;
     cfg.read_only = read_only;
     cfg.replica_poll_ms = 600_000;
+    cfg.orphan_gc_grace_secs = 0;
     cfg.retired_deletion_grace_secs = (GRACE_MS / 1_000) as u64;
     cfg
 }
@@ -112,6 +113,8 @@ async fn delayed_compaction_put_past_grace_keeps_full_grace_after_adoption() {
     let store = Arc::new(HoldingStore::default());
     let clock = new_clock();
     let (a, replica, wal_keys) = compaction_put_lands_after_grace(&store, &clock).await;
+    let wal_ids: Vec<String> =
+        replica.pin_manifest().live_runs.iter().map(|r| r.id.clone()).collect();
 
     // A's next ingest gets 412, adopts the delayed compaction generation, and retries.
     ingest_trace(&a, 3).await;
@@ -123,13 +126,32 @@ async fn delayed_compaction_put_past_grace_keeps_full_grace_after_adoption() {
         assert!(exists(&store, key).await, "retired WAL {key} deleted with zero grace");
     }
 
+    // Replica refreshes onto the delayed compaction, then refreshes a SECOND time after another
+    // ingest: Range reads for the retired WAL IDs must stay served across both refreshes.
+    assert!(replica.refresh_replica().await.unwrap());
+    ingest_trace(&a, 4).await;
+    assert!(replica.refresh_replica().await.unwrap());
+    for id in &wal_ids {
+        assert!(replica.run_object_size(id).is_some(), "replica evicted retired Range metadata for {id}");
+        assert!(
+            replica.read_run_range(id, 0, 16).await.unwrap().is_some(),
+            "replica 404ed retired Range read for {id} inside grace window"
+        );
+    }
+
     // One second before grace ends (measured from adoption at t0 + 35s): still protected.
     clock.advance(GRACE_MS - 1_000);
-    ingest_trace(&a, 4).await;
+    ingest_trace(&a, 5).await;
     a.reclaim_retired_now().await;
     a.gc_and_retention().await.unwrap();
     for key in &wal_keys {
         assert!(exists(&store, key).await, "retired WAL {key} deleted before grace elapsed");
+    }
+    for id in &wal_ids {
+        assert!(
+            replica.read_run_range(id, 0, 16).await.unwrap().is_some(),
+            "replica 404ed retired Range read for {id} one second before grace elapsed"
+        );
     }
     assert!(
         a.pin_manifest().retired_runs.iter().any(|e| wal_keys.contains(&e.object_key)),
@@ -209,4 +231,32 @@ async fn gdpr_purge_is_not_delayed_by_grace_floor() {
     assert!(del_y.purged_immediately, "GDPR purge must not wait for deletion grace: {del_y:?}");
     assert!(!exists(&store, &y_key).await, "erased trace Y must be physically purged at once");
     assert!(!exists(&store, &x_key).await, "inherited erased trace X must be purged at once");
+}
+
+#[tokio::test]
+async fn failover_reclaims_inherited_revoked_run_via_gc_without_second_delete() {
+    let store = Arc::new(HoldingStore::default());
+    let clock = new_clock();
+    let a = open(&store, &clock, false).await;
+    ingest_trace(&a, 60).await;
+    let x_key = a.pin_manifest().live_runs[0].object_key.clone();
+
+    // Pin keeps the revoked run on disk past the delete ack.
+    let pin = a.pin_manifest();
+    let del = a.delete_data(&delete_trace(60)).await.unwrap();
+    assert_eq!(del.spans_deleted, 1);
+    assert!(!del.purged_immediately);
+    assert!(exists(&store, &x_key).await);
+    drop(pin);
+    drop(a);
+
+    // After the persisted grace window has already elapsed, Writer B takes over and runs a
+    // normal GC/reclaim sweep (no second delete): the revoked run must be purged immediately.
+    clock.advance(GRACE_MS + 1_000);
+    let b = open(&store, &clock, false).await;
+    b.gc_and_retention().await.unwrap();
+    assert!(
+        !exists(&store, &x_key).await,
+        "failover must not restart grace timer for an already-revoked GDPR run"
+    );
 }
