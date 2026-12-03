@@ -4934,6 +4934,7 @@ mod tests {
             .diff_traces(&TraceDiffRequest {
                 trace_a: TraceId(1001).to_ulid_string(),
                 trace_b: TraceId(1002).to_ulid_string(),
+                align: false,
             })
             .await
             .unwrap();
@@ -5358,6 +5359,7 @@ mod tests {
             .diff_traces(&TraceDiffRequest {
                 trace_a: td1.to_ulid_string(),
                 trace_b: td2.to_ulid_string(),
+                align: false,
             })
             .await
             .unwrap();

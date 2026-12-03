@@ -277,13 +277,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "kura_diff_traces",
-            "description": "Compare two trace trajectories step-by-step, returning the exact first divergence step, tool additions/removals, and token/cost/latency deltas.",
+            "description": "Compare two trace trajectories step-by-step, returning the exact first divergence step, tool additions/removals, and token/cost/latency deltas. Pass align=true for a sequence-aligned diff (first divergence kind such as missing_step, extra_step, different_tool, status_changed, input_changed, plus a compact edit script).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "trace_a": { "type": "string" },
-                    "trace_b": { "type": "string" }
+                    "trace_b": { "type": "string" },
+                    "align": { "type": "boolean", "default": false, "description": "Align the two step lists (longest common subsequence over span_type + tool_name + name) so an inserted or skipped step does not make everything after it look different. Adds `alignment` with first_divergence {index_a, index_b, kind, detail}, aligned_prefix_len, counts, and a run-length edit_script (equal / changed / delete / insert). Recommended when comparing a passing run (trace_a) with a failing run (trace_b)." }
                 },
                 "required": ["trace_a", "trace_b"]
             }

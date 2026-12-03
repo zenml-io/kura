@@ -20,6 +20,7 @@ mod search;
 mod step_pattern;
 pub mod server;
 mod store;
+mod trace_align;
 mod traj_span;
 mod trajectory;
 mod wire;
@@ -31,6 +32,8 @@ mod fuzz_tests;
 mod step_pattern_engine_tests;
 #[cfg(test)]
 mod step_pattern_tests;
+#[cfg(test)]
+mod trace_align_tests;
 
 pub use engine::{
     CompactReport, Config, EngineStats, Kura, LiveRunInfo, LiveRunsResponse, TailItem,
@@ -49,6 +52,7 @@ pub use model::{
 };
 pub use step_pattern::{AbsentRule, GapSpec, MatchedStep, StepElement, StepMatch, StepPattern};
 pub use store::S3Config;
+pub use trace_align::{AlignDivergence, AlignOp, TraceAlignment};
 pub use wire::{
     decode_json_batch, decode_otlp_json, decode_otlp_protobuf, decompress_http_body,
 };

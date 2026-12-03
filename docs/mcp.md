@@ -123,7 +123,7 @@ Read tools on `POST /mcp` work without an admin token. `kura_annotate` requires 
 | `kura_query_threads` | Finds frustrated multi-turn conversations (repeated user prompts, sessions ending after an error) and filters threads by annotation scores or labels. |
 | `kura_get_trace` | Fetches full spans (up to 500 spans, with prompts, completions, tool I/O, and attributes) plus attached annotations for one `trace_id`. |
 | `kura_get_thread` | Rebuilds one multi-turn conversation in turn order (up to 500 spans) plus its annotations. |
-| `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. |
+| `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |
 | `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and admin auth on HTTP `/mcp`). |
 | `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. |
 
@@ -156,7 +156,7 @@ When you ask a coding agent "Why did our checkout agent's error rate spike in th
 
 1. Call `kura_aggregate` with `q: "start:>now-6h"`, `grain: "traces"`, `bucket: "1h"`, `group_by: ["agent", "model"]` to pinpoint when the spike started and which agent or model moved.
 2. Call `kura_query_traces` (for hidden child errors, tool loops, or stuck agents) or `kura_search` (for specific error strings) to grab a failing `trace_id` and a passing baseline `trace_id`.
-3. Call `kura_diff_traces` on the passing and failing trace IDs to locate the exact step where tool calls or statuses diverged.
+3. Call `kura_diff_traces` on the passing and failing trace IDs with `"align": true` to locate the exact step where tool calls or statuses diverged. `alignment.first_divergence` names the step in each run (`index_a`, `index_b`) and what differed, even when one run has extra or missing steps; `alignment.edit_script` summarises the rest.
 4. Call `kura_get_trace` on the failing trace to read the full prompt, completion, and tool output around that step.
 5. Call `kura_annotate` (if writable) to tag the root cause (`label: "tool-timeout"`, `key: "triage"`) so the team can track every affected trace.
 
