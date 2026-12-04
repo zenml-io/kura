@@ -1,0 +1,130 @@
+# cargo-mutants configuration (https://mutants.rs). Run from `kura-engine/` (needs cargo-nextest):
+#
+#   CARGO_BUILD_JOBS=4 cargo mutants -j 4 --no-shuffle
+#
+# Scope: the code where a mistake loses or resurrects data (issue #21). Every
+# mutant in scope must be caught by the tests, or be excluded below with a
+# one-line reason why it makes no observable difference.
+
+# cargo-mutants does not pick `[profile.mutants]` (Cargo.toml) by itself: name it here so every
+# mutant build goes to `target/mutants/` without debug info, and keep `Cargo.lock` fixed.
+profile = "mutants"
+additional_cargo_args = ["--locked"]
+
+# Run the tests with cargo-nextest and its `mutants` profile (`.config/nextest.toml`): one process
+# per test, the first failure ends the run, and a test stuck for 3 minutes is killed and counts as
+# failed. So a mutant that turns a loop into an infinite loop is caught (by `hang_mutants_tests.rs`
+# within 5 s, and by the kill otherwise) instead of hanging the whole run until it times out.
+test_tool = "nextest"
+additional_cargo_test_args = ["--profile", "mutants"]
+
+examine_globs = ["src/catalog.rs", "src/store.rs", "src/local_store.rs", "src/engine.rs"]
+
+examine_re = [
+  # Whole files: the manifest catalog and both object-store backends.
+  '^src/(catalog|store|local_store)\.rs:',
+  # engine.rs: only ingest, compaction, retention, GDPR delete (with its attribute matchers), GC,
+  # the background compaction/GC tasks `Kura::from_parts` starts, and the in-flight upload guard
+  # that keeps GC away from objects still being written.
+  '^src/engine\.rs:\d+:\d+: .*(in |replace )(Kura::)?(from_parts|ingest_with_permit|ingest|read_run_range|add_annotations|delete_data|json_attr_matches|resolve_nested_json|compact_one_batch|compact_annotations|compact_all|run_content_retention|run_gc_and_retention|gc_and_retention|apply_retention|InFlightUploadGuard::register(_many)?|<impl Drop for InFlightUploadGuard>::drop)( |$)',
+]
+
+# Note: cargo-mutants 27.1.0 applies neither `examine_re` nor `exclude_re` to "delete field X
+# from struct expression" mutants (they skip the name filter), so those can never be excused here
+# and must always be caught by a test.
+#
+# Mutants that make no observable difference. Each entry pins the exact `file:line:col`
+# cargo-mutants prints, so an edit that moves the line makes the mutant show up as missed again
+# (the scheduled run fails) and someone re-checks the reason, instead of the regex silently
+# excusing a different mutant.
+exclude_re = [
+  # `revoked_run_ids.len() > 4096` -> `>= 4096`: at exactly 4096 the drain removes 0 ids.
+  '^src/catalog\.rs:449:43: replace > with >= in Catalog::prune_manifest_retired$',
+  # Redundant zero-length guards: a retired entry is tracked with its run only if
+  # `parquet_http_len > 0` (from_initial:369, install_view:516), and pin_run_for_range:608 checks
+  # `> 0` again before offering any tracked run, so turning either of the first two into `>=`
+  # changes nothing. (608 itself is NOT redundant: a run that vanishes from `live_runs` without a
+  # `retired_runs` entry is tracked unchecked, see
+  # `run_vanishing_without_a_retired_entry_is_range_pinnable_only_with_parquet_bytes`.)
+  '^src/catalog\.rs:(369:50|516:54): replace > with >= in Catalog::(from_initial|install_view)$',
+  # install_view:503 pushes the superseded snapshot's weak pointer only if it is still alive.
+  # `> 0` -> `>= 0` also pushes dead ones, but every reader of `active_snapshots` (both reclaim
+  # functions, the next install_view) first drops dead entries, and the one same-call reader (the
+  # replica prune) runs from refresh_from_s3_diff, which still holds `prev`, so it is never dead.
+  '^src/catalog\.rs:503:32: replace > with >= in Catalog::install_view$',
+  # install_view:541 `!fresh_keys.is_empty() || !fresh_runs.is_empty()` (3 mutants): `fresh_runs`
+  # only holds runs whose key is in `fresh_keys`, and every retired annotation key is also persisted
+  # in `CURRENT.retired_runs` and tracked by the merge just above, so the mutants differ only by
+  # pushing an empty batch (never read: no keys, no runs) or skipping an already-tracked key.
+  '^src/catalog\.rs:541:(12|35|38): (replace \|\| with &&|delete !) in Catalog::install_view$',
+  # reclaim_revoked_immediately:1802 and reclaim_drained_retired:1866
+  # `retain(|b| !b.keys.is_empty() || !b.runs.is_empty())`, deleting the second `!`: a batch's runs
+  # are always a subset of its keys, so the mutant only differs by keeping fully empty batches,
+  # which no reader can see (no keys to protect, no runs to pin).
+  '^src/catalog\.rs:1802:64: delete ! in Catalog::reclaim_revoked_immediately$',
+  '^src/catalog\.rs:1866:64: delete ! in Catalog::reclaim_drained_retired$',
+  # finish_feed:1253, the `raised` test (`feed_safe_ms >= target`) -> `<`: reconcile_current uses
+  # it only to choose between two pairs of outcomes, and finish_feed treats each pair the same.
+  # Committed and SameOwnerAdvanced both adopt the newer CURRENT and go back to the loop top, whose
+  # own `>= target` check decides whether to stop; CommittedThenFenced and FencedOut both return.
+  '^src/catalog\.rs:1253:82: replace >= with < in Catalog::finish_feed$',
+  # fencing_cas:810, `expected_gen != generation` after a same-owner advance -> `==`: an advance
+  # always moves the generation past `expected_gen` (every CAS adds one), so the original returns
+  # Ok(None) here. The mutant goes on to the next loop pass instead, whose first check is the same
+  # comparison and returns the same Ok(None). Only the first pass can get here (on the second the
+  # generation already differs at the top), so that next pass always exists.
+  '^src/catalog\.rs:810:55: replace != with == in Catalog::fencing_cas$',
+  # from_parts:649 and :653 (background compaction) and :707 (background GC), `stop || fenced`
+  # -> `stop && fenced`: a writer fenced out by a takeover keeps waking every 5 s (10 min for GC)
+  # instead of ending its task. Each pass fails at its first CURRENT CAS and deletes nothing
+  # (fenced writers never delete, see the `fenced_writer_*` tests); its uploads are orphans the new
+  # owner's GC removes. Shutdown ends both tasks through `wait_shutdown` before these checks.
+  '^src/engine\.rs:(649:59|653:63|707:55): replace \|\| with && in Kura::from_parts$',
+  # delete_data:1724, which runs get their Bloom frame loaded: `attr || tid.is_none_or(..)` ->
+  # `attr && tid.is_none_or(..)` matters only for a delete with both an attribute and a trace id,
+  # and then only skips frames of runs whose trace-id bounds already rule the trace out, which
+  # every later check also refuses through those bounds. Same deletes, same report.
+  '^src/engine\.rs:1724:124: replace \|\| with && in Kura::delete_data$',
+  # ingest_with_permit:1044 `tail_tx.receiver_count() > 0` -> `>= 0`: also sends the live-tail
+  # notification when nobody listens; `broadcast::Sender::send` then just returns an ignored Err.
+  '^src/engine\.rs:1044:57: replace > with >= in Kura::ingest_with_permit$',
+  # ingest_with_permit:1050 `auto_wal_runs > 0` -> `>= 0`: with auto-compaction off there is no
+  # background compaction task, so the extra `compact_notify.notify_one()` wakes nobody.
+  '^src/engine\.rs:1050:46: replace > with >= in Kura::ingest_with_permit$',
+  # run_content_retention:2675 `keep_annotated && !annotated_threads.is_empty()` -> `||`: the set is
+  # only filled when `keep_annotated` is true, and an empty set protects nothing either way.
+  '^src/engine\.rs:2675:35: replace && with \|\| in run_content_retention$',
+  # run_content_retention:2687 `ord < n_rows` -> `<=`: a superseded mask only holds row ordinals of
+  # this run, which are always below its row count.
+  '^src/engine\.rs:2687:62: replace < with <= in run_content_retention$',
+  # run_content_retention:2720 and :2725, the mixed-run branches for "every span kept" and "no span
+  # kept": unreachable, because a run only takes the mixed path when its routes show some but not
+  # all visible rows protected, and the per-span keep test repeats that same trace/thread test.
+  '^src/engine\.rs:2720:28: replace \+= with (-=|\*=) in run_content_retention$',
+  '^src/engine\.rs:2725:30: replace \+= with (-=|\*=) in run_content_retention$',
+  # local_store.rs: Debug/Display text for `LocalCasStore` is never compared by anything.
+  '^src/local_store\.rs:(87|96):9: replace <impl fmt::(Debug|Display) for LocalCasStore>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
+  # local_store.rs:172 `sync_dir` fsyncs the directory after a link or rename. Without it a power
+  # loss right after an acknowledged write can lose the new directory entry (a real durability
+  # gap), but only a power loss shows it: a crashed process, which tests can stage, keeps the
+  # entry. It already ignores its own errors, so `Ok(())` is otherwise identical.
+  '^src/local_store\.rs:172:9: replace LocalCasStore::sync_dir -> std::io::Result<\(\)> with Ok\(\(\)\)$',
+  # local_store.rs:182 resolve_path rejects empty, ".", ".." and "/" path parts. object_store's
+  # `Path` never yields such parts (`Path::parse` refuses empty, "." and ".." segments, every other
+  # constructor percent-encodes them, and parts never contain "/"), so these three `||` -> `&&` are
+  # unreachable; `listing_hides_lock_and_temp_files_and_paths_stay_inside_the_data_dir` checks that
+  # a `..` path still lands inside the data dir. (The fourth, for "\", IS reachable through
+  # `Path::parse`: `backslash_in_a_path_part_is_refused`.)
+  '^src/local_store\.rs:182:(29|41|54): replace \|\| with && in LocalCasStore::resolve_path$',
+  # local_store.rs:203 and :462, read-buffer size `64 * 1024` -> `64 + 1024`: a 1088-byte buffer
+  # hashes the same bytes to the same ETag, only in more reads.
+  '^src/local_store\.rs:203:32: replace \* with \+ in LocalCasStore::compute_file_etag$',
+  '^src/local_store\.rs:462:36: replace \* with \+ in <impl ObjectStore for LocalCasStore>::get_opts$',
+  # local_store.rs:299 and :325 are `#[cfg(test)]` crash-injection hooks for crash_tests.rs, not
+  # product code: arming matches the next PUT to the armed path (299), and a mid-write crash
+  # leaves half the payload (325). The mutants arm the next PUT to any path, or leave `len % 2`
+  # bytes: a different crash, after which recovery must be just as correct, which is all the crash
+  # suite asserts, so it still passes.
+  '^src/local_store\.rs:299:36: replace match guard &loc == location with true in <impl ObjectStore for LocalCasStore>::put_opts$',
+  '^src/local_store\.rs:325:58: replace / with % in <impl ObjectStore for LocalCasStore>::put_opts$',
+]

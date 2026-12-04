@@ -8,6 +8,8 @@ Instructions for coding agents working in `zenml-io/kura`.
 - **Never push to remote unless explicitly authorized:** Local commits are fine at verified pause points, but do not run `git push` without explicit user permission.
 - **Keep `experiments.tsv` local:** The append-only decision log is gitignored on purpose. Do not commit it.
 - **Verify manifest/fencing changes formally:** Whenever modifying `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` on `CURRENT` CAS, fencing, retirement, or orphan GC paths, follow `.agents/skills/verify-kura-manifest-protocol/SKILL.md` and run `everystate -workers 4 -deadlock -config formal/KuraManifestProtocol.cfg formal/KuraManifestProtocol.tla` (pinned to `everystate 0.4.2`) plus the `.annotations`, `.spans` and `.core` configs (CI runs these four with `-workers 2`; keep each at or under 4.5 GB peak RSS) and the local-only `.deep` / `.annotations_deep` configs. Then record the new covered-files digest (`uv run scripts/check_manifest_sync.py --print-digest`) and the verified commit in both `SKILL.md` and the `.tla` header; CI's drift guard (`uv run scripts/check_manifest_sync.py`) fails any PR or merge that changes those four files without doing so.
+- **Never delete or weaken a test or an invariant to make a check pass:** This extends the TLA+ rule in the verify skill to every check: Rust and Python tests, fuzz/DST/crash assertions, TLA+ invariants, and the `cargo mutants` gate. Do not delete, `#[ignore]`, skip, loosen an assertion in, or shrink the budget of an existing test, and do not add an `exclude_re` entry for a mutant a test could catch. When a check fails, fix the code, or show the check itself is wrong and say so explicitly in the commit message.
+- **Keep the mutation-testing gate green:** `.github/workflows/mutants.yml` runs `cargo mutants` weekly over `catalog.rs`, `store.rs`, `local_store.rs` and the ingest/compaction/retention/delete/GC functions of `engine.rs` (scope, test runner and exclusions in `kura-engine/.cargo/mutants.toml`; it runs the tests with cargo-nextest, settings in `kura-engine/.config/nextest.toml`). When you change those files, run it (command below) and triage every missed mutant: add a fast deterministic test that fails with it (in `catalog_mutants_tests.rs`, `engine_mutants_tests.rs`, `compaction_mutants_tests.rs`, `retention_mutants_tests.rs`, `store_mutants_tests.rs`, `hang_mutants_tests.rs` (a loop that must end, checked with a time limit on its own thread) or a new module, never in a baselined file; `mutants_hook_store.rs` moves `CURRENT`, fails deletes or reads, injects `409`s, or counts PUTs and reads at an exact point), or, only if it changes nothing observable, add an `exclude_re` entry pinned to its exact `file:line:col` with a one-line reason. A mutant that only hangs is not a reason to exclude it: add a termination test instead.
 - **Keep hand-written source files at or under 1000 lines:** CI runs `uv run scripts/check_file_length.py` over every non-ignored `.rs` and `.py` file (tracked or untracked). A new file over 1000 lines fails. Files that were already over when the rule landed are listed in `BASELINE` inside that script with their line count at the time: they may shrink but not grow, so add new code in a new module rather than appending to them. Never add a `BASELINE` entry or raise a number (renaming a baselined file does not carry over its allowance); when a split brings a file to 1000 lines or fewer, delete its entry.
 - **Verify every change before claiming done:** After modifying Rust code, run `cargo test --locked` and rebuild the release binary (keep `Cargo.lock` synced whenever `Cargo.toml` changes). After modifying Python harness code, run `uv run pytest`. Never report unverified benchmark numbers.
 
@@ -79,6 +81,17 @@ cd kura-engine && CARGO_BUILD_JOBS=6 cargo test --locked crash_
 # Put minimised crash inputs in kura-engine/fuzz/regressions/<target>/ so `cargo test` replays them.
 cd kura-engine && mkdir -p fuzz/corpus/query_requests && CARGO_BUILD_JOBS=2 cargo +nightly fuzz run query_requests \
   fuzz/corpus/query_requests fuzz/seeds/query_requests -- -dict=fuzz/dict/json.dict -max_total_time=300 -rss_limit_mb=2048 -timeout=30
+
+# Mutation testing (scope, test runner and excused mutants: kura-engine/.cargo/mutants.toml; needs
+# `cargo install cargo-mutants --version 27.1.0 --locked` and `cargo install cargo-nextest --version 0.9.152 --locked`).
+# 806 mutants in scope, 33 excused, 773 tested (660 caught, 113 unviable); about 50 minutes locally with -j 4
+# (caught mutants stop at their first failing test). Must report 0 missed and 0 timeouts (exit code 0).
+# Results in kura-engine/mutants.out/ (missed.txt, timeout.txt, per-mutant logs). CI runs the same
+# config weekly as `cargo mutants --in-place --no-shuffle --shard k/8`.
+cd kura-engine && CARGO_BUILD_JOBS=4 cargo mutants -j 4 --no-shuffle
+# After adding tests, re-test only the mutants the previous run did not catch (`-F` does NOT narrow
+# a run that reads this config; for a hand-picked set, copy the config and pass it with `--config`):
+cd kura-engine && CARGO_BUILD_JOBS=4 cargo mutants -j 4 --iterate
 
 # Python harness tests (run serially; never pass -n auto or -n > 4)
 uv run pytest tests/ -v

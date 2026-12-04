@@ -69,3 +69,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Used only by `cargo mutants` (`.cargo/mutants.toml`): the test profile without debug info, so
+# each of the hundreds of mutant rebuilds links faster.
+[profile.mutants]
+inherits = "test"
+debug = "none"

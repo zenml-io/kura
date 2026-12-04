@@ -164,6 +164,25 @@ Every mutation was applied to a scratch copy (model) or the working tree (Rust),
 
 ---
 
+## Systematic Mutation Testing (`cargo mutants`, issue #21)
+
+The two mutation proofs above were done by hand. [`cargo-mutants`](https://mutants.rs) does the same thing systematically for the Rust tests: it makes one small deliberate bug at a time (flip `>=` to `>`, replace a function body with `Ok(Default::default())`, delete a `!`), rebuilds, and runs the tests. A bug that no test notices is a place where the tests assert nothing.
+
+**Scope** (`kura-engine/.cargo/mutants.toml`): every function in `catalog.rs`, `store.rs` and `local_store.rs`, plus the ingest, compaction, retention, GDPR delete and GC functions of `engine.rs` (including `json_attr_matches` / `resolve_nested_json`, the attribute matchers of a GDPR delete), the background compaction and GC tasks `Kura::from_parts` starts, and the in-flight upload guard that keeps GC away from objects still being written. That is 806 mutants; 33 are excluded with a reason (below) and the other 773 are tested.
+
+**How hangs are caught.** Some mutants turn a loop into one that never ends (`while recent_ops.len() < 256 { pop_front() }` on an empty queue, or a compaction drain that always reports more work). Under plain `cargo test` one such loop hangs the whole test process, so cargo-mutants can only report a timeout, and an earlier version of this gate excluded those 11 mutants. Now the gate runs the tests with cargo-nextest (`kura-engine/.config/nextest.toml`): each test runs in its own process, the first failing test ends the run and kills the rest, and a test still running after 3 minutes is killed and counted as failed. `hang_mutants_tests.rs` runs each of those loops on its own thread with a 5-second limit, so each of the 11 mutants now fails a test within seconds and is reported as caught.
+
+**Triage.** The suite before issue #21 missed 227 mutants and hung on 11; rebasing onto the 409-retry (#22), embedded SQL (#14) and external Bloom frame (#17) work added 58 more in scope. Every one now has a test or a recorded reason:
+
+- 88 tests in six modules plus a helper (`catalog_mutants_tests.rs`, `engine_mutants_tests.rs`, `compaction_mutants_tests.rs`, `retention_mutants_tests.rs`, `store_mutants_tests.rs`, `hang_mutants_tests.rs`, and the `mutants_hook_store.rs` store that moves `CURRENT`, fails deletes or reads, answers `409`, or counts PUTs and reads at an exact point). Examples of rules nothing checked before: the `recent_ops` (256) and `recent_receipts` (1000) windows keep exactly the newest entries; a retired object survives until its last HTTP Range pin drops; `CURRENT.retired_runs` drops an entry at exactly `deletion_grace`; a fenced-out writer's GDPR purge, reclaim sweep, delete and retention delete nothing; GC re-checks a candidate that went live during its fencing CAS; `put_if_absent` never overwrites, even when the `--data-dir` existence check misses an entry; a delete that matches nothing never reads annotation objects; a trace delete reads a run its Bloom frame rules out for that frame only; `409` retries wait 20, 40 and 80 ms plus jitter; which runs compaction merges, at every boundary of its batching rules.
+- 33 mutants excluded with a one-line reason each, pinned to their exact `file:line:col`. They fall into three groups: a guard that another check already enforces (for example two of the three zero-length checks on retired runs), code that cannot be reached (`object_store` never hands `LocalCasStore` an empty, `.` or `..` path part; two retention branches the routes check rules out), and behaviour no test can observe (`Debug` text, a directory `fsync` that only matters after a power loss, test-only crash plumbing, and a fenced-out writer's background tasks waking up to fail instead of stopping).
+
+**No product bug turned up**: every missed mutant was a missing check in the tests, not wrong code. With the new tests, all 773 tested mutants are accounted for: 660 caught, 113 unviable (they do not compile), 0 missed, 0 timeouts.
+
+**Keeping it running.** [`.github/workflows/mutants.yml`](../.github/workflows/mutants.yml) runs the same config weekly (and on demand), split over 8 runners, and fails on any missed mutant or timeout, uploading `mutants.out/` for triage. Because exclusions are pinned to line numbers, an edit that moves an excluded line makes that mutant show up as missed again; re-check its reason and update the number. AGENTS.md forbids deleting or weakening a test, or excluding a mutant a test could catch, to make this pass.
+
+---
+
 ## Crash After Every Storage Write
 
 Kura promises that a write it acknowledged is never lost and a delete it acknowledged stays deleted, even if the process is killed at any moment. The crash suite checks that promise at every single storage write, not at the moments a random seed happens to reach.

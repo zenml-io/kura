@@ -48,6 +48,9 @@ pub(crate) struct MockS3 {
     behavior: Mutex<PutBehavior>,
     put_statuses: Mutex<BTreeMap<u16, u32>>,
     deny_delete: AtomicBool,
+    /// When set, every object GET (not a listing) is answered with this status.
+    get_status: Mutex<Option<u16>>,
+    object_gets: AtomicU64,
     pub(crate) addr: SocketAddr,
 }
 
@@ -62,6 +65,8 @@ impl MockS3 {
             behavior: Mutex::new(behavior),
             put_statuses: Mutex::new(BTreeMap::new()),
             deny_delete: AtomicBool::new(false),
+            get_status: Mutex::new(None),
+            object_gets: AtomicU64::new(0),
             addr: listener.local_addr().unwrap(),
         });
         let app = axum::Router::new().fallback(handle).with_state(mock.clone());
@@ -76,6 +81,16 @@ impl MockS3 {
     /// Answer every DELETE with `403 AccessDenied` (a key without `s3:DeleteObject`).
     pub(crate) fn deny_deletes(&self) {
         self.deny_delete.store(true, Ordering::SeqCst);
+    }
+
+    /// Answer every later object GET with `code` (e.g. `503 SlowDown`, which the client retries).
+    pub(crate) fn fail_gets(&self, code: u16) {
+        *self.get_status.lock().unwrap() = Some(code);
+    }
+
+    /// Object GET requests received so far (each retry is one more).
+    pub(crate) fn object_gets(&self) -> u64 {
+        self.object_gets.load(Ordering::SeqCst)
     }
 
     /// How many conditional PUTs got each HTTP status so far.
@@ -206,7 +221,13 @@ async fn handle(State(mock): State<Arc<MockS3>>, method: Method, uri: Uri, heade
             let prefix = query_param(uri.query().unwrap_or(""), "prefix").unwrap_or_default();
             mock.list(&prefix)
         }
-        Method::GET => mock.get(&key, false),
+        Method::GET => {
+            mock.object_gets.fetch_add(1, Ordering::SeqCst);
+            match *mock.get_status.lock().unwrap() {
+                Some(code) => error_response(code, "SlowDown"),
+                None => mock.get(&key, false),
+            }
+        }
         Method::HEAD => mock.get(&key, true),
         Method::PUT => mock.put(key, &headers, body).await,
         Method::DELETE if mock.deny_delete.load(Ordering::SeqCst) => error_response(403, "AccessDenied"),
