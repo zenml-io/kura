@@ -54,6 +54,9 @@ pub struct CheckStoreArgs {
     pub s3_access_key: String,
     #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword", hide_env_values = true)]
     pub s3_secret_key: String,
+    /// Optional temporary AWS STS / SSO session token (`x-amz-security-token`).
+    #[arg(long, env = "KURA_S3_SESSION_TOKEN", hide_env_values = true)]
+    pub s3_session_token: Option<String>,
     #[arg(long, env = "KURA_S3_PREFIX", default_value = "kura")]
     pub s3_prefix: String,
     /// Retries object_store makes on its own (5xx, timeouts, and 409 on `If-Match`) before Kura's
@@ -193,6 +196,7 @@ async fn run_unredacted(args: &CheckStoreArgs) -> Result<CheckReport> {
             region: args.s3_region.clone(),
             access_key: args.s3_access_key.clone(),
             secret_key: args.s3_secret_key.clone(),
+            session_token: args.s3_session_token.clone(),
             prefix: args.s3_prefix.clone(),
             allow_http: true,
             max_retries: args.s3_max_retries,

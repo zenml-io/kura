@@ -29,6 +29,8 @@ pub struct S3Config {
     pub region: String,
     pub access_key: String,
     pub secret_key: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
     pub prefix: String,
     pub allow_http: bool,
     pub max_retries: usize,
@@ -42,6 +44,7 @@ impl Default for S3Config {
             region: "us-east-1".into(),
             access_key: "kuraadmin".into(),
             secret_key: "kurabenchpassword".into(),
+            session_token: None,
             prefix: "kura".into(),
             allow_http: true,
             max_retries: 2,
@@ -121,7 +124,7 @@ impl RunIo {
         let client_opts = ClientOptions::new()
             .with_allow_http(cfg.allow_http)
             .with_timeout(Duration::from_secs(60));
-        let s3 = AmazonS3Builder::new()
+        let mut builder = AmazonS3Builder::new()
             .with_endpoint(&cfg.endpoint)
             .with_bucket_name(&cfg.bucket)
             .with_region(&cfg.region)
@@ -131,7 +134,11 @@ impl RunIo {
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(retry)
-            .with_client_options(client_opts)
+            .with_client_options(client_opts);
+        if let Some(tok) = cfg.session_token.as_deref().filter(|s| !s.is_empty()) {
+            builder = builder.with_token(tok);
+        }
+        let s3 = builder
             .build()
             .map_err(|e| KuraError::StorageUnavailable(format!("s3 builder: {e}")))?;
 

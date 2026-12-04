@@ -26,6 +26,9 @@ struct Cli {
     s3_access_key: String,
     #[arg(long, env = "KURA_S3_SECRET_KEY", default_value = "kurabenchpassword", hide_env_values = true)]
     s3_secret_key: String,
+    /// Optional temporary AWS STS / SSO session token (`x-amz-security-token`).
+    #[arg(long, env = "KURA_S3_SESSION_TOKEN", hide_env_values = true)]
+    s3_session_token: Option<String>,
     #[arg(long, env = "KURA_S3_PREFIX", default_value = "kura")]
     s3_prefix: String,
     /// Optional local single-process data directory (no S3 or Docker required).
@@ -197,6 +200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             region: cli.s3_region,
             access_key: cli.s3_access_key,
             secret_key: cli.s3_secret_key,
+            session_token: cli.s3_session_token,
             prefix: cli.s3_prefix,
             allow_http: true,
             max_retries: cli.s3_max_retries,
@@ -285,9 +289,14 @@ mod tests {
     #[test]
     fn token_flags_hide_env_values_in_help() {
         let cmd = Cli::command();
-        for id in ["admin_token", "read_token", "ingest_token", "annotate_token", "rules_token", "s3_secret_key"] {
+        for id in ["admin_token", "read_token", "ingest_token", "annotate_token", "rules_token", "s3_secret_key", "s3_session_token"] {
             let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
             assert!(arg.is_hide_env_values_set(), "--{id} must set hide_env_values");
+        }
+        let check_cmd = cmd.find_subcommand("check-store").unwrap();
+        for id in ["s3_secret_key", "s3_session_token"] {
+            let arg = check_cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
+            assert!(arg.is_hide_env_values_set(), "check-store --{id} must set hide_env_values");
         }
         for (id, env) in [("annotate_token", "KURA_ANNOTATE_TOKEN"), ("rules_token", "KURA_RULES_TOKEN")] {
             let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();

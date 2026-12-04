@@ -52,6 +52,7 @@ fn args(concurrency: u16, rounds: u16) -> CheckStoreArgs {
         s3_region: "us-east-1".into(),
         s3_access_key: "k".into(),
         s3_secret_key: "s".into(),
+        s3_session_token: None,
         s3_prefix: "kura".into(),
         s3_max_retries: 0,
         data_dir: None,
