@@ -22,9 +22,11 @@ use crate::metrics::Metrics;
 use crate::s3_mock::{MockS3, PutBehavior, BUCKET};
 use crate::store::RunIo;
 
-const CHECKS: [&str; 5] = ["create-only", "cas-race", "read-after-write", "list-after-write", "cleanup"];
-/// The four store behaviours, without the `cleanup` row.
-const STORE_CHECKS: &[&str] = CHECKS.split_at(4).0;
+const CHECKS: [&str; 6] = ["create-only", "cas-race", "create-race", "read-after-write", "list-after-write", "cleanup"];
+/// The five store behaviours, without the `cleanup` row.
+const STORE_CHECKS: &[&str] = CHECKS.split_at(5).0;
+/// Probe keys besides the one `create-race` key per round.
+const FIXED_KEYS: usize = 6;
 
 fn passed(report: &CheckReport, id: &str) -> bool {
     report.checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no check {id}")).passed
@@ -34,8 +36,13 @@ fn assert_all_pass(report: &CheckReport) {
     assert!(report.passed(), "{}", report.render_table());
     assert_eq!(report.checks.iter().map(|c| c.id).collect::<Vec<_>>(), CHECKS);
     assert!(report.cleanup.ok(), "{:?}", report.cleanup);
-    assert_eq!(report.cleanup.removed, 6, "exactly the probe keys: {:?}", report.cleanup);
+    assert_eq!(report.cleanup.removed, FIXED_KEYS + report.create_race.rounds, "exactly the probe keys: {:?}", report.cleanup);
     assert!(report.race.winners_per_round.iter().all(|w| *w == 1));
+    let cr = &report.create_race;
+    assert!(cr.winners_per_round.len() == cr.rounds && cr.winners_per_round.iter().all(|w| *w == 1), "{cr:?}");
+    assert_eq!(cr.recreate_refused as usize, cr.rounds, "{cr:?}");
+    assert_eq!(cr.precondition_failed + cr.conflict_exhausted, ((cr.concurrency - 1) * cr.rounds) as u32, "every loser accounted for: {cr:?}");
+    assert!(cr.errors.is_empty(), "{cr:?}");
 }
 
 fn args(concurrency: u16, rounds: u16) -> CheckStoreArgs {
@@ -97,6 +104,7 @@ async fn compliant_http_s3_passes_and_cleans_up() {
     let report = run(&CheckStoreArgs { s3_endpoint: format!("http://{}", mock.addr), ..args(16, 5) }).await.unwrap();
     assert_all_pass(&report);
     assert_eq!(report.race.precondition_failed, 5 * 15);
+    assert_eq!((report.create_race.precondition_failed, report.create_race.conflict_409), (5 * 15, 0));
     assert!(mock.keys().is_empty(), "probe objects left: {:?}", mock.keys());
 }
 
@@ -109,6 +117,8 @@ async fn http_s3_that_answers_409_to_racing_losers_passes_and_reports_the_409s()
     assert_all_pass(&report);
     assert!(report.race.conflict_409 > 0, "{:?}", report.race);
     assert!(report.checks[1].detail.contains("x 409 retried"), "{}", report.checks[1].detail);
+    assert!(report.create_race.conflict_409 > 0, "{:?}", report.create_race);
+    assert!(report.checks[2].detail.contains("x 409 retried"), "{}", report.checks[2].detail);
     assert!(mock.keys().is_empty());
 }
 
@@ -129,7 +139,28 @@ async fn store_that_ignores_if_none_match_fails_create_only() {
     let report = check(Flawed::new(Flaw::IgnoresCreateOnly)).await;
     assert!(!passed(&report, "create-only"), "{}", report.render_table());
     assert!(report.checks[0].detail.contains("If-None-Match"));
+    assert!(!passed(&report, "create-race"), "{}", report.render_table());
+    assert!(report.checks[2].detail.contains("split brain"), "{}", report.checks[2].detail);
+    assert!(report.create_race.winners_per_round.iter().all(|w| *w == 8), "{:?}", report.create_race);
+    assert!(passed(&report, "cas-race") && passed(&report, "list-after-write"), "{}", report.render_table());
+    assert!(passed(&report, "cleanup"), "{}", report.render_table());
     assert!(!report.passed());
+}
+
+#[tokio::test]
+async fn store_that_ignores_if_none_match_but_409s_concurrent_writers_fails_the_create_race() {
+    // Racing creators get 409 until they give up (the winner holds the key longer than Kura's
+    // whole 409 backoff), so each round has exactly one winner; only the quiet re-create after
+    // the round shows that the store never evaluates `If-None-Match: *`.
+    let mock = MockS3::start(PutBehavior::IgnoreIfNoneMatchConflictWhileBusy { hold_ms: 500 }).await;
+    let report = run_with_io(&mock.run_io(0), "mock".into(), "_kura_check_store/N", 4, 1).await;
+    let cr = &report.create_race;
+    assert_eq!((cr.winners_per_round.as_slice(), cr.conflict_exhausted), ([1].as_slice(), 3), "{}", report.render_table());
+    assert!(!passed(&report, "create-race"), "{}", report.render_table());
+    assert!(report.checks[2].detail.contains("quiet re-create of the existing key was STORED"), "{}", report.checks[2].detail);
+    assert_eq!(cr.recreate_refused, 0);
+    assert!(passed(&report, "cas-race") && passed(&report, "cleanup"), "{}", report.render_table());
+    assert!(mock.keys().is_empty(), "probe objects left: {:?}", mock.keys());
 }
 
 #[tokio::test]
@@ -181,7 +212,8 @@ async fn bucket_that_denies_delete_fails_cleanup_and_the_whole_run() {
         assert!(passed(&report, id), "{id}: {}", report.render_table());
     }
     assert!(!passed(&report, "cleanup") && !report.passed(), "{}", report.render_table());
-    assert_eq!((report.cleanup.removed, report.cleanup.errors.len(), report.cleanup.leftover.len()), (0, 6, 6), "{:?}", report.cleanup);
+    let keys = FIXED_KEYS + 1; // one create-race round
+    assert_eq!((report.cleanup.removed, report.cleanup.errors.len(), report.cleanup.leftover.len()), (0, keys, keys), "{:?}", report.cleanup);
     let table = report.render_table();
     assert!(table.contains("s3:DeleteObject") && table.contains("result: FAIL"), "{table}");
 }

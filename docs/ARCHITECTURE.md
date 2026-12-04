@@ -173,7 +173,7 @@ The TLA+ model has the new answer too: `WalPutConflict`, `RwPutConflict`, `ZmPut
 
 **What we accept.** A locked bucket fails each write instead of waiting for it to unlock; the client retries. On `If-None-Match: *` that takes 4 requests and under 0.3 s of sleep; on `If-Match` it takes `4 * (1 + max_retries)` requests, 0.94 to 1.48 s of sleep at the default `max_retries` 2 (roughly 1.5 to 2.7 s in total). Telling `409` from `412` on `If-None-Match` depends on object_store's error types and text, which is pinned by a test against a real HTTP server, so an object_store upgrade that changes it fails CI instead of silently reverting to the old behaviour.
 
-**Checking a store before deploying.** `kura check-store` (`check_store.rs`) runs the same `RunIo` methods against a real bucket: create-only, a many-writer `If-Match` race followed by a stale-ETag PUT that must get `412`, read-after-write, list-after-write, and a cleanup that deletes exactly its own probe keys and fails without `DeleteObject`. See [operations.md](operations.md#verify-your-object-store-kura-check-store).
+**Checking a store before deploying.** `kura check-store` (`check_store.rs`) runs the same `RunIo` methods against a real bucket: create-only, a many-writer `If-Match` race followed by a stale-ETag PUT that must get `412`, a many-writer `If-None-Match: *` create race followed by a quiet re-create that must get `412`, read-after-write, list-after-write, and a cleanup that deletes exactly its own probe keys and fails without `DeleteObject`. See [operations.md](operations.md#verify-your-object-store-kura-check-store).
 
 ## Decision: Bloom filters live in each run's `routes` extent, not in `CURRENT` (issue #17)
 

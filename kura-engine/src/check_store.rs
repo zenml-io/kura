@@ -1,7 +1,7 @@
-//! `kura check-store`: probe an object store for the four behaviours Kura's `CURRENT` protocol
+//! `kura check-store`: probe an object store for the five behaviours Kura's `CURRENT` protocol
 //! depends on, before anyone deploys on it. Every probe object lives under
 //! `<prefix>/_kura_check_store/<ulid>/`; afterwards exactly the keys the checks wrote are
-//! deleted, pass or fail, and a fifth row (`cleanup`) fails if any of them could not be deleted.
+//! deleted, pass or fail, and a sixth row (`cleanup`) fails if any of them could not be deleted.
 //!
 //! 1. `create-only`: `If-None-Match: *` refuses to overwrite (a second writer cannot re-create
 //!    `CURRENT` or overwrite an immutable run).
@@ -10,10 +10,14 @@
 //!    each round, with no writer in flight, one more PUT names the pre-round (now stale) ETag and
 //!    must get `412` and change nothing: a store that ignores `If-Match` but answers concurrent
 //!    writers with `409` would otherwise pass the race.
-//! 3. `read-after-write`: a GET straight after a create and after a conditional update returns the
+//! 3. `create-race`: N concurrent `If-None-Match: *` PUTs of one fresh key per round; exactly one
+//!    may be stored, the stored bytes must be the winner's, and a further create with no writer in
+//!    flight must get `412` and change nothing (two Kura writers bootstrapping `CURRENT` at once,
+//!    or a store that ignores `If-None-Match` but answers concurrent writers with `409`).
+//! 4. `read-after-write`: a GET straight after a create and after a conditional update returns the
 //!    new bytes and ETag (Kura's reconcile step reads `CURRENT` right after a failed CAS).
-//! 4. `list-after-write`: a LIST straight after a create shows the new key (orphan GC lists).
-//! 5. `cleanup`: every probe key was deleted and a HEAD and a LIST confirm it. Kura deletes
+//! 5. `list-after-write`: a LIST straight after a create shows the new key (orphan GC lists).
+//! 6. `cleanup`: every probe key was deleted and a HEAD and a LIST confirm it. Kura deletes
 //!    objects for orphan GC, compaction reclaim and GDPR purge, so a key without
 //!    `s3:DeleteObject` fails here.
 //!
@@ -28,11 +32,15 @@ use serde::Serialize;
 
 use crate::metrics::Metrics;
 use crate::model::Result;
-use crate::store::{CasOutcome, PutOutcome, RunIo, S3Config};
+use crate::store::{CasOutcome, PutOutcome, RunIo, S3Config, CONFLICT_ATTEMPTS};
 
 const PROBE_ROOT: &str = "_kura_check_store";
 const LIST_OBJECTS: usize = 3;
 const STALE_PROBE: &[u8] = b"stale-etag-probe";
+const RECREATE_PROBE: &[u8] = b"quiet-recreate-probe";
+/// First sleep of the create race's 409 backoff; doubles per retry, plus up to as much jitter
+/// (same schedule as `store.rs` `retry_conflicts`).
+const CREATE_BACKOFF_MS: u64 = 20;
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct CheckStoreArgs {
@@ -90,6 +98,24 @@ pub struct RaceStats {
     pub errors: Vec<String>,
 }
 
+/// The `create-race` check's counts (one fresh key per round, created with `If-None-Match: *`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CreateRaceStats {
+    pub rounds: usize,
+    pub concurrency: usize,
+    pub winners_per_round: Vec<usize>,
+    /// Losers answered `412 Precondition Failed`.
+    pub precondition_failed: u32,
+    /// `409 Conflict` answers Kura retried past (counted per request).
+    pub conflict_409: u32,
+    /// Writers that got 409 on every attempt.
+    pub conflict_exhausted: u32,
+    /// Rounds whose quiet re-create (no writer in flight) was refused with 412 and left the
+    /// winner's bytes in place.
+    pub recreate_refused: u32,
+    pub errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Cleanup {
     /// Probe keys whose DELETE succeeded.
@@ -112,6 +138,7 @@ pub struct CheckReport {
     pub probe_prefix: String,
     pub checks: Vec<CheckResult>,
     pub race: RaceStats,
+    pub create_race: CreateRaceStats,
     pub cleanup: Cleanup,
 }
 
@@ -137,6 +164,7 @@ impl CheckReport {
         self.probe_prefix = f(&self.probe_prefix);
         self.checks.iter_mut().for_each(|c| c.detail = f(&c.detail));
         each(&mut self.race.errors);
+        each(&mut self.create_race.errors);
         each(&mut self.cleanup.leftover);
         each(&mut self.cleanup.errors);
     }
@@ -202,36 +230,42 @@ struct ProbeKeys {
     list_rel: String,
     create: String,
     race: String,
+    /// One fresh key per `create-race` round, directly under the probe root (so the root LIST in
+    /// `cleanup` sees any that survive).
+    create_race: Vec<String>,
     read: String,
     list: Vec<String>,
 }
 
 impl ProbeKeys {
-    fn new(io: &RunIo, probe_rel: &str) -> Self {
+    fn new(io: &RunIo, probe_rel: &str, rounds: usize) -> Self {
         let key = |name: &str| io.prefixed_key(&format!("{probe_rel}/{name}"));
         let list_rel = format!("{probe_rel}/list");
         let list = (0..LIST_OBJECTS).map(|i| io.prefixed_key(&format!("{list_rel}/obj-{i}"))).collect();
-        Self { root_rel: probe_rel.to_string(), list_rel, create: key("create"), race: key("race"), read: key("read"), list }
+        let create_race = (0..rounds).map(|r| key(&format!("create-race-{r}"))).collect();
+        Self { root_rel: probe_rel.to_string(), list_rel, create: key("create"), race: key("race"), create_race, read: key("read"), list }
     }
 
     fn all(&self) -> impl Iterator<Item = &String> {
-        [&self.create, &self.race, &self.read].into_iter().chain(&self.list)
+        [&self.create, &self.race, &self.read].into_iter().chain(&self.create_race).chain(&self.list)
     }
 }
 
 /// Run all checks under `probe_rel` (relative to the store prefix), then delete every probe object.
 pub(crate) async fn run_with_io(io: &RunIo, target: String, probe_rel: &str, concurrency: usize, rounds: usize) -> CheckReport {
-    let keys = ProbeKeys::new(io, probe_rel);
+    let keys = ProbeKeys::new(io, probe_rel, rounds);
     let mut race = RaceStats { rounds, concurrency, ..RaceStats::default() };
+    let mut create_race = CreateRaceStats { rounds, concurrency, ..CreateRaceStats::default() };
     let mut checks = vec![
         outcome("create-only", check_create_only(io, &keys.create).await),
         outcome("cas-race", check_race(io, &keys.race, &mut race).await),
+        outcome("create-race", check_create_race(io, &keys.create_race, &mut create_race).await),
         outcome("read-after-write", check_read_after_write(io, &keys.read).await),
         outcome("list-after-write", check_list_after_write(io, &keys.list_rel, &keys.list).await),
     ];
     let cleanup = cleanup(io, &keys).await;
     checks.push(cleanup_check(&cleanup, keys.all().count()));
-    CheckReport { target, probe_prefix: io.prefixed_key(probe_rel), checks, race, cleanup }
+    CheckReport { target, probe_prefix: io.prefixed_key(probe_rel), checks, race, create_race, cleanup }
 }
 
 /// A check either passes with a summary or fails with the reason; a storage error fails it too.
@@ -336,6 +370,107 @@ async fn verify_round(io: &RunIo, key: &str, stale: &str, won: &Bytes, won_etag:
     } else {
         Err("the stale-ETag PUT was refused but the winner's bytes or ETag changed".into())
     })
+}
+
+/// Each round, `concurrency` writers create the same fresh key with `If-None-Match: *` at once.
+/// Exactly one may be stored and the stored bytes and ETag must be its; then, with no writer in
+/// flight, one more create of that key must get `412` and change nothing. That last step catches
+/// a store that never evaluates `If-None-Match` but answers concurrent writers with `409`: the
+/// race alone sees one winner there, yet a second Kura writer bootstrapping later could still
+/// overwrite `CURRENT`.
+async fn check_create_race(io: &RunIo, keys: &[String], stats: &mut CreateRaceStats) -> Result<CheckOut> {
+    let mut failures = Vec::new();
+    for (round, key) in keys.iter().enumerate() {
+        let payloads: Vec<Bytes> = (0..stats.concurrency).map(|i| Bytes::from(format!("create-round-{round}-writer-{i}"))).collect();
+        let results = futures::future::join_all(payloads.iter().map(|p| put_if_absent_counting(io, key, p.clone()))).await;
+        let mut winners = Vec::new();
+        for (i, res) in results.into_iter().enumerate() {
+            match res {
+                Ok((PutOutcome::Stored { etag }, c)) => {
+                    stats.conflict_409 += c;
+                    winners.push((i, etag));
+                }
+                Ok((PutOutcome::PreconditionFailed, c)) => {
+                    stats.conflict_409 += c;
+                    stats.precondition_failed += 1;
+                }
+                Ok((PutOutcome::ConflictRetry, c)) => {
+                    stats.conflict_409 += c;
+                    stats.conflict_exhausted += 1;
+                }
+                Err(e) => stats.errors.push(e.to_string()),
+            }
+        }
+        stats.winners_per_round.push(winners.len());
+        match winners.as_slice() {
+            [(i, won_etag)] => match verify_create_round(io, key, &payloads[*i], won_etag).await? {
+                Ok(()) => stats.recreate_refused += 1,
+                Err(why) => failures.push(format!("round {round}: {why}")),
+            },
+            [] => failures.push(format!("round {round}: no writer created the key")),
+            many => failures.push(format!("round {round}: {} writers created the same key (split brain)", many.len())),
+        }
+    }
+    if !stats.errors.is_empty() {
+        failures.push(format!("{} request error(s), first: {}", stats.errors.len(), stats.errors[0]));
+    }
+    let summary = format!(
+        "{} rounds x {} writers; winners per round {:?}; losers: {} x 412, {} gave up after 409; {} x 409 retried; quiet re-create refused with 412 in {}/{} rounds",
+        stats.rounds,
+        stats.concurrency,
+        stats.winners_per_round,
+        stats.precondition_failed,
+        stats.conflict_exhausted,
+        stats.conflict_409,
+        stats.recreate_refused,
+        stats.rounds
+    );
+    Ok(if failures.is_empty() { Ok(summary) } else { Err(format!("{}; {summary}", failures.join("; "))) })
+}
+
+/// After a create round with one winner: the stored bytes and ETag are the winner's, and one more
+/// `If-None-Match: *` PUT gets `412` and changes nothing.
+async fn verify_create_round(io: &RunIo, key: &str, won: &Bytes, won_etag: &str) -> Result<std::result::Result<(), String>> {
+    let intact = |got: Option<(Bytes, String)>| matches!(got, Some((b, e)) if b == *won && e == won_etag);
+    if !intact(io.get_with_etag(key).await?) {
+        return Ok(Err("stored value or ETag is not the single winner's".into()));
+    }
+    let why = match io.put_if_absent(key, Bytes::from_static(RECREATE_PROBE)).await {
+        Ok(CasOutcome::PreconditionFailed) => None,
+        Ok(CasOutcome::Stored { .. }) => Some(
+            "a quiet re-create of the existing key was STORED: the store ignores `If-None-Match: *`, so a second writer could overwrite CURRENT".to_string(),
+        ),
+        Err(e) => Some(format!("a quiet re-create of the existing key got {e} instead of 412")),
+    };
+    if let Some(why) = why {
+        return Ok(Err(why));
+    }
+    Ok(if intact(io.get_with_etag(key).await?) {
+        Ok(())
+    } else {
+        Err("the quiet re-create was refused but the winner's bytes or ETag changed".into())
+    })
+}
+
+/// `RunIo::put_if_absent`, but reporting how many `409` answers it retried past and returning
+/// `PutOutcome::ConflictRetry` (not an error) when all `CONFLICT_ATTEMPTS` got 409, like
+/// `put_if_match_counting`. It sends the same single requests (`try_put_if_absent`) on the same
+/// backoff schedule; it lives here so the report can count 409s without changing `store.rs`.
+async fn put_if_absent_counting(io: &RunIo, key: &str, bytes: Bytes) -> Result<(PutOutcome, u32)> {
+    let mut conflicts = 0;
+    loop {
+        let outcome = io.try_put_if_absent(key, bytes.clone()).await?;
+        if outcome != PutOutcome::ConflictRetry {
+            return Ok((outcome, conflicts));
+        }
+        conflicts += 1;
+        if conflicts >= CONFLICT_ATTEMPTS {
+            return Ok((PutOutcome::ConflictRetry, conflicts));
+        }
+        let base = CREATE_BACKOFF_MS << (conflicts - 1);
+        let jitter = (ulid::Ulid::new().random() as u64) % base.max(1);
+        tokio::time::sleep(std::time::Duration::from_millis(base + jitter)).await;
+    }
 }
 
 async fn check_read_after_write(io: &RunIo, key: &str) -> Result<CheckOut> {
