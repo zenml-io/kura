@@ -1,7 +1,7 @@
 //! Seeded mutation and round-trip tests for every reader of bytes Kura reads back from storage:
 //! the `.krun` sidecars (routes, cols, FTS v3 dictionary, legacy FTS with inline postings, the
 //! Parquet footer), `.kannot` annotation batches, the `CURRENT` manifest, and the per-run Bloom
-//! filters stored inside it.
+//! filters (legacy inline JSON in `CURRENT`, and the Bloom frame that ends `routes`).
 //!
 //! Same conventions as `fuzz_tests.rs`: stable toolchain, fixed seed, `KURA_FUZZ_ITERS` scales
 //! the budget and `KURA_FUZZ_SEED` picks another seed. Every decode must return `Ok` or
@@ -17,7 +17,8 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use roaring::RoaringBitmap;
 use serde_json::Value;
 
-use crate::bloom::CompactBloom;
+use crate::bloom::{decode_bloom_frame, find_trailing_bloom_frame, CompactBloom};
+use crate::bloom_load::bloom_frame_range;
 use crate::annotation_order::{
     decode_annotations_zstd, encode_annotations_zstd, encode_stamped_annotations_zstd,
 };
@@ -235,7 +236,10 @@ fn random_manifest(rng: &mut Rng) -> Manifest {
         let mut run = built.run_ref;
         run.max_arrival_ms = rng.below(1 << 40) as i64;
         if i % 2 == 1 {
-            run.trace_bloom = None;
+            // A legacy (pre-#17) run: inline filters in `CURRENT`, no Bloom frame in `routes`.
+            run.trace_bloom = Some(random_bloom(rng));
+            run.thread_bloom = rng.chance(50).then(|| random_bloom(rng));
+            run.routes_bloom_len = 0;
         }
         m.live_runs.push(run);
     }
@@ -604,6 +608,51 @@ fn mutated_bloom_filters_never_panic_or_divide_by_zero() {
             let _ = bloom.might_contain_bytes(&item);
             bloom.insert_bytes(&item);
             assert!(bloom.might_contain_bytes(&item), "no false negatives after insert");
+        }
+    }
+}
+
+/// Issue #17: the Bloom frame at the end of `routes`. A frame that decodes is byte-identical to
+/// the one written (its checksum covers every byte), so a stored filter can never silently lose
+/// bits (a false negative would make trace lookups skip the run). `routes` with a mangled frame
+/// still decodes or fails cleanly, and hostile `routes_bloom_len` values never index out of range.
+#[test]
+fn mutated_bloom_frames_never_panic_or_change_bits() {
+    let mut rng = Rng::new(0x5719);
+    for _ in 0..budget(150) {
+        let n = 1 + rng.below(40);
+        let spans = random_spans(&mut rng, n);
+        let built = build_run(spans.clone(), RunKind::Wal, |id| format!("runs/{id}.krun"), 1).unwrap();
+        let mut run = built.run_ref;
+        let routes = &built.object_bytes[run.routes.offset as usize..(run.routes.offset + run.routes.len) as usize];
+        let (start, len) = bloom_frame_range(&run).unwrap();
+        let frame = &built.object_bytes[start as usize..(start + len) as usize];
+        assert!(routes.ends_with(frame));
+        let (blooms, _) = decode_bloom_frame(frame).unwrap();
+        for s in &spans {
+            assert!(blooms.trace.might_contain_bytes(&s.trace_id.0.to_be_bytes()), "trace false negative");
+            assert!(blooms.thread.might_contain_bytes(s.thread_id.0.as_bytes()), "thread false negative");
+        }
+        let bad = corrupt(&mut rng, frame, false, routes);
+        if let Some((b, _)) = decode_clean("bloom frame", &bad, decode_bloom_frame) {
+            assert_eq!(bad, frame, "a changed Bloom frame was accepted");
+            assert_eq!(b.trace.bits, blooms.trace.bits);
+        }
+        let head = &routes[..routes.len() - frame.len()];
+        let mangled = [head, &corrupt(&mut rng, frame, false, routes)[..]].concat();
+        let _ = decode_clean("routes + mangled frame", &mangled, decode_routes_sidecar);
+        // Searching the end of `routes` for a frame (no `routes_bloom_len`) finds the written one
+        // or nothing, never a different filter.
+        let tail = &mangled[mangled.len().saturating_sub(64 << 10)..];
+        if let Some(Some(b)) = decode_clean("frame search", tail, |t| Ok(find_trailing_bloom_frame(t))) {
+            assert_eq!((b.trace.bits, b.thread.bits), (blooms.trace.bits.clone(), blooms.thread.bits.clone()));
+        }
+        assert!(find_trailing_bloom_frame(routes).is_some_and(|b| b.trace.bits == blooms.trace.bits));
+        assert!(find_trailing_bloom_frame(head).is_none());
+        let _ = decode_clean("frame + routes", &[frame, head].concat(), decode_routes_sidecar);
+        run.routes_bloom_len = *rng.pick(&[0, 1, 7, len as u32 - 1, len as u32 + 1, run.routes.len as u32, u32::MAX]);
+        if let Ok((s, l)) = bloom_frame_range(&run) {
+            assert!(s + l <= run.object_bytes && l <= run.routes.len, "range {s}+{l} escapes the run");
         }
     }
 }

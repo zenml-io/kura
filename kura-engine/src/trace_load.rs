@@ -10,6 +10,7 @@
 use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
 
+use crate::bloom_load::hydrate_blooms;
 use crate::catalog::Manifest;
 use crate::dedup::{has_repeats, live_intervals, superseded, Superseded};
 use crate::model::{Result, Span, ThreadId, TraceId, TraceSpan};
@@ -97,6 +98,7 @@ async fn gather_trace_spans(
     target: Target<'_>,
     dd: Option<&Superseded>,
 ) -> Result<Vec<TraceSpan>> {
+    hydrate_blooms(io, &manifest.live_runs).await;
     let mut futs = Vec::new();
     for r in manifest.live_runs.iter().filter(|r| target.may_be_in(r)) {
         futs.push(trace_spans_in_run(io, r, target, dd.and_then(|d| d.mask(r))));
@@ -119,6 +121,7 @@ async fn gather_full_spans(
     target: Target<'_>,
     dd: Option<&Superseded>,
 ) -> Result<Vec<Span>> {
+    hydrate_blooms(io, &manifest.live_runs).await;
     let mut futs = Vec::new();
     for r in manifest.live_runs.iter().filter(|r| target.may_be_in(r)) {
         futs.push(full_spans_in_run(io, r, target, dd.and_then(|d| d.mask(r))));

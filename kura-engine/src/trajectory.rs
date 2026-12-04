@@ -235,6 +235,9 @@ pub(crate) async fn scan_trace_patterns(
     only: Option<&HashSet<TraceId>>,
 ) -> Result<TraceScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
+    if only.is_some() || req.window_start_ms.is_some() || req.window_end_ms.is_some() {
+        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+    }
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
@@ -728,6 +731,9 @@ pub(crate) async fn scan_thread_patterns(
     only: Option<&HashSet<String>>,
 ) -> Result<ThreadScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
+    if only.is_some() || req.window_start_ms.is_some() || req.window_end_ms.is_some() {
+        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+    }
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
             return Err(KuraError::InvalidInput(format!(

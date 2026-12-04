@@ -1037,6 +1037,9 @@ pub(crate) async fn execute_aggregate_query(
 
             // Pass 2: roll up ALL spans of every candidate trace across ALL live runs
             // (pruned via Bloom `may_contain_trace` when filtering).
+            if has_filter && !candidate_traces.is_empty() {
+                crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+            }
             let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
                 if candidate_traces.is_empty() {
                     Vec::new()
@@ -1350,6 +1353,9 @@ pub(crate) async fn execute_aggregate_query(
             }
             let mut threads: HashMap<String, ThreadRollup> = HashMap::new();
 
+            if has_filter && !candidate_threads.is_empty() {
+                crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+            }
             let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
                 if candidate_threads.is_empty() {
                     Vec::new()

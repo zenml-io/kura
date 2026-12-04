@@ -1984,6 +1984,8 @@ mod tests {
             max_thread_id: "t1".into(),
             trace_bloom: None,
             thread_bloom: None,
+            routes_bloom_len: 0,
+            blooms: Default::default(),
             parquet: Extent { offset: 0, len: 25 },
             routes: Extent { offset: 25, len: 25 },
             filter: Extent { offset: 50, len: 25 },

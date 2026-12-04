@@ -64,6 +64,15 @@
 \*     fenced, and after a 412 it only adopts same-owner state via reconcile_current, as the
 \*     modelled publish_wal SameOwnerAdvanced retry does. A WAL batch whose publish was uncertain
 \*     never calls it, so it never races that batch's own delayed PUT.
+\*   - Per-run Bloom filters (issue #17) are pruning data, not protocol state. Runs written since
+\*     #17 keep both filters in a zstd skippable frame at the end of the run's own `routes` extent
+\*     (no new object, key, retirement or GC rule) and CURRENT records only
+\*     `RunRef.routes_bloom_len`; older runs keep inline filters. A reader loads a frame with a
+\*     range read of the run's own object while it holds the pinned Arc<Manifest> listing that
+\*     run (bloom_load.rs `hydrate_blooms`; `Kura::pin_hydrated` is the pin of Kura::delete_data,
+\*     engine.rs:1699; the startup prefetch holds its snapshot until done), i.e. the same ReaderPin
+\*     rule as every other sidecar read, so no action or variable changes. A frame that cannot be
+\*     read leaves the run unpruned: a lookup may read more runs, never fewer.
 \*   - reclaim_revoked_immediately deletes EVERY locally retired key whose local readers drained,
 \*     not only the revoked runs (catalog.rs:1736-1745, 1757-1770), and skips deletion grace. See
 \*     GdprReclaim for the exact scope checked by FencedWriterNeverMutatesOrDeletesLive.
@@ -1554,7 +1563,8 @@ GcDeleteCandidate(w, x) ==
 \* 8. Local Reader Pins, Read-Only Replica Polling, Grace Window, Reclamation
 \* ---------------------------------------------------------------------------
 
-\* Catalog::pin / pin_run_for_range hold an Arc<Manifest> (catalog.rs:589-618, 960-962)
+\* Catalog::pin / pin_run_for_range hold an Arc<Manifest> (catalog.rs:589-618, 960-962). Every
+\* read of a pinned run's object happens under this pin, Bloom-frame loads included (bloom_load.rs).
 ReaderPin(w) ==
     /\ w_state[w] = "active"
     /\ reader_pin_gen[w] = -1

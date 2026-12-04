@@ -625,3 +625,30 @@ pub(crate) fn is_http_conflict(err: &(dyn std::error::Error + 'static)) -> bool 
     };
     !chain().skip(1).any(precondition) && chain().any(|e| e.to_string().starts_with(PREFIX))
 }
+
+impl RunIo {
+    /// The value [`RunIo::get_decoded_cached`] stored for exactly this range, if still cached.
+    pub(crate) fn get_decoded_if_cached<T: Send + Sync + 'static>(&self, key: &str, start: u64, len: u64) -> Option<Arc<T>> {
+        let (val, _) = self.decoded_cache.get(&RangeKey { key: key.to_string(), start, len })?;
+        let typed = val.downcast::<T>().ok()?;
+        self.metrics.inc_decoded_hit();
+        Some(typed)
+    }
+
+    /// Bytes of exactly `[start..start+len)` if RAM or the NVMe cache already holds that range
+    /// (an NVMe hit is promoted to RAM). Never contacts the object store, so a reader can cut a
+    /// small piece (a run's Bloom frame, `bloom_load.rs`) out of a larger range it already holds.
+    pub(crate) async fn get_range_if_cached(&self, key: &str, start: u64, len: u64) -> Option<Bytes> {
+        let rk = RangeKey { key: key.to_string(), start, len };
+        if let Some(hit) = self.cache.get(&rk) {
+            self.metrics.inc_ram_hit();
+            return Some(hit);
+        }
+        let hit = self.disk_cache.as_ref()?.get(key, start, len).await?;
+        self.metrics.inc_nvme_hit();
+        if len <= self.max_cache_entry_bytes {
+            self.cache.insert(rk, hit.clone());
+        }
+        Some(hit)
+    }
+}

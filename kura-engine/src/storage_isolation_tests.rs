@@ -282,9 +282,9 @@ async fn mutated_manifests_never_panic_any_query() {
     let mut rng = Rng::new(0x5802);
     let (object, current) = valid_run().assemble(ObjectRegion::Data, &valid_run().data);
     let base: Value = serde_json::from_slice(&current).unwrap();
-    const FIELDS: [&str; 12] = [
+    const FIELDS: [&str; 13] = [
         "routes", "filter", "fts", "cols", "parquet", "row_count", "fts_dict_len", "object_bytes",
-        "min_trace_id", "max_thread_id", "trace_bloom", "thread_bloom",
+        "min_trace_id", "max_thread_id", "trace_bloom", "thread_bloom", "routes_bloom_len",
     ];
     const VALUES: [u64; 7] = [0, 1, 7, 4_096, u32::MAX as u64, 1 << 40, u64::MAX];
     for _ in 0..budget(30) {

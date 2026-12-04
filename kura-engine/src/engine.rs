@@ -1696,7 +1696,7 @@ impl Kura {
         let _compact_guard = self.compact_lock.lock().await;
 
         for _round in 0..4 {
-            let snap = self.catalog.pin();
+            let snap = self.pin_hydrated().await;
             let mut replaced_run_ids = Vec::new();
             let mut replaced_run_set: HashSet<String> = HashSet::new();
             let mut upload_keys = Vec::new();

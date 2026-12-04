@@ -673,6 +673,9 @@ pub(crate) async fn execute_trace_variants(io: &RunIo, manifest: &Manifest, req:
     let ref_tid = req.reference_trace_id.as_deref().map(TraceId::parse).transpose()?;
     let dd = superseded(io, manifest).await?;
     let selected = select_traces(io, manifest, req, &dd, now_ms).await?;
+    if selected.is_some() || ref_tid.is_some() {
+        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+    }
     let runs: Vec<&RunRef> = match selected {
         Some(ref s) => {
             let mut sorted: Vec<TraceId> = s.iter().copied().collect();

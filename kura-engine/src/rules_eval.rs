@@ -108,6 +108,9 @@ async fn q_scope(
     let exact = ExactQuery::new(io, manifest, crate::search::parse_query(q, now_ms)?, false).await?;
     let (mut traces, mut threads) = (HashSet::new(), HashSet::new());
     let mut verified = 0u64;
+    if only_traces.is_some() || only_threads.is_some() {
+        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
+    }
     for run in &manifest.live_runs {
         if only_traces.is_some_and(|s| !s.iter().any(|&t| run.may_contain_trace(t)))
             || only_threads.is_some_and(|s| !s.iter().any(|t| run.may_contain_thread(t)))
@@ -613,6 +616,7 @@ impl Kura {
     /// an annotation target (`valid_thread_target`: blank, padded, too long) are skipped.
     pub(crate) async fn threads_of(&self, snap: &Manifest, traces: &HashSet<TraceId>) -> Result<HashSet<String>> {
         let dd = crate::dedup::superseded(&self.io, snap).await?;
+        crate::bloom_load::hydrate_blooms(&self.io, &snap.live_runs).await;
         let mut out = HashSet::new();
         for run in snap.live_runs.iter().filter(|r| traces.iter().any(|&t| r.may_contain_trace(t))) {
             let routes = load_routes(&self.io, run).await?;

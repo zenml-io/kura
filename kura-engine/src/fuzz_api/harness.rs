@@ -13,7 +13,7 @@ use super::{
     query_corrupted_run, query_stored_run, seed_spans, valid_object_and_manifest, valid_run,
     ObjectRegion, Section,
 };
-use crate::bloom::CompactBloom;
+use crate::bloom::{decode_bloom_frame, CompactBloom};
 use crate::annotation_order::{decode_annotations_zstd, encode_annotations_zstd, encode_stamped_annotations_zstd};
 use crate::catalog::{decode_manifest, encode_manifest};
 use crate::model::{Annotation, KuraError};
@@ -291,8 +291,9 @@ fn seed_annotations(v2: bool) -> Vec<Annotation> {
 }
 
 /// Target 9: storage metadata outside `.krun` objects: `.kannot` annotation batches (v1 and v2),
-/// the `CURRENT` manifest, and the per-run Bloom filters inside it, decoded directly and (for the
-/// manifest) served to a read-only engine. Layout: `[selector, layer, payload-or-edit-script...]`.
+/// the `CURRENT` manifest, and per-run Bloom filters (legacy inline JSON, and the Bloom frame at
+/// the end of a run's `routes` extent), decoded directly and (for the manifest) served to a
+/// read-only engine. Layout: `[selector, layer, payload-or-edit-script...]`.
 /// Whatever decodes must re-encode to the same value; a decoded Bloom filter must answer lookups.
 pub fn storage_metadata(data: &[u8]) {
     let [sel, layer, rest @ ..] = data else { return };
@@ -316,15 +317,30 @@ pub fn storage_metadata(data: &[u8]) {
                 assert_eq!(serde_json::to_value(&back).ok(), serde_json::to_value(&m).ok());
             }
         }
-        3 => {
-            let m: Value = serde_json::from_slice(&manifest).expect("manifest json");
-            let bloom = serde_json::to_vec(&m["live_runs"][0]["trace_bloom"]).expect("bloom json");
+        3 if layer & 4 == 0 => {
+            // A legacy (pre-#17) inline filter as `CURRENT` stores it: base64 JSON.
+            let mut legacy = CompactBloom::with_capacity(64, 10, 4_096);
+            legacy.insert_bytes(b"thread-01");
+            let bloom = serde_json::to_vec(&legacy).expect("bloom json");
             let parsed = serde_json::from_slice::<CompactBloom>(&corrupt(&bloom, false, *layer, rest))
                 .map_err(|e| KuraError::CorruptData(e.to_string()));
             if let Ok(mut bloom) = parsed {
                 let _ = bloom.might_contain_bytes(rest);
                 bloom.insert_bytes(rest);
                 assert!(bloom.might_contain_bytes(rest), "Bloom filter lost an inserted item");
+            }
+        }
+        3 => {
+            // The Bloom frame that ends the run's `routes` extent (issue #17).
+            let run = valid_run();
+            let frame_len = run.run_ref_json["routes_bloom_len"].as_u64().expect("seed run has a Bloom frame");
+            let frame = &run.routes[run.routes.len() - frame_len as usize..];
+            let bytes = corrupt(frame, false, *layer, rest);
+            if let Ok((blooms, _)) = decode_bloom_frame(&bytes) {
+                // The checksum covers every byte, so an accepted frame is the one written.
+                assert_eq!(bytes, frame, "a changed Bloom frame was accepted");
+                assert!(blooms.thread.might_contain_bytes(b"thread-01"), "Bloom frame lost a thread");
+                let _ = blooms.trace.might_contain_bytes(rest);
             }
         }
         _ => {
