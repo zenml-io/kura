@@ -30,6 +30,9 @@ pub(crate) enum PutBehavior {
     /// A broken store: `ConflictWhileBusy`, but `If-Match` is never compared, so any request that
     /// finds the key idle is stored, whatever ETag it names.
     IgnoreIfMatchConflictWhileBusy { hold_ms: u64 },
+    /// A broken store: `ConflictWhileBusy`, but `If-None-Match: *` is never evaluated, so any
+    /// create that finds the key idle overwrites it.
+    IgnoreIfNoneMatchConflictWhileBusy { hold_ms: u64 },
     /// Every conditional PUT gets this status (409 for a locked bucket, 412, 500, ...).
     FixedStatus(u16),
     /// Every conditional PUT gets this status with this text as the S3 error `<Message>`.
@@ -133,7 +136,9 @@ impl MockS3 {
                     self.count(code);
                     return error_response_with(code, "PreconditionFailed", message);
                 }
-                PutBehavior::ConflictWhileBusy { hold_ms } | PutBehavior::IgnoreIfMatchConflictWhileBusy { hold_ms } => {
+                PutBehavior::ConflictWhileBusy { hold_ms }
+                | PutBehavior::IgnoreIfMatchConflictWhileBusy { hold_ms }
+                | PutBehavior::IgnoreIfNoneMatchConflictWhileBusy { hold_ms } => {
                     if !self.busy.lock().unwrap().insert(key.clone()) {
                         return self.refuse(409);
                     }
@@ -146,6 +151,7 @@ impl MockS3 {
             let mut objects = self.objects.lock().unwrap();
             let current = objects.get(&key).map(|o| o.etag.clone());
             let if_match = if_match.filter(|_| !matches!(behavior, PutBehavior::IgnoreIfMatchConflictWhileBusy { .. }));
+            let if_none_match = if_none_match.filter(|_| !matches!(behavior, PutBehavior::IgnoreIfNoneMatchConflictWhileBusy { .. }));
             let refused = match (&if_match, &if_none_match, &current) {
                 (_, Some(_), Some(_)) => Some(412),
                 (Some(_), _, None) => Some(404),
@@ -161,7 +167,13 @@ impl MockS3 {
                 }
             }
         };
-        if matches!(behavior, PutBehavior::ConflictWhileBusy { .. } | PutBehavior::IgnoreIfMatchConflictWhileBusy { .. }) && conditional {
+        let holds_key = matches!(
+            behavior,
+            PutBehavior::ConflictWhileBusy { .. }
+                | PutBehavior::IgnoreIfMatchConflictWhileBusy { .. }
+                | PutBehavior::IgnoreIfNoneMatchConflictWhileBusy { .. }
+        );
+        if holds_key && conditional {
             self.busy.lock().unwrap().remove(&key);
         }
         match res {
@@ -268,12 +280,12 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;

@@ -54,9 +54,9 @@ Run `kura --help` to inspect the installed binary's options.
 | `--s3-endpoint`, `--s3-bucket`, `--s3-region`, `--s3-access-key`, `--s3-secret-key`, `--s3-prefix` | `KURA_S3_*` | as for the server | The bucket and prefix to check. Probe objects go under `<prefix>/_kura_check_store/<ulid>/`; exactly those keys are deleted afterwards. A `user:password@` in the endpoint is printed as `***@`. |
 | `--s3-max-retries <N>` | — | `0` | Retries object_store makes on its own (5xx, timeouts, `409` on `If-Match`) before Kura's own `409` retries; `0` shows every raw `409`. |
 | `--data-dir <PATH>` | `KURA_DATA_DIR` | unset | Check a local data directory instead (takes its writer lock). |
-| `--concurrency <N>` | — | `16` | Concurrent `If-Match` writers per race round (`2..=256`). |
-| `--rounds <N>` | — | `5` | Race rounds (`1..=100`). |
-| `--json` | — | `false` | Print the report as JSON (`checks`, `race` counts of `412` / `409` answers and stale-ETag refusals, `cleanup` with `removed`, `leftover` and `errors`). |
+| `--concurrency <N>` | — | `16` | Concurrent writers per race round (`2..=256`): `If-Match` PUTs in `cas-race`, `If-None-Match: *` creates in `create-race`. |
+| `--rounds <N>` | — | `5` | Rounds of each race (`1..=100`); `create-race` creates (and cleanup deletes) one fresh key per round. |
+| `--json` | — | `false` | Print the report as JSON (`checks`, `race` counts of `412` / `409` answers and stale-ETag refusals, `create_race` counts of `412` / `409` answers and quiet re-create refusals, `cleanup` with `removed`, `leftover` and `errors`). |
 
 ## HTTP endpoints
 
