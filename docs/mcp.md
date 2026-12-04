@@ -11,7 +11,7 @@ You can run MCP in two modes:
 
 Use **`--mcp-stdio --read-only`** when a coding agent runs on the same machine as your `--data-dir` folder or S3 credentials, and you do not want to expose a separate MCP port.
 
-Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (with a `read` token, or an `admin` token to also write annotations).
+Use **`POST /mcp`** when your team already runs a shared Kura HTTP server and you want agents to query it over the network (with a `read` token, an `annotate` token to also write annotations, a `rules` token to also change saved rules, or an `admin` token for both).
 
 > **Important for `--data-dir` users:** Kura acquires an exclusive lock (`.kura.lock`) in `--data-dir` for writers. If a Kura HTTP server is already writing to `./traces`, always pass `--read-only` to `--mcp-stdio`. Without `--read-only`, the MCP process fails fast with a lock conflict.
 
@@ -111,10 +111,10 @@ curl -s http://127.0.0.1:18095/mcp \
 
 Kura enforces tokens on `POST /mcp` whenever it listens off loopback or any token is configured (see [Lock down authentication](operations.md#lock-down-authentication)):
 
-- Every MCP call, including `initialize` and `tools/list`, needs a `read` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
-- The thirteen read tools (every tool except the four below) work with a `read` token.
-- `kura_annotate` writes, so it needs an `admin` token. With a `read` token it returns an MCP tool error (`isError: true`).
-- `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` change rules or write verdicts, so they need `admin` too. `kura_list_rules` and `kura_dry_run_rule` only need `read`.
+- Every MCP call, including `initialize` and `tools/list`, needs a `read`, `annotate`, `rules` or `admin` token. No token gets HTTP `401`; an `ingest` token gets HTTP `403`.
+- The read tools (every tool except the four below) work with any of those four tokens.
+- `kura_annotate` writes, so it needs an `annotate` or `admin` token. With a `read` or `rules` token it returns an MCP tool error (`isError: true`).
+- `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` change rules or write verdicts, so they need a `rules` or `admin` token. With a `read` or `annotate` token they return an MCP tool error. `kura_list_rules` and `kura_dry_run_rule` only need `read`.
 - On a loopback listener with no tokens configured, everything is allowed without a token.
 
 Most MCP clients that connect over HTTP accept headers in their server entry, for example `"headers": { "Authorization": "Bearer <token>" }`. Give each agent its own named token in `--tokens-file` so the access log shows which agent read which trace. Stdio MCP (`--mcp-stdio`) needs no token: it runs as your local user with direct storage access.
@@ -134,12 +134,12 @@ Most MCP clients that connect over HTTP accept headers in their server entry, fo
 | `kura_get_span_field` | Reads a byte range of one text field (`prompt`, `completion`, `tool_io_text`, `attributes_json`) of one span, by `span_id` or `step`. Use it to fetch what a cut notice left out; follow `next_offset` until it is `null`. |
 | `kura_diff_traces` | Compares two traces step by step and returns the first divergence step, tool additions/removals, and latency, token, and cost deltas. With `align: true` it aligns the two step lists first and reports what kind of divergence came first (`missing_step`, `extra_step`, `different_tool`, `status_changed`, `input_changed`, ...) plus a compact edit script. |
 | `kura_trace_variants` | Groups traces by the order of their steps (`POST /v1/traces/variants`): one row per distinct sequence of tool names, span types, or span names, with `trace_count`, `share`, `error_rate`, `p50_duration_ms`, `avg_cost_usd`, and example trace IDs. `rename_rules` clean noisy names, `collapse_repeats` turns `A, A, A` into `A+` (escaping literal `+`/`\`), and `reference_sequence` or `reference_trace_id` lists traces ordered by where they first leave that path. Reads only sidecars for grouping (only verifying a quoted phrase in `q` can read Parquet text columns). |
-| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `admin` token on HTTP `/mcp`). Target one span with `span_id`, or with `trace_id` + `step`. |
+| `kura_annotate` | Attaches a score, label, or comment to a trace, span, or thread (requires a writable engine and an `annotate` or `admin` token on HTTP `/mcp`). Target one span with `span_id`, or with `trace_id` + `step`. |
 | `kura_list_rules` | Lists saved rules, or one rule by `name`. See [Check every new trace with saved rules](querying.md#check-every-new-trace-with-saved-rules). |
 | `kura_dry_run_rule` | Shows what a saved rule (`name`) or an unsaved definition (`rule`) would decide over a time window, with the violating step and span id. Writes nothing. |
-| `kura_save_rule` | Creates or replaces a saved rule (`admin`). A changed definition bumps its version. `backfill: true` also judges existing traces right away (continue with `kura_backfill_rule`). |
-| `kura_delete_rule` | Deletes a saved rule (`admin`). Verdicts it already wrote stay. |
-| `kura_backfill_rule` | Judges a saved rule over existing traces or threads in a window and writes the verdicts (`admin`). Pass `next_cursor` back as `cursor` to continue. |
+| `kura_save_rule` | Creates or replaces a saved rule (`rules` or `admin`). A changed definition bumps its version. `backfill: true` also judges existing traces right away (continue with `kura_backfill_rule`). |
+| `kura_delete_rule` | Deletes a saved rule (`rules` or `admin`). Verdicts it already wrote stay. |
+| `kura_backfill_rule` | Judges a saved rule over existing traces or threads in a window and writes the verdicts (`rules` or `admin`). Pass `next_cursor` back as `cursor` to continue. |
 | `kura_duckdb_view_sql` | Returns `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations` (with a DuckDB HTTP secret placeholder for the token when `source` is `http` and tokens are enforced). |
 | `kura_sql` | Only in builds with `--features sql`. Runs one read-only SQL `SELECT` (`POST /v1/sql`) over `kura_spans`, `kura_traces`, `kura_threads` and `kura_annotations`, for joins, window functions, `HAVING` and computed columns the typed tools cannot express. Rows stop at `limit` (max 1000) or `max_bytes`; send the same `sql` with `next_cursor` for more. `format: "compact"` returns a tab-separated table whose NULLs are a bare `\N`. See [Run SQL inside Kura](querying.md#run-sql-inside-kura-with-post-v1sql) for the dialect. |
 

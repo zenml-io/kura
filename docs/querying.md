@@ -9,7 +9,7 @@ Kura gives you six ways to read stored traces, depending on the question you are
 - `GET /v1/tail` for watching newly committed spans live over Server-Sent Events (SSE).
 - `GET /v1/duckdb/view.sql` and `POST /v1/export` for ad-hoc SQL and eval dataset exports.
 
-> **Auth note:** When Kura listens off loopback or has any token configured, every route on this page needs `Authorization: Bearer <token>` with a `read` (or `admin`) token; writing annotations needs `admin`. The examples omit the header for an open loopback server. See [Lock down authentication](operations.md#lock-down-authentication).
+> **Auth note:** When Kura listens off loopback or has any token configured, every route on this page needs `Authorization: Bearer <token>` with a `read` token (or an `annotate`, `rules` or `admin` token, which cover `read`); writing annotations needs `annotate` or `admin`. The examples omit the header for an open loopback server. See [Lock down authentication](operations.md#lock-down-authentication).
 
 ## Search spans and traces
 

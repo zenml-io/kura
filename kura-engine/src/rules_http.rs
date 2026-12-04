@@ -1,5 +1,5 @@
 //! HTTP routes for saved rules (`/v1/rules`). Roles live in `auth::ROUTE_POLICY`: listing,
-//! reading and dry-run need `read`; create, replace, delete and backfill need `admin`. Rule
+//! reading and dry-run need `read`; create, replace, delete and backfill need `rules` (or `admin`). Rule
 //! lookups, pattern checks, dry-runs and backfills run under the query guard
 //! (`--max-concurrent-queries`, `--query-timeout-secs`); naming a rule that does not exist is a
 //! `404` on every route.

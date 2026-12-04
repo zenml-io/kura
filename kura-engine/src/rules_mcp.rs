@@ -1,9 +1,10 @@
-//! MCP tools for saved rules. `kura_list_rules` and `kura_dry_run_rule` need a read token on
-//! HTTP `/mcp`; `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need admin (the
-//! same split as the HTTP routes).
+//! MCP tools for saved rules. `kura_list_rules` and `kura_dry_run_rule` need any token that
+//! covers `read` on HTTP `/mcp`; `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule`
+//! need a `rules` or `admin` token (the same split as the HTTP routes).
 
 use serde_json::{json, Value};
 
+use crate::auth::Role;
 use crate::engine::Kura;
 use crate::rules::RuleSpec;
 use crate::rules_eval::{RuleBackfillRequest, RuleDryRunRequest};
@@ -52,7 +53,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kura_save_rule",
-            "description": "Create or replace a saved rule (admin). A changed definition bumps the rule version; the writer then checks new traces automatically. Set `backfill: true` to also judge existing traces now (one page budget; continue with kura_backfill_rule).",
+            "description": "Create or replace a saved rule (rules or admin token). A changed definition bumps the rule version; the writer then checks new traces automatically. Set `backfill: true` to also judge existing traces now (one page budget; continue with kura_backfill_rule).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -62,12 +63,12 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kura_delete_rule",
-            "description": "Delete a saved rule (admin). Verdicts it already wrote stay as annotations.",
+            "description": "Delete a saved rule (rules or admin token). Verdicts it already wrote stay as annotations.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "name": { "type": "string" } }, "required": ["name"] }
         }),
         json!({
             "name": "kura_backfill_rule",
-            "description": "Judge a saved rule over existing traces (or threads) in a window and write the verdicts (admin). Pass `next_cursor` back as `cursor` to continue.",
+            "description": "Judge a saved rule over existing traces (or threads) in a window and write the verdicts (rules or admin token). Pass `next_cursor` back as `cursor` to continue.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -85,13 +86,15 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
 }
 
 /// Run a rule tool; `None` when `name` is not a rule tool.
-pub(crate) async fn execute(engine: &Kura, name: &str, mut args: Value, allow_writes: bool) -> Option<Result<Value, String>> {
+/// The write tools (`kura_save_rule`, `kura_delete_rule`, `kura_backfill_rule`) need a `role` that
+/// covers [`Role::Rules`]; the read tools work for every role that reached `/mcp`.
+pub(crate) async fn execute(engine: &Kura, name: &str, mut args: Value, role: Role) -> Option<Result<Value, String>> {
     let writes = matches!(name, "kura_save_rule" | "kura_delete_rule" | "kura_backfill_rule");
     if !writes && !matches!(name, "kura_list_rules" | "kura_dry_run_rule") {
         return None;
     }
-    if writes && !allow_writes {
-        return Some(Err(format!("forbidden: {name} requires an admin token on HTTP /mcp")));
+    if writes && !role.covers(Role::Rules) {
+        return Some(Err(format!("forbidden: {name} requires a rules or admin token on HTTP /mcp")));
     }
     let to_value = |v: Result<Value, crate::model::KuraError>| v.map_err(|e| e.to_string());
     let bad = |e: serde_json::Error| format!("invalid {name} args: {e}");

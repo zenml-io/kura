@@ -9,7 +9,7 @@ Investigate agent failures in Kura using a **cheap-to-deep funnel**: slice with 
 
 ## 1. Orient and pick transport
 
-Use Kura's MCP tools (`kura_stats`, `kura_aggregate`, `kura_query_traces`, `kura_query_threads`, `kura_search`, `kura_diff_traces`, `kura_get_trace`, `kura_get_thread`, `kura_get_span_field`, `kura_annotate`, `kura_duckdb_view_sql`) when connected. Otherwise call Kura's HTTP API (`KURA_URL`, default `http://127.0.0.1:18095`), passing `-H "Authorization: Bearer $KURA_READ_TOKEN"` (or an admin token) whenever the server has tokens configured or listens off loopback; writing annotations needs an admin token.
+Use Kura's MCP tools (`kura_stats`, `kura_aggregate`, `kura_query_traces`, `kura_query_threads`, `kura_search`, `kura_diff_traces`, `kura_get_trace`, `kura_get_thread`, `kura_get_span_field`, `kura_annotate`, `kura_duckdb_view_sql`) when connected. Otherwise call Kura's HTTP API (`KURA_URL`, default `http://127.0.0.1:18095`), passing `-H "Authorization: Bearer $KURA_READ_TOKEN"` (or an admin token) whenever the server has tokens configured or listens off loopback; writing annotations needs an `annotate` (or admin) token.
 
 Call `kura_stats` (or `GET /v1/stats`) first to confirm data exists and record `total_rows`, `live_runs`, and `generation`.
 

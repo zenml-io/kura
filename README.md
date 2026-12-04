@@ -158,7 +158,7 @@ See [docs/README.md](docs/README.md) for the full user documentation, or jump st
 - [Send traces to Kura](docs/instrumentation.md) — OpenTelemetry SDK setup, GenAI/OpenInference attribute mapping, multi-turn threads, and JSON ingest.
 - [Query, analyze, and export](docs/querying.md) — `POST /v1/search`, `POST /v1/aggregate`, trajectory pattern queries, SSE `/v1/tail`, annotations, exports, and DuckDB views.
 - [Connect coding agents over MCP](docs/mcp.md) — Claude Code, Cursor, Codex (`--mcp-stdio`), and HTTP `POST /mcp`.
-- [Operate Kura in production](docs/operations.md) — S3 deployment, `--read-only` replicas, NVMe cache, role-based `ingest` / `read` / `admin` tokens with an access log, retention, GDPR delete, and `/metrics`.
+- [Operate Kura in production](docs/operations.md) — S3 deployment, `--read-only` replicas, NVMe cache, role-based `ingest` / `read` / `annotate` / `rules` / `admin` tokens with an access log, retention, GDPR delete, and `/metrics`.
 - [CLI, HTTP API, and schema reference](docs/reference.md) — exact flags, endpoints, search grammar, and 22-column Parquet schema.
 - **Agent skills ([`skills/kura-setup`](skills/kura-setup/SKILL.md), [`skills/kura-debug`](skills/kura-debug/SKILL.md))** — installable skills (`npx skills add zenml-io/kura`) for onboarding agents to Kura and debugging traces via MCP/HTTP.
 - [Architecture](docs/ARCHITECTURE.md), [Formal verification](docs/FORMAL_VERIFICATION.md), and [Manifest scaling](docs/MANIFEST_SCALING.md) — internal storage layout, TLA+ protocol proofs, and measured `CURRENT` scaling limits.
@@ -202,7 +202,7 @@ Send real gzipped OpenTelemetry traces from Python (`opentelemetry-sdk`):
 uv run examples/otel_agent_demo.py --endpoint http://127.0.0.1:8080/v1/traces
 ```
 
-Move traces into Kitaru as sessions with the importer script [examples/kura_kitaru_importer.py](examples/kura_kitaru_importer.py), from a JSONL export or a filtered live query: see [docs/kitaru-importer.md](docs/kitaru-importer.md). Send Kitaru's scores back as Kura annotations ([examples/kura_kitaru_writeback.py](examples/kura_kitaru_writeback.py)) and turn Kitaru's tool-order checks into Kura saved rules ([examples/kura_kitaru_rules.py](examples/kura_kitaru_rules.py)): see [docs/kitaru-writeback.md](docs/kitaru-writeback.md).
+Move traces into Kitaru as sessions with the importer script [examples/kura_kitaru_importer.py](examples/kura_kitaru_importer.py), from a JSONL export or a filtered live query: see [docs/kitaru-importer.md](docs/kitaru-importer.md). Send Kitaru's scores back as Kura annotations ([examples/kura_kitaru_writeback.py](examples/kura_kitaru_writeback.py)) and turn Kitaru's tool-order checks into Kura saved rules ([examples/kura_kitaru_rules.py](examples/kura_kitaru_rules.py)): see [docs/kitaru-writeback.md](docs/kitaru-writeback.md). Each script needs only a least-privilege token (`KURA_ANNOTATE_TOKEN` for the write-back, `KURA_RULES_TOKEN` for rules), and neither token can delete traces.
 
 Run complex text + metadata searches (`POST /v1/search`) or query live runs directly from **DuckDB** with zero ETL:
 

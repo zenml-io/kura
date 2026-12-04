@@ -137,7 +137,7 @@ class Service:
 
     name: str
     base_url: str
-    token: str = ""
+    token: str = field(default="", repr=False)
     token_env: str = ""
     role_hint: str = ""
     max_retries: int = 5

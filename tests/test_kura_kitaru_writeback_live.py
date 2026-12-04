@@ -15,7 +15,16 @@ from typing import Any
 
 import httpx
 import pytest
-from kura_kitaru_support import ADMIN_TOKEN, READ_TOKEN, export_all, kura_binary, real_kura, ulid
+from kura_kitaru_support import (
+    ADMIN_TOKEN,
+    ANNOTATE_TOKEN,
+    READ_TOKEN,
+    RULES_TOKEN,
+    export_all,
+    kura_binary,
+    real_kura,
+    ulid,
+)
 from kura_kitaru_writeback_support import (
     CHECKS,
     kitaru_failures,
@@ -41,7 +50,8 @@ def kura(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         httpx.post(f"{url}/v1/ingest", json=policy_batch(), headers=ADMIN, timeout=30).raise_for_status()
         monkeypatch.setenv("KURA_URL", url)
         monkeypatch.setenv("KURA_ADMIN_TOKEN", ADMIN_TOKEN)
-        monkeypatch.delenv("KURA_TOKEN", raising=False)
+        for name in ("KURA_TOKEN", "KURA_ANNOTATE_TOKEN", "KURA_RULES_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
         yield url
 
 
@@ -293,3 +303,47 @@ def test_settled_for_ms_zero_and_long_names_are_accepted_by_kura(kura: str, tmp_
     capsys.readouterr()
     saved = httpx.get(f"{kura}/v1/rules", headers=READ, timeout=30).json()["rules"]
     assert len(saved) == 2 and {r.get("settled_for_ms") for r in saved} == {0}
+
+
+# ------------------------------------------------------ least-privilege roles
+
+
+def test_annotate_and_rules_tokens_write_only_what_their_role_allows(monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path, capsys) -> None:
+    assert BINARY is not None
+    with real_kura(BINARY, ("--annotate-token", ANNOTATE_TOKEN, "--rules-token", RULES_TOKEN)) as url:
+        httpx.post(f"{url}/v1/ingest", json=policy_batch(), headers=ADMIN, timeout=30).raise_for_status()
+        monkeypatch.setenv("KURA_URL", url)
+        for name in ("KURA_ADMIN_TOKEN", "KURA_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("KURA_ANNOTATE_TOKEN", ANNOTATE_TOKEN)
+        monkeypatch.setenv("KURA_RULES_TOKEN", RULES_TOKEN)
+        rows = exported_rows(url)
+
+        # The write-back reads each target first (read role) and then writes (annotate role).
+        snapshot = snapshot_from(kitaru_sessions(rows))
+        assert write_back(url, snapshot)["annotations_written"] == len(snapshot["evaluations"]) == 32
+
+        # The rules script saves and backfills with the rules token alone.
+        checks = tmp_path / "checks.json"
+        checks.write_text(json.dumps(CHECKS))
+        assert rules.main(["apply", "--checks-file", str(checks), "--backfill"]) == 0
+        assert json.loads(capsys.readouterr().out)["rules"]
+
+        trace_id = rows[0]["trace_id"]
+        refused = [
+            ("POST", "/v1/admin/delete", {"trace_id": trace_id}),
+            ("POST", "/v1/admin/retention", {"retention_days": 1}),
+            ("POST", "/v1/admin/gc", {}),
+            ("POST", "/v1/compact", {}),
+            ("POST", "/v1/ingest", policy_batch()),
+        ]
+        for token, other_write in [(ANNOTATE_TOKEN, ("PUT", "/v1/rules/sneaky", CHECKS[0])),
+                                   (RULES_TOKEN, ("POST", "/v1/annotations", [{"trace_id": trace_id, "key": "x",
+                                                                               "label": "y"}]))]:
+            for method, path, body in [*refused, other_write]:
+                response = httpx.request(method, f"{url}{path}", json=body, timeout=30,
+                                         headers={"Authorization": f"Bearer {token}"})
+                assert response.status_code == 403, (token, method, path, response.text)
+        # Nothing was erased or added behind the refusals.
+        assert len(exported_rows(url)) == len(rows)

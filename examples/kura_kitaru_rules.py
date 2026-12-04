@@ -21,8 +21,8 @@ the reason, never approximated.
     uv run examples/kura_kitaru_rules.py apply --rules-file rules.json --backfill
 
 URLs come only from `--kura-url` / `KURA_URL` and `--kitaru-url` / `KITARU_API_URL`;
-tokens only from `KURA_ADMIN_TOKEN` (or `KURA_TOKEN`) and `KITARU_API_KEY` (or
-`KITARU_API_TOKEN`). The mapping is written down in `docs/kitaru-writeback.md`.
+tokens only from `KURA_RULES_TOKEN` (else `KURA_TOKEN`, else `KURA_ADMIN_TOKEN`) and
+`KITARU_API_KEY` (or `KITARU_API_TOKEN`). The mapping is written down in `docs/kitaru-writeback.md`.
 """
 
 from __future__ import annotations
@@ -46,7 +46,8 @@ from kura_kitaru_http import (  # noqa: E402
 )
 
 KURA_URL_ENV, DEFAULT_KURA_URL = "KURA_URL", "http://127.0.0.1:18095"
-KURA_TOKEN_ENVS = ("KURA_ADMIN_TOKEN", "KURA_TOKEN")
+# A least-privilege `rules` token first; `KURA_ADMIN_TOKEN` still works for older setups.
+KURA_TOKEN_ENVS = ("KURA_RULES_TOKEN", "KURA_TOKEN", "KURA_ADMIN_TOKEN")
 KITARU_URL_ENV = "KITARU_API_URL"
 KITARU_TOKEN_ENVS = ("KITARU_API_KEY", "KITARU_API_TOKEN")
 RULES_FORMAT = "kura-rules-from-kitaru/v1"
@@ -378,7 +379,7 @@ def load_rules(data: Any) -> list[dict[str, Any]]:
 def kura_service(url: str | None) -> Service:
     name, token = env_token(KURA_TOKEN_ENVS)
     return Service("Kura", resolve_base_url(url, KURA_URL_ENV, DEFAULT_KURA_URL, "--kura-url"), token,
-                   name or KURA_TOKEN_ENVS[0], "admin role (PUT /v1/rules needs it; dry-run needs read)")
+                   name or KURA_TOKEN_ENVS[0], "rules or admin role (PUT /v1/rules needs it; dry-run needs read)")
 
 
 def fetch_experiment_checks(url: str | None, experiment_id: str) -> list[Any]:

@@ -17,7 +17,7 @@ Phase 1 baselines (50,016 spans, 1.27 GB raw payloads, 20 ms simulated S3 RTT) s
 
 ## Usage (caller's view)
 
-One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required). Every route except `/`, `/v1/healthz`, and `/v1/readyz` needs a bearer token with the right role (`ingest`, `read`, or `admin`) whenever Kura listens off loopback or has tokens configured; `kura-engine/src/auth.rs` holds the route-to-role table and `access_log.rs` the per-request access log:
+One Rust binary (`kura`) pointed at an S3 bucket and prefix (no Postgres required). Every route except `/`, `/v1/healthz`, and `/v1/readyz` needs a bearer token with the right role (`ingest`, `read`, `annotate`, `rules`, or `admin`) whenever Kura listens off loopback or has tokens configured; `kura-engine/src/auth.rs` holds the route-to-role table and `access_log.rs` the per-request access log:
 
 ```text
 POST /v1/traces                 OTLP/protobuf (gzip/zstd, returns ExportTraceServiceResponse) or OTLP/JSON → 200 after durable S3 commit
