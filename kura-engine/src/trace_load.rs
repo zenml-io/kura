@@ -10,7 +10,7 @@
 use futures::stream::{self, StreamExt, TryStreamExt};
 use roaring::RoaringBitmap;
 
-use crate::bloom_load::hydrate_blooms;
+use crate::bloom_load::{load_blooms, QueryBlooms};
 use crate::catalog::Manifest;
 use crate::dedup::{has_repeats, live_intervals, superseded, Superseded};
 use crate::model::{Result, Span, ThreadId, TraceId, TraceSpan};
@@ -29,11 +29,27 @@ enum Target<'a> {
 }
 
 impl Target<'_> {
-    fn may_be_in(self, run: &RunRef) -> bool {
+    /// What `CURRENT` alone says: the run's `[min..=max]` id bounds and any inline filter.
+    fn in_bounds(self, run: &RunRef) -> bool {
         match self {
             Target::Trace(tid) => run.may_contain_trace(tid),
             Target::Thread(th) => run.may_contain_thread(&th.0),
         }
+    }
+
+    fn may_be_in(self, run: &RunRef, blooms: &QueryBlooms) -> bool {
+        match self {
+            Target::Trace(tid) => blooms.may_contain_trace(run, tid),
+            Target::Thread(th) => blooms.may_contain_thread(run, &th.0),
+        }
+    }
+
+    /// The runs that may hold the target: id bounds first, so a cold lookup loads Bloom frames
+    /// only for runs whose bounds can match, then each loaded frame.
+    async fn candidate_runs<'m>(self, io: &RunIo, manifest: &'m Manifest) -> Vec<&'m RunRef> {
+        let bounded: Vec<&RunRef> = manifest.live_runs.iter().filter(|r| self.in_bounds(r)).collect();
+        let blooms = load_blooms(io, bounded.iter().copied()).await;
+        bounded.into_iter().filter(|r| self.may_be_in(r, &blooms)).collect()
     }
 
     fn intervals(self, routes: &RoutesSidecar, mask: Option<&RoaringBitmap>) -> Option<Vec<(u32, u32)>> {
@@ -98,9 +114,8 @@ async fn gather_trace_spans(
     target: Target<'_>,
     dd: Option<&Superseded>,
 ) -> Result<Vec<TraceSpan>> {
-    hydrate_blooms(io, &manifest.live_runs).await;
     let mut futs = Vec::new();
-    for r in manifest.live_runs.iter().filter(|r| target.may_be_in(r)) {
+    for r in target.candidate_runs(io, manifest).await {
         futs.push(trace_spans_in_run(io, r, target, dd.and_then(|d| d.mask(r))));
     }
     let results: Vec<Vec<TraceSpan>> = stream::iter(futs)
@@ -121,9 +136,8 @@ async fn gather_full_spans(
     target: Target<'_>,
     dd: Option<&Superseded>,
 ) -> Result<Vec<Span>> {
-    hydrate_blooms(io, &manifest.live_runs).await;
     let mut futs = Vec::new();
-    for r in manifest.live_runs.iter().filter(|r| target.may_be_in(r)) {
+    for r in target.candidate_runs(io, manifest).await {
         futs.push(full_spans_in_run(io, r, target, dd.and_then(|d| d.mask(r))));
     }
     let results: Vec<Vec<Span>> = stream::iter(futs)

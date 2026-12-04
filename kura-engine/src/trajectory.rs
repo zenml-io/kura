@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::bloom_load::{load_blooms, load_blooms_for_threads, load_blooms_for_traces, QueryBlooms};
 use crate::catalog::{effective_annotations, Manifest};
 use crate::model::{
     Annotation, KuraError, Result, ScoreCmp, ScoreFilter, Span,
@@ -235,9 +236,6 @@ pub(crate) async fn scan_trace_patterns(
     only: Option<&HashSet<TraceId>>,
 ) -> Result<TraceScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
-    if only.is_some() || req.window_start_ms.is_some() || req.window_end_ms.is_some() {
-        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
-    }
     if let Some(ref sf) = req.score_filter {
         validate_score_filter(sf)?;
     }
@@ -286,8 +284,12 @@ pub(crate) async fn scan_trace_patterns(
     let has_window = req.window_start_ms.is_some() || req.window_end_ms.is_some();
     let mut primary_runs = Vec::new();
     let mut secondary_runs = Vec::new();
+    let only_blooms = match only {
+        Some(set) => load_blooms_for_traces(io, &manifest.live_runs, set.iter()).await,
+        None => QueryBlooms::default(),
+    };
     for run in &manifest.live_runs {
-        if only.is_some_and(|set| !set.iter().any(|&t| run.may_contain_trace(t))) {
+        if only.is_some_and(|set| !set.iter().any(|&t| only_blooms.may_contain_trace(run, t))) {
             continue;
         }
         let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
@@ -348,11 +350,16 @@ pub(crate) async fn scan_trace_patterns(
     // via Bloom pruning so a trace split across runs is NEVER cut in half before or after compaction.
     if has_window && !traces.is_empty() && !secondary_runs.is_empty() {
         let candidate_tids: Vec<TraceId> = traces.keys().copied().collect();
+        let sec_blooms = load_blooms(
+            io,
+            secondary_runs.iter().copied().filter(|r| candidate_tids.iter().any(|&t| r.may_contain_trace(t))),
+        )
+        .await;
         for run in secondary_runs {
             let matching_tids: Vec<TraceId> = candidate_tids
                 .iter()
                 .copied()
-                .filter(|&tid| run.may_contain_trace(tid))
+                .filter(|&tid| sec_blooms.may_contain_trace(run, tid))
                 .collect();
             if matching_tids.is_empty() {
                 continue;
@@ -731,9 +738,6 @@ pub(crate) async fn scan_thread_patterns(
     only: Option<&HashSet<String>>,
 ) -> Result<ThreadScan> {
     let dd = crate::dedup::superseded(io, manifest).await?;
-    if only.is_some() || req.window_start_ms.is_some() || req.window_end_ms.is_some() {
-        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
-    }
     if let (Some(ws), Some(we)) = (req.window_start_ms, req.window_end_ms) {
         if ws > we {
             return Err(KuraError::InvalidInput(format!(
@@ -772,8 +776,12 @@ pub(crate) async fn scan_thread_patterns(
     let has_window = req.window_start_ms.is_some() || req.window_end_ms.is_some();
     let mut primary_runs = Vec::new();
     let mut secondary_runs = Vec::new();
+    let only_blooms = match only {
+        Some(set) => load_blooms_for_threads(io, &manifest.live_runs, set.iter()).await,
+        None => QueryBlooms::default(),
+    };
     for run in &manifest.live_runs {
-        if only.is_some_and(|set| !set.iter().any(|th| run.may_contain_thread(th))) {
+        if only.is_some_and(|set| !set.iter().any(|th| only_blooms.may_contain_thread(run, th))) {
             continue;
         }
         let overlaps = req.window_start_ms.map_or(true, |ws| run.max_start_ms >= ws)
@@ -886,8 +894,13 @@ pub(crate) async fn scan_thread_patterns(
     // Phase 2: complete multi-run candidate threads across non-overlapping runs via Bloom pruning.
     if has_window && !threads.is_empty() && !secondary_runs.is_empty() {
         let candidate_threads: HashSet<String> = threads.keys().cloned().collect();
+        let sec_blooms = load_blooms(
+            io,
+            secondary_runs.iter().copied().filter(|r| candidate_threads.iter().any(|th| r.may_contain_thread(th))),
+        )
+        .await;
         for run in secondary_runs {
-            if !candidate_threads.iter().any(|th| run.may_contain_thread(th)) {
+            if !candidate_threads.iter().any(|th| sec_blooms.may_contain_thread(run, th)) {
                 continue;
             }
             let routes = load_routes(io, run).await?;

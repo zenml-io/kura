@@ -152,9 +152,9 @@ What each binary does with the other's data:
 | :--- | :--- | :--- |
 | New binary reads an old `CURRENT` | Runs with inline filters use them, exactly as before. | Same answers, same speed. |
 | New writer adopts an old `CURRENT` | Old runs keep their inline filters (their `.krun` has no frame). New WAL runs, compaction outputs and rewrites carry a frame and no inline filters. | `CURRENT` shrinks as compaction rewrites old runs. |
-| New replica restarts | It loads every run's frame in the background (one small range read per run, 64 at a time) and on demand before a trace or thread lookup. Frames are cached by object range in RAM and NVMe and never go stale. | The first lookup after a cold start may wait for those reads (see [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md)). |
-| Old binary reads a new `CURRENT` | It ignores `routes_bloom_len` and finds no inline filters, so it treats every new-format run as "may contain this trace". | Same answers, but trace and thread lookups read every new-format run's `routes`, and a GDPR delete by an old writer reads every such run in full. |
-| Old writer takes over a new `CURRENT` | Its first commit rewrites `CURRENT` without `routes_bloom_len` (it does not know the field). Runs it writes carry inline filters. | Old binaries never prune those runs. After re-upgrading, the new binary reads the last 64 KiB of each such run's `routes` once, finds the frame (checksum-verified), and prunes again. Answers stay correct throughout. |
+| New replica restarts | It loads every run's frame in the background (one small range read per run, 64 at a time) and, on demand, the frames of the runs whose trace-id or thread-id range can hold the id a lookup asks for. Frames are cached by object range in RAM (inside `--cache-mb`) and NVMe and never go stale; a replica that reloads `CURRENT` keeps the cached frames of every run it still lists. | The first lookup after a cold start may wait for those reads (see [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md)). |
+| Old binary reads a new `CURRENT` | It ignores `routes_bloom_len` and finds no inline filters. It still skips runs whose `[min..max]` trace-id or thread-id range cannot hold the id, so it does not read every run, but every new-format run whose range can hold it counts as "may contain this trace". | Same answers, but trace and thread lookups read the `routes` of every new-format run whose id range overlaps, and a GDPR delete by an old writer reads every such run in full. |
+| Old writer takes over a new `CURRENT` | It drops `routes_bloom_len` at once: the fencing write in `Catalog::open` at startup already rewrites `CURRENT` with the fields it knows, before its first commit. Runs it writes carry inline filters. | Old binaries prune new-format runs by id range only. After re-upgrading, the new binary reads the last 64 KiB of each such run's `routes` once, finds the frame (checksum-verified), and prunes again. Answers stay correct throughout. |
 
 No flag is needed: every mix of versions returns the same answers. The order only matters for speed.
 
@@ -164,13 +164,13 @@ No flag is needed: every mix of versions returns the same answers. The order onl
 2. Then restart the writer on the new binary. From its first commit, new runs carry frames. Old replicas still answer correctly, but without pruning for new runs, which is why they go first.
 3. Optional: `POST /v1/compact` to rewrite small WAL runs sooner. Compacted runs written by older binaries keep their inline filters until retention or a rewrite removes them.
 
-**Rollback:** stop the new writer and start the old one, then roll back the replicas. Expect slower trace and thread lookups on new-format runs, because old binaries cannot prune them. WAL runs get inline filters again when the old writer compacts them; full compacted runs are never re-compacted, so they stay unpruned on old binaries until retention or a GDPR rewrite replaces them. Nothing needs to be repaired by hand, nothing is lost, and upgrading again restores pruning (see the table).
+**Rollback:** stop the new writer and start the old one, then roll back the replicas. The old writer removes `routes_bloom_len` from `CURRENT` as soon as it starts (its startup fencing write), not at its first commit. Expect slower trace and thread lookups on new-format runs: old binaries cannot use their Bloom frames, though they still skip every run whose `[min..max]` id range cannot hold the id, so a lookup reads only the new-format runs whose range overlaps it, not every run. WAL runs get inline filters again when the old writer compacts them; full compacted runs are never re-compacted, so they stay unpruned on old binaries until retention or a GDPR rewrite replaces them. Nothing needs to be repaired by hand, nothing is lost, and upgrading again restores pruning (see the table).
 
 ## Tune caching
 
 Kura uses a two-tier byte-range cache for immutable `.krun` objects:
 
-1. **In-memory cache (`--cache-mb`, default `512`):** Keeps decoded sidecars and hot byte ranges in RAM. Newly ingested WAL objects enter RAM write-through on commit, so fresh reads make zero S3 GETs.
+1. **In-memory cache (`--cache-mb`, default `512`):** Keeps decoded sidecars (including each run's decoded Bloom frame, about 48 KiB for a full run) and hot byte ranges in RAM. Newly ingested WAL objects enter RAM write-through on commit, so fresh reads make zero S3 GETs.
 2. **NVMe disk cache (`--disk-cache-dir`, `--disk-cache-mb`, default `2048`):** Persists CRC32-verified byte ranges across process restarts in S3 mode. After a container restart, warm queries read from NVMe with zero S3 GETs and zero S3 HEADs. (`--disk-cache-dir` is unused in `--data-dir` mode.)
 
 ## Lock down authentication

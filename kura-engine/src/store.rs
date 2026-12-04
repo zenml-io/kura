@@ -1,9 +1,10 @@
 //! S3 object-storage wrapper with explicit conditional PUTs (PutOutcome per request, bounded 409 retries to CasOutcome),
 //! and a byte-weighted immutable range cache (zero warm S3 GETs or HEADs).
 
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,6 +15,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use object_store::{ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig, UpdateVersion};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 use crate::disk_cache::DiskRangeCache;
 use crate::local_store::LocalCasStore;
@@ -79,11 +81,24 @@ struct RangeKey {
     len: u64,
 }
 
+/// A decoded value is keyed by its byte range AND its Rust type, so two readers that decode the
+/// same range into different types (`routes` as `RoutesSidecar`, and the end of `routes` searched
+/// for a Bloom frame) each keep their own entry instead of evicting each other.
+type DecodedKey = (RangeKey, TypeId);
+type Erased = Arc<dyn Any + Send + Sync>;
+
 pub(crate) struct RunIo {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     cache: Cache<RangeKey, Bytes>,
-    decoded_cache: Cache<RangeKey, (Arc<dyn Any + Send + Sync>, u32)>,
+    decoded_cache: Cache<DecodedKey, (Erased, u32)>,
+    /// Reads in progress through [`RunIo::get_decoded_shared`], one per `(range, type)`, so
+    /// concurrent callers share one read and decode.
+    inflight: Mutex<HashMap<DecodedKey, Arc<OnceCell<Erased>>>>,
+    /// Run ids revoked in the newest `CURRENT` this node installed (`Catalog::install_view` keeps
+    /// it current). Lets readers that hold only a `RunIo` and an older pinned snapshot refuse to
+    /// (re)load a GDPR-revoked run's data into the cache.
+    revoked_runs: RwLock<Arc<HashSet<String>>>,
     disk_cache: Option<Arc<DiskRangeCache>>,
     max_cache_entry_bytes: u64,
     metrics: Arc<Metrics>,
@@ -210,13 +225,15 @@ impl RunIo {
             .build();
         let decoded_cache = Cache::builder()
             .max_capacity(max_bytes / 2)
-            .weigher(|_k: &RangeKey, v: &(Arc<dyn Any + Send + Sync>, u32)| -> u32 { v.1 })
+            .weigher(|_k: &DecodedKey, v: &(Erased, u32)| -> u32 { v.1 })
             .build();
         Self {
             store,
             prefix,
             cache,
             decoded_cache,
+            inflight: Mutex::default(),
+            revoked_runs: RwLock::default(),
             disk_cache,
             // Avoid letting a single 200 MB stress trace evict all cached sidecars
             max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
@@ -258,9 +275,10 @@ impl RunIo {
         self.cache.entry_count() + self.decoded_cache.entry_count()
     }
 
-    /// Look up or decode-and-cache a parsed immutable sidecar keyed by `(object_key, start, len)`.
-    /// CPU-bound Zstd/bincode decoding runs on `tokio::task::spawn_blocking` so multi-run queries
-    /// (e.g. 20 runs at 1M spans) parallelize across CPU cores without blocking async I/O.
+    /// Look up or decode-and-cache a parsed immutable sidecar keyed by `(object_key, start, len)`
+    /// and its type. CPU-bound Zstd/bincode decoding runs on `tokio::task::spawn_blocking` so
+    /// multi-run queries (e.g. 20 runs at 1M spans) parallelize across CPU cores without blocking
+    /// async I/O.
     pub(crate) async fn get_decoded_cached<T, F>(
         &self,
         key: &str,
@@ -272,17 +290,32 @@ impl RunIo {
         T: Send + Sync + 'static,
         F: FnOnce(&[u8]) -> Result<(T, usize)> + Send + 'static,
     {
-        let rk = RangeKey {
-            key: key.to_string(),
-            start,
-            len,
-        };
-        if let Some((val, _)) = self.decoded_cache.get(&rk) {
-            if let Ok(typed) = val.downcast::<T>() {
-                self.metrics.inc_decoded_hit();
-                return Ok(typed);
-            }
+        let dk = decoded_key::<T>(key, start, len);
+        if let Some(hit) = self.decoded_hit::<T>(&dk) {
+            return Ok(hit);
         }
+        let (arc, weight) = self.read_and_decode(key, start, len, decode_fn).await?;
+        if (weight as u64) <= self.max_cache_entry_bytes {
+            let erased: Erased = arc.clone();
+            self.decoded_cache.insert(dk, (erased, weight));
+        }
+        Ok(arc)
+    }
+
+    fn decoded_hit<T: Send + Sync + 'static>(&self, dk: &DecodedKey) -> Option<Arc<T>> {
+        let (val, _) = self.decoded_cache.get(dk)?;
+        let typed = val.downcast::<T>().ok()?;
+        self.metrics.inc_decoded_hit();
+        Some(typed)
+    }
+
+    /// Read `[start..start+len)` (RAM, NVMe, then the object store) and decode it off the async
+    /// runtime. Returns the value and its cache weight; caches only the raw bytes.
+    async fn read_and_decode<T, F>(&self, key: &str, start: u64, len: u64, decode_fn: F) -> Result<(Arc<T>, u32)>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&[u8]) -> Result<(T, usize)> + Send + 'static,
+    {
         let raw = self.get_range_cached(key, start, len).await?;
         let decoded_res = tokio::task::spawn_blocking(move || decode_fn(&raw))
             .await
@@ -291,20 +324,84 @@ impl RunIo {
             Ok(pair) => pair,
             Err(e) => {
                 // Evict potentially corrupt RAM/NVMe cache entries so subsequent requests re-fetch from S3.
-                self.cache.invalidate(&rk);
+                self.cache.invalidate(&RangeKey { key: key.to_string(), start, len });
                 if let Some(ref disk) = self.disk_cache {
                     disk.invalidate(key, start, len);
                 }
                 return Err(e);
             }
         };
-        let arc = Arc::new(decoded);
-        let weight = est_bytes.clamp(64, u32::MAX as usize) as u32;
-        if (weight as u64) <= self.max_cache_entry_bytes {
-            let erased: Arc<dyn Any + Send + Sync> = arc.clone();
-            self.decoded_cache.insert(rk, (erased, weight));
+        Ok((Arc::new(decoded), est_bytes.clamp(64, u32::MAX as usize) as u32))
+    }
+
+    /// Like [`RunIo::get_decoded_cached`], for a value many queries want at once (a run's Bloom
+    /// frame on a cold start, `bloom_load.rs`), with two additions:
+    /// - single flight: concurrent callers for the same `(range, T)` wait for one read and decode
+    ///   instead of each sending its own range GET;
+    /// - `admit` (e.g. "this run is not revoked") is asked before anything is read or served, and
+    ///   again after the value is cached. If it says no, nothing is read and `None` comes back;
+    ///   if it turns false during the read, the value is not served and every cache entry of
+    ///   `key` is evicted, so a revoked run's bytes are never (re)admitted by a late read.
+    pub(crate) async fn get_decoded_shared<T, F>(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+        admit: impl Fn() -> bool,
+        decode_fn: F,
+    ) -> Result<Option<Arc<T>>>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce(&[u8]) -> Result<(T, usize)> + Send + 'static,
+    {
+        if !admit() {
+            return Ok(None);
         }
-        Ok(arc)
+        let dk = decoded_key::<T>(key, start, len);
+        if let Some(hit) = self.decoded_hit::<T>(&dk) {
+            return Ok(Some(hit));
+        }
+        let cell = self.inflight.lock().unwrap().entry(dk.clone()).or_default().clone();
+        let _done = InflightGuard { io: self, key: &dk, cell: &cell };
+        let erased = cell
+            .get_or_try_init(|| async {
+                // A flight that finished between the cache check above and joining this one.
+                if let Some((val, _)) = self.decoded_cache.get(&dk) {
+                    return Ok(val);
+                }
+                let (arc, weight) = self.read_and_decode(key, start, len, decode_fn).await?;
+                let erased: Erased = arc;
+                if admit() && (weight as u64) <= self.max_cache_entry_bytes {
+                    self.decoded_cache.insert(dk.clone(), (erased.clone(), weight));
+                }
+                Ok::<_, KuraError>(erased)
+            })
+            .await?
+            .clone();
+        // Re-checked after the insert: either this sees the revocation, or the revocation's own
+        // `invalidate_key` runs after the insert and removes it.
+        if !admit() {
+            self.invalidate_key(key);
+            return Ok(None);
+        }
+        Ok(erased.downcast::<T>().ok())
+    }
+
+    /// Whether RAM (raw or decoded) holds any entry of `key`.
+    #[cfg(test)]
+    pub(crate) fn ram_has_key(&self, key: &str) -> bool {
+        self.cache.iter().any(|(k, _)| k.key == key) || self.decoded_cache.iter().any(|(k, _)| k.0.key == key)
+    }
+
+    /// Record the run ids revoked in the `CURRENT` this node just installed.
+    pub(crate) fn set_revoked_runs(&self, ids: &[String]) {
+        let set: HashSet<String> = ids.iter().cloned().collect();
+        *self.revoked_runs.write().unwrap() = Arc::new(set);
+    }
+
+    /// True when the newest installed `CURRENT` revokes `run_id` (GDPR / PII erasure).
+    pub(crate) fn is_run_revoked(&self, run_id: &str) -> bool {
+        self.revoked_runs.read().unwrap().contains(run_id)
     }
 
     /// Admit an immutable byte range into the local cache (write-through for fresh WAL runs).
@@ -568,10 +665,10 @@ impl RunIo {
         for rk in raw_keys {
             self.cache.invalidate(&rk);
         }
-        let dec_keys: Vec<RangeKey> = self
+        let dec_keys: Vec<DecodedKey> = self
             .decoded_cache
             .iter()
-            .filter_map(|(k, _)| (k.key == key).then(|| (*k).clone()))
+            .filter_map(|(k, _)| (k.0.key == key).then(|| (*k).clone()))
             .collect();
         for rk in dec_keys {
             self.decoded_cache.invalidate(&rk);
@@ -627,14 +724,6 @@ pub(crate) fn is_http_conflict(err: &(dyn std::error::Error + 'static)) -> bool 
 }
 
 impl RunIo {
-    /// The value [`RunIo::get_decoded_cached`] stored for exactly this range, if still cached.
-    pub(crate) fn get_decoded_if_cached<T: Send + Sync + 'static>(&self, key: &str, start: u64, len: u64) -> Option<Arc<T>> {
-        let (val, _) = self.decoded_cache.get(&RangeKey { key: key.to_string(), start, len })?;
-        let typed = val.downcast::<T>().ok()?;
-        self.metrics.inc_decoded_hit();
-        Some(typed)
-    }
-
     /// Bytes of exactly `[start..start+len)` if RAM or the NVMe cache already holds that range
     /// (an NVMe hit is promoted to RAM). Never contacts the object store, so a reader can cut a
     /// small piece (a run's Bloom frame, `bloom_load.rs`) out of a larger range it already holds.
@@ -650,5 +739,26 @@ impl RunIo {
             self.cache.insert(rk, hit.clone());
         }
         Some(hit)
+    }
+}
+
+fn decoded_key<T: 'static>(key: &str, start: u64, len: u64) -> DecodedKey {
+    (RangeKey { key: key.to_string(), start, len }, TypeId::of::<T>())
+}
+
+/// Removes a finished (or cancelled) flight from `RunIo::inflight`, unless a newer flight for the
+/// same key already replaced it.
+struct InflightGuard<'a> {
+    io: &'a RunIo,
+    key: &'a DecodedKey,
+    cell: &'a Arc<OnceCell<Erased>>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.io.inflight.lock().unwrap();
+        if map.get(self.key).is_some_and(|c| Arc::ptr_eq(c, self.cell)) {
+            map.remove(self.key);
+        }
     }
 }

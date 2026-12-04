@@ -335,12 +335,17 @@ pub fn storage_metadata(data: &[u8]) {
             let run = valid_run();
             let frame_len = run.run_ref_json["routes_bloom_len"].as_u64().expect("seed run has a Bloom frame");
             let frame = &run.routes[run.routes.len() - frame_len as usize..];
+            let run_id = run.run_ref_json["id"].as_str().expect("seed run id");
             let bytes = corrupt(frame, false, *layer, rest);
-            if let Ok((blooms, _)) = decode_bloom_frame(&bytes) {
-                // The checksum covers every byte, so an accepted frame is the one written.
-                assert_eq!(bytes, frame, "a changed Bloom frame was accepted");
-                assert!(blooms.thread.might_contain_bytes(b"thread-01"), "Bloom frame lost a thread");
+            if let Ok((blooms, _)) = decode_bloom_frame(run_id, &bytes) {
                 let _ = blooms.trace.might_contain_bytes(rest);
+                // Edits of the written frame: the checksum covers every byte (and the run id), so
+                // an accepted frame is the one written. A raw input (`layer % 4 == 0`) may be any
+                // well-formed frame for this run id, so nothing more is asserted about it.
+                if layer % 4 != 0 {
+                    assert_eq!(bytes, frame, "a changed Bloom frame was accepted");
+                    assert!(blooms.thread.might_contain_bytes(b"thread-01"), "Bloom frame lost a thread");
+                }
             }
         }
         _ => {

@@ -1,33 +1,41 @@
 //! Loading per-run Bloom frames from the `routes` extent of each `.krun` (issue #17).
 //!
 //! `CURRENT` no longer carries Bloom filters for runs written since #17; each run's filters sit
-//! in a small frame at the end of its `routes` extent (`bloom.rs`). The pruning checks
-//! (`RunRef::may_contain_trace` / `may_contain_thread`) are synchronous, so a caller that wants
-//! them to prune first calls [`hydrate_blooms`] on the runs of the snapshot it holds:
+//! in a small frame at the end of its `routes` extent (`bloom.rs`). A query that wants to prune
+//! runs by trace or thread id:
 //!
-//! 1. Runs with inline filters (written before #17) or an already-loaded slot are skipped.
-//! 2. Every other run with a frame gets one range read of exactly that frame, at most
-//!    [`MAX_CONCURRENT_BLOOM_LOADS`] at a time, through `RunIo::get_decoded_cached` (RAM, then
-//!    NVMe, then the object store), or cuts it out of a locally cached `routes` extent.
-//!    `.krun` objects never change, so a cached frame never goes stale; GDPR revocation drops
-//!    the run's cache entries (`RunIo::invalidate_key`).
-//! 3. The decoded frame goes into the run's `RunBloomSlot`, shared by every clone of that
-//!    `RunRef`, so the writer's later manifests (cloned from this one) keep it. Two callers
-//!    loading the same run at once (a cold query racing the startup prefetch) share one read.
+//! 1. narrows the snapshot's runs with what `CURRENT` already says (`RunRef::may_contain_trace`:
+//!    the `[min..=max]` id bounds, plus the inline filters of runs written before #17);
+//! 2. calls [`load_blooms`] on only those runs. Each run that needs its frame gets one range read
+//!    of exactly that frame (at most [`MAX_CONCURRENT_BLOOM_LOADS`] at a time) through
+//!    `RunIo::get_decoded_shared`: RAM, then NVMe, then the object store, with concurrent callers
+//!    for the same run sharing one read. When this node already holds the run's whole `routes`
+//!    extent, the frame is copied out of it instead of being fetched;
+//! 3. prunes with the returned [`QueryBlooms`], which the query drops when it finishes.
 //!
-//! Callers hold the pinned `Arc<Manifest>` whose runs they pass in for the whole call, so
-//! retirement and GC cannot delete those objects meanwhile (the same `PinRead` rule as every
-//! other sidecar read, see `formal/KuraManifestProtocol.tla`). Nothing here ever turns a "may
-//! match" into "no match": a frame that fails to load leaves the run unpruned.
+//! Decoded frames live only in `RunIo`'s decoded cache, which is bounded by `--cache-mb` and
+//! keyed by `(object key, byte range, type)`. Nothing is stored on `RunRef`, so a `Manifest`
+//! never pins decoded filters, and a replica that installs a new `CURRENT` keeps every cached
+//! frame of the runs it still lists. `.krun` objects never change, so a cached frame never goes
+//! stale.
+//!
+//! GDPR revocation: no frame of a run that the newest installed `CURRENT` revokes is read or
+//! served, even through an older pinned snapshot, and a read that races the revocation is not
+//! cached (`RunIo::is_run_revoked`, checked by `get_decoded_shared` before the read and after
+//! the insert). Callers hold the pinned `Arc<Manifest>` whose runs they pass in for the whole call,
+//! so retirement and GC cannot delete those objects meanwhile (the `PinRead` rule in
+//! `formal/KuraManifestProtocol.tla`). Nothing here ever turns a "may match" into "no match": a
+//! frame that cannot be loaded leaves the run unpruned.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use futures::stream::{self, StreamExt};
 
 use crate::bloom::{decode_bloom_frame, find_trailing_bloom_frame, RunBlooms, MAX_BLOOM_FRAME_BYTES};
-use crate::catalog::Manifest;
-use crate::engine::Kura;
-use crate::model::{KuraError, Result};
+use crate::catalog::Catalog;
+use crate::model::{KuraError, Result, TraceId};
 use crate::run::RunRef;
 use crate::store::RunIo;
 
@@ -55,31 +63,74 @@ pub(crate) fn bloom_frame_range(run: &RunRef) -> Result<(u64, u64)> {
     Ok((start, len))
 }
 
-/// Read and decode one run's Bloom frame (cached by immutable object range). When this node
-/// already holds the run's whole `routes` extent locally (RAM or NVMe) but not the frame range,
-/// the frame is cut out of it instead of being fetched again.
-pub(crate) async fn fetch_run_blooms(io: &RunIo, run: &RunRef) -> Result<Arc<RunBlooms>> {
+/// The Bloom frames one query loaded for the runs it prunes, keyed by run id. Held only for the
+/// query; the cache behind it is `RunIo`'s.
+#[derive(Default)]
+pub(crate) struct QueryBlooms(HashMap<String, Arc<RunBlooms>>);
+
+impl QueryBlooms {
+    /// The loaded frame of `run`, if this query loaded one.
+    pub(crate) fn get(&self, run: &RunRef) -> Option<&RunBlooms> {
+        self.0.get(&run.id).map(Arc::as_ref)
+    }
+
+    /// Number of runs whose frame this query loaded.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// False only when `run` certainly holds no span of `trace_id`: `CURRENT`'s bounds and inline
+    /// filter first, then the run's Bloom frame if loaded (a run without one is "may match").
+    pub(crate) fn may_contain_trace(&self, run: &RunRef, trace_id: TraceId) -> bool {
+        run.may_contain_trace(trace_id)
+            && self.get(run).is_none_or(|b| b.trace.might_contain_bytes(&trace_id.0.to_be_bytes()))
+    }
+
+    /// Same as [`QueryBlooms::may_contain_trace`] for a `thread_id`.
+    pub(crate) fn may_contain_thread(&self, run: &RunRef, thread_id: &str) -> bool {
+        run.may_contain_thread(thread_id)
+            && self.get(run).is_none_or(|b| b.thread.might_contain_bytes(thread_id.as_bytes()))
+    }
+}
+
+/// Decode `run`'s frame. A frame that fails to decode (corrupt, truncated, or copied from another
+/// run, which the run-bound checksum rejects) becomes the match-all filters: the run is never
+/// pruned, and the answer is cached so the bad frame is not re-read by every query.
+fn decode_or_match_all(run_id: &str, raw: &[u8]) -> (RunBlooms, usize) {
+    decode_bloom_frame(run_id, raw).unwrap_or_else(|e| {
+        tracing::warn!(run_id, error = %e, "Bloom frame unreadable; run will not be pruned");
+        let all = RunBlooms::match_all();
+        let weight = all.heap_bytes();
+        (all, weight)
+    })
+}
+
+/// Read and decode one run's Bloom frame through `RunIo`'s bounded decoded cache. `None` when
+/// the run is revoked (nothing is read). When this node already holds the run's whole `routes`
+/// extent (RAM or NVMe) but not the frame range, the frame is copied out of it instead of fetched.
+pub(crate) async fn fetch_run_blooms(io: &RunIo, run: &RunRef) -> Result<Option<Arc<RunBlooms>>> {
+    let admit = || !io.is_run_revoked(&run.id);
     if run.routes_bloom_len == 0 {
-        return search_run_blooms(io, run).await;
+        return search_run_blooms(io, run, admit).await;
     }
     let (start, len) = bloom_frame_range(run)?;
-    if let Some(hit) = io.get_decoded_if_cached::<RunBlooms>(&run.object_key, start, len) {
-        return Ok(hit);
-    }
-    if io.get_range_if_cached(&run.object_key, start, len).await.is_none() {
+    if admit() && io.get_range_if_cached(&run.object_key, start, len).await.is_none() {
         if let Some(routes) = io.get_range_if_cached(&run.object_key, run.routes.offset, run.routes.len).await {
             let cut = (start - run.routes.offset) as usize;
-            io.admit_range(&run.object_key, start, routes.slice(cut..cut + len as usize));
+            // A copy, not `Bytes::slice`: a ~48 KiB cached frame must not keep a multi-MB
+            // `routes` buffer alive after the cache evicts `routes`.
+            io.admit_range(&run.object_key, start, Bytes::copy_from_slice(&routes[cut..cut + len as usize]));
         }
     }
-    io.get_decoded_cached(&run.object_key, start, len, decode_bloom_frame).await
+    let id = run.id.clone();
+    io.get_decoded_shared(&run.object_key, start, len, admit, move |raw| Ok(decode_or_match_all(&id, raw))).await
 }
 
 /// A run with no filters in `CURRENT` and no `routes_bloom_len`: either an older writer rewrote
 /// `CURRENT` and dropped the length (the frame is still in the object), or the run predates
 /// Bloom filters. Read the end of `routes` once and look for a frame; finding none gives the
-/// match-all filters, so the run is never pruned and never searched again.
-async fn search_run_blooms(io: &RunIo, run: &RunRef) -> Result<Arc<RunBlooms>> {
+/// match-all filters, so the run is never pruned and never searched again while cached.
+async fn search_run_blooms(io: &RunIo, run: &RunRef, admit: impl Fn() -> bool) -> Result<Option<Arc<RunBlooms>>> {
     let end = run
         .routes
         .offset
@@ -87,59 +138,64 @@ async fn search_run_blooms(io: &RunIo, run: &RunRef) -> Result<Arc<RunBlooms>> {
         .filter(|&e| e <= run.object_bytes && run.routes.len > 0)
         .ok_or_else(|| KuraError::CorruptData(format!("run {}: routes extent outside object", run.id)))?;
     let len = run.routes.len.min(FRAME_SEARCH_BYTES);
-    io.get_decoded_cached(&run.object_key, end - len, len, |tail| {
-        Ok((find_trailing_bloom_frame(tail).unwrap_or_else(RunBlooms::match_all), tail.len() / 2 + 64))
+    let id = run.id.clone();
+    io.get_decoded_shared(&run.object_key, end - len, len, admit, move |tail| {
+        let found = find_trailing_bloom_frame(&id, tail).unwrap_or_else(RunBlooms::match_all);
+        let weight = found.heap_bytes();
+        Ok((found, weight))
     })
     .await
 }
 
-async fn load_one(io: &RunIo, run: &RunRef) {
-    let loaded = run
-        .blooms
-        .load_once(|| async {
-            match fetch_run_blooms(io, run).await {
-                // Corrupt bytes stay corrupt: never prune this run, and stop re-reading the frame.
-                Err(e @ KuraError::CorruptData(_)) => {
-                    tracing::warn!(run_id = %run.id, error = %e, "Bloom frame unreadable; run will not be pruned");
-                    Ok(Arc::new(RunBlooms::match_all()))
-                }
-                other => other,
-            }
-        })
-        .await;
-    // Transient (storage) errors leave the slot empty, so the next query tries again.
-    if let Err(e) = loaded {
-        tracing::debug!(run_id = %run.id, error = %e, "Bloom frame load failed; retrying later");
-    }
+/// Load the Bloom frame of every run in `runs` that has no inline filters, for one query. Never
+/// fails: a run whose frame cannot be read (storage error, revoked run) is simply absent from the
+/// result, so it stays "may match". Pass only runs whose `CURRENT` bounds can match the query's
+/// ids, so a cold lookup reads frames only for those.
+pub(crate) async fn load_blooms<'a>(io: &RunIo, runs: impl IntoIterator<Item = &'a RunRef>) -> QueryBlooms {
+    let loads: Vec<_> = runs.into_iter().filter(|r| r.needs_bloom_frame()).map(|run| load_one(io, run)).collect();
+    let loaded: Vec<(String, Option<Arc<RunBlooms>>)> =
+        stream::iter(loads).buffer_unordered(MAX_CONCURRENT_BLOOM_LOADS).collect().await;
+    QueryBlooms(loaded.into_iter().filter_map(|(id, b)| Some((id, b?))).collect())
 }
 
-/// Load the Bloom frame of every run in `runs` that has one and is not loaded yet. Returns how
-/// many runs needed a load. Never fails: a run whose frame cannot be read stays "may match".
-pub(crate) async fn hydrate_blooms(io: &RunIo, runs: &[RunRef]) -> usize {
-    let missing: Vec<&RunRef> = runs.iter().filter(|r| r.needs_bloom_load()).collect();
-    let n = missing.len();
-    if n > 0 {
-        stream::iter(missing)
-            .for_each_concurrent(MAX_CONCURRENT_BLOOM_LOADS, |run| load_one(io, run))
-            .await;
-    }
-    n
+async fn load_one(io: &RunIo, run: &RunRef) -> (String, Option<Arc<RunBlooms>>) {
+    let blooms = fetch_run_blooms(io, run).await.unwrap_or_else(|e| {
+        tracing::debug!(run_id = %run.id, error = %e, "Bloom frame load failed; run not pruned");
+        None
+    });
+    (run.id.clone(), blooms)
 }
 
-impl Kura {
-    /// Pin the current snapshot and load its runs' Bloom frames before returning it.
-    pub(crate) async fn pin_hydrated(&self) -> Arc<Manifest> {
-        let snap = self.catalog.pin();
-        hydrate_blooms(&self.io, &snap.live_runs).await;
-        snap
-    }
+/// [`load_blooms`] for the runs whose `CURRENT` bounds (and inline filters) admit any of `traces`.
+pub(crate) async fn load_blooms_for_traces<'a>(
+    io: &RunIo,
+    runs: &'a [RunRef],
+    traces: impl IntoIterator<Item = &'a TraceId> + Clone,
+) -> QueryBlooms {
+    load_blooms(io, runs.iter().filter(|r| traces.clone().into_iter().any(|&t| r.may_contain_trace(t)))).await
+}
 
-    /// Load every live run's Bloom frame in the background (call once after `Kura::open`), so
-    /// the first trace lookup after a restart does not pay one frame read per run. The task
-    /// holds the snapshot it reads, which keeps those objects pinned until it finishes.
-    pub fn spawn_bloom_prefetch(&self) -> tokio::task::JoinHandle<usize> {
-        let io = Arc::clone(&self.io);
-        let snap = self.catalog.pin();
-        tokio::spawn(async move { hydrate_blooms(&io, &snap.live_runs).await })
+/// [`load_blooms`] for the runs whose `CURRENT` bounds (and inline filters) admit any of `threads`.
+pub(crate) async fn load_blooms_for_threads<'a, S: AsRef<str> + 'a>(
+    io: &RunIo,
+    runs: &'a [RunRef],
+    threads: impl IntoIterator<Item = &'a S> + Clone,
+) -> QueryBlooms {
+    load_blooms(io, runs.iter().filter(|r| threads.clone().into_iter().any(|t| r.may_contain_thread(t.as_ref())))).await
+}
+
+/// Warm `RunIo`'s cache with every live run's Bloom frame (the startup prefetch, run as a
+/// `Kura` background task). Works in rounds of [`MAX_CONCURRENT_BLOOM_LOADS`] runs and re-pins
+/// the newest snapshot each round, so it never holds an old snapshot (and with it a revoked or
+/// retired object) for longer than one round, and skips runs no longer live. Returns how many
+/// frames were loaded.
+pub(crate) async fn prefetch_blooms(io: &RunIo, catalog: &Catalog) -> usize {
+    let ids: Vec<String> = catalog.pin().live_runs.iter().filter(|r| r.needs_bloom_frame()).map(|r| r.id.clone()).collect();
+    let mut loaded = 0;
+    for round in ids.chunks(MAX_CONCURRENT_BLOOM_LOADS) {
+        let want: HashSet<&str> = round.iter().map(String::as_str).collect();
+        let snap = catalog.pin();
+        loaded += load_blooms(io, snap.live_runs.iter().filter(|r| want.contains(r.id.as_str()))).await.len();
     }
+    loaded
 }

@@ -39,7 +39,7 @@ use crate::engine::Kura;
 use crate::model::{Annotation, AnnotationInput, KuraError, Result, Span, SpanPredicate, ThreadPatternQuery, TraceId, TracePatternHit, TracePatternQuery};
 use crate::paged_search::ExactQuery;
 use crate::rules::{rule_from_spec, MatchMeans, RuleSpec, SavedRule, VERDICT_SOURCE};
-use crate::run::{hash_span_id64, load_routes};
+use crate::run::{hash_span_id64, load_routes, RunRef};
 use crate::rules::RulesDoc;
 use crate::store::RunIo;
 use crate::traj_span::{ordering_outcome, pred_matches, StepAttrs};
@@ -108,12 +108,17 @@ async fn q_scope(
     let exact = ExactQuery::new(io, manifest, crate::search::parse_query(q, now_ms)?, false).await?;
     let (mut traces, mut threads) = (HashSet::new(), HashSet::new());
     let mut verified = 0u64;
-    if only_traces.is_some() || only_threads.is_some() {
-        crate::bloom_load::hydrate_blooms(io, &manifest.live_runs).await;
-    }
+    let in_bounds = |r: &RunRef| {
+        only_traces.is_none_or(|s| s.iter().any(|&t| r.may_contain_trace(t)))
+            && only_threads.is_none_or(|s| s.iter().any(|t| r.may_contain_thread(t)))
+    };
+    let blooms = match only_traces.is_some() || only_threads.is_some() {
+        true => crate::bloom_load::load_blooms(io, manifest.live_runs.iter().filter(|r| in_bounds(r))).await,
+        false => Default::default(),
+    };
     for run in &manifest.live_runs {
-        if only_traces.is_some_and(|s| !s.iter().any(|&t| run.may_contain_trace(t)))
-            || only_threads.is_some_and(|s| !s.iter().any(|t| run.may_contain_thread(t)))
+        if only_traces.is_some_and(|s| !s.iter().any(|&t| blooms.may_contain_trace(run, t)))
+            || only_threads.is_some_and(|s| !s.iter().any(|t| blooms.may_contain_thread(run, t)))
         {
             continue;
         }
@@ -616,9 +621,9 @@ impl Kura {
     /// an annotation target (`valid_thread_target`: blank, padded, too long) are skipped.
     pub(crate) async fn threads_of(&self, snap: &Manifest, traces: &HashSet<TraceId>) -> Result<HashSet<String>> {
         let dd = crate::dedup::superseded(&self.io, snap).await?;
-        crate::bloom_load::hydrate_blooms(&self.io, &snap.live_runs).await;
+        let blooms = crate::bloom_load::load_blooms_for_traces(&self.io, &snap.live_runs, traces.iter()).await;
         let mut out = HashSet::new();
-        for run in snap.live_runs.iter().filter(|r| traces.iter().any(|&t| r.may_contain_trace(t))) {
+        for run in snap.live_runs.iter().filter(|r| traces.iter().any(|&t| blooms.may_contain_trace(r, t))) {
             let routes = load_routes(&self.io, run).await?;
             let n_rows = u32::try_from(run.row_count).unwrap_or(u32::MAX);
             let mut live = roaring::RoaringBitmap::new();

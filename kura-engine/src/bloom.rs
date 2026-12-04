@@ -11,12 +11,12 @@
 //! - Runs written before #17 carry `trace_bloom` / `thread_bloom` inline in `CURRENT`, as base64
 //!   strings (legacy JSON integer arrays still decode).
 //!
-//! A loaded frame is kept in the run's [`RunBloomSlot`], shared by every clone of that
-//! `RunRef`, so the synchronous pruning checks (`RunRef::may_contain_trace`) see it.
-
-use std::sync::Arc;
-
-use tokio::sync::OnceCell;
+//! The frame's checksum covers the run's id as well as its bytes, so a valid frame copied from
+//! one run into another fails to decode instead of pruning with the wrong run's filters.
+//!
+//! A loaded frame is never stored on `RunRef` (that would pin every decoded filter for as long as
+//! any manifest lists the run, outside `--cache-mb`). It lives in `RunIo`'s bounded decoded cache,
+//! and each query collects the frames it needs into a `bloom_load::QueryBlooms`.
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -201,39 +201,6 @@ impl RunBlooms {
     }
 }
 
-/// In-memory home of a run's Bloom frame once loaded (`#[serde(skip)]` on `RunRef`). Clones of a
-/// `RunRef` share one slot, so a manifest built by cloning the previous one keeps what was
-/// loaded. Empty means "not loaded yet": the pruning checks then answer "may match".
-#[derive(Clone, Default)]
-pub(crate) struct RunBloomSlot(Arc<OnceCell<Arc<RunBlooms>>>);
-
-impl RunBloomSlot {
-    pub(crate) fn loaded(blooms: RunBlooms) -> Self {
-        Self(Arc::new(OnceCell::new_with(Some(Arc::new(blooms)))))
-    }
-
-    pub(crate) fn get(&self) -> Option<&RunBlooms> {
-        self.0.get().map(Arc::as_ref)
-    }
-
-    /// Fill the slot with `load`'s value unless it is already filled. Concurrent callers for one
-    /// run (a query and the startup prefetch) share a single `load`; if it fails, the slot stays
-    /// empty and a later call tries again.
-    pub(crate) async fn load_once<F, Fut>(&self, load: F) -> crate::model::Result<()>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = crate::model::Result<Arc<RunBlooms>>>,
-    {
-        self.0.get_or_try_init(load).await.map(|_| ())
-    }
-}
-
-impl std::fmt::Debug for RunBloomSlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() { "RunBloomSlot(loaded)" } else { "RunBloomSlot(empty)" })
-    }
-}
-
 /// zstd skippable-frame magic (any of `0x184D2A50..=0x184D2A5F`): zstd decoders skip the frame.
 const SKIPPABLE_MAGIC: u32 = 0x184D_2A5B;
 /// Payload magic + format version inside the skippable frame.
@@ -246,9 +213,27 @@ pub(crate) const MAX_BLOOM_FRAME_BYTES: u64 = 256 * 1024;
 /// `num_hashes` bound for a stored filter (the writer uses 3..=10); bounds per-lookup work.
 const MAX_NUM_HASHES: u8 = 32;
 
-/// Encode both filters as one zstd skippable frame:
-/// `magic u32 LE | payload_len u32 LE | "KRBL" 0x01 | (k u8, len u32 LE, bits) x2 | blake3[..8]`.
-pub(crate) fn encode_bloom_frame(blooms: &RunBlooms) -> Vec<u8> {
+impl RunBlooms {
+    /// Bytes this value holds in RAM: its weight in `RunIo`'s decoded cache.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.trace.bits.len() + self.thread.bits.len() + 64
+    }
+}
+
+/// First 8 bytes of `blake3(len(run_id) u32 LE | run_id | body)`. Binding the run id means a frame
+/// that is valid for run A does not verify as run B's.
+fn frame_checksum(run_id: &str, body: &[u8]) -> [u8; CHECKSUM_LEN] {
+    let mut h = blake3::Hasher::new();
+    h.update(&(run_id.len() as u32).to_le_bytes());
+    h.update(run_id.as_bytes());
+    h.update(body);
+    h.finalize().as_bytes()[..CHECKSUM_LEN].try_into().unwrap()
+}
+
+/// Encode both filters of run `run_id` as one zstd skippable frame:
+/// `magic u32 LE | payload_len u32 LE | "KRBL" 0x01 | (k u8, len u32 LE, bits) x2 | checksum`,
+/// where `checksum` is [`frame_checksum`] over the run id and everything after the header.
+pub(crate) fn encode_bloom_frame(run_id: &str, blooms: &RunBlooms) -> Vec<u8> {
     let mut payload = Vec::with_capacity(32 + blooms.trace.bits.len() + blooms.thread.bits.len());
     payload.extend_from_slice(BLOOM_FRAME_MAGIC);
     for b in [&blooms.trace, &blooms.thread] {
@@ -256,8 +241,8 @@ pub(crate) fn encode_bloom_frame(blooms: &RunBlooms) -> Vec<u8> {
         payload.extend_from_slice(&(b.bits.len() as u32).to_le_bytes());
         payload.extend_from_slice(&b.bits);
     }
-    let sum = blake3::hash(&payload);
-    payload.extend_from_slice(&sum.as_bytes()[..CHECKSUM_LEN]);
+    let sum = frame_checksum(run_id, &payload);
+    payload.extend_from_slice(&sum);
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(&SKIPPABLE_MAGIC.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -265,11 +250,13 @@ pub(crate) fn encode_bloom_frame(blooms: &RunBlooms) -> Vec<u8> {
     out
 }
 
-/// Decode a frame written by [`encode_bloom_frame`]. Every length is checked against the bytes
-/// actually present and the checksum must match, so a truncated, bit-rotted or foreign frame is
-/// `CorruptData`, never a panic, a huge allocation, or a filter with silently flipped bits
-/// (flipped bits would mean false negatives: lookups that skip a run holding the trace).
-pub(crate) fn decode_bloom_frame(raw: &[u8]) -> crate::model::Result<(RunBlooms, usize)> {
+/// Decode run `run_id`'s frame written by [`encode_bloom_frame`]. Every length is checked against
+/// the bytes actually present and the checksum (which covers `run_id`) must match, so a
+/// truncated, bit-rotted, foreign or other-run frame is `CorruptData`, never a panic, a huge
+/// allocation, or a filter with silently wrong bits (wrong bits would mean false negatives:
+/// lookups and GDPR deletes that skip a run holding the trace). The `usize` is the decoded
+/// value's weight for `RunIo`'s decoded cache ([`RunBlooms::heap_bytes`]).
+pub(crate) fn decode_bloom_frame(run_id: &str, raw: &[u8]) -> crate::model::Result<(RunBlooms, usize)> {
     use crate::model::KuraError;
     let corrupt = |why: &str| KuraError::CorruptData(format!("bloom frame: {why}"));
     if raw.len() as u64 > MAX_BLOOM_FRAME_BYTES {
@@ -286,7 +273,7 @@ pub(crate) fn decode_bloom_frame(raw: &[u8]) -> crate::model::Result<(RunBlooms,
         .split_at_checked(payload.len().saturating_sub(CHECKSUM_LEN))
         .filter(|(_, s)| s.len() == CHECKSUM_LEN)
         .ok_or_else(|| corrupt("truncated checksum"))?;
-    if blake3::hash(body).as_bytes()[..CHECKSUM_LEN] != *sum {
+    if frame_checksum(run_id, body) != *sum {
         return Err(corrupt("checksum mismatch"));
     }
     let mut rest = body.strip_prefix(BLOOM_FRAME_MAGIC).ok_or_else(|| corrupt("bad payload magic"))?;
@@ -306,7 +293,9 @@ pub(crate) fn decode_bloom_frame(raw: &[u8]) -> crate::model::Result<(RunBlooms,
     if !rest.is_empty() {
         return Err(corrupt("trailing bytes"));
     }
-    Ok((RunBlooms { trace, thread }, raw.len() + 64))
+    let blooms = RunBlooms { trace, thread };
+    let weight = blooms.heap_bytes();
+    Ok((blooms, weight))
 }
 
 /// Find the Bloom frame that ends `tail` (the last bytes of a `routes` extent) without knowing
@@ -314,13 +303,13 @@ pub(crate) fn decode_bloom_frame(raw: &[u8]) -> crate::model::Result<(RunBlooms,
 /// frame whose length field reaches exactly to the end of `tail` and whose checksum matches is
 /// accepted, so compressed `routes` bytes that happen to contain the magic are never mistaken
 /// for a frame.
-pub(crate) fn find_trailing_bloom_frame(tail: &[u8]) -> Option<RunBlooms> {
+pub(crate) fn find_trailing_bloom_frame(run_id: &str, tail: &[u8]) -> Option<RunBlooms> {
     let magic = SKIPPABLE_MAGIC.to_le_bytes();
     (0..tail.len().saturating_sub(FRAME_HEADER_LEN - 1)).find_map(|i| {
         let frame = &tail[i..];
         let fits = frame[..4] == magic
             && u32::from_le_bytes(frame[4..8].try_into().unwrap()) as usize == frame.len() - FRAME_HEADER_LEN;
-        fits.then(|| decode_bloom_frame(frame).ok()).flatten().map(|(b, _)| b)
+        fits.then(|| decode_bloom_frame(run_id, frame).ok()).flatten().map(|(b, _)| b)
     })
 }
 

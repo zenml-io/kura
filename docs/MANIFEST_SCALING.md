@@ -29,9 +29,10 @@ compacted run's. At each checkpoint the script measures:
   at a time under `publish_gate`, so this is roughly `1 / commit latency`.
 - **Warm lookup p50:** median of 3 `GET /v1/traces/{id}` after the first.
 - **Cold lookup:** stop the server, start it again, then time the first lookup of a trace no
-  earlier probe read. After #17 the server must first load the Bloom frames of the runs it has
-  not loaded yet (one small range read per run, 64 at a time; a background prefetch starts at
-  `Kura::open`). Before #17 the filters arrive with `CURRENT`.
+  earlier probe read. After #17 the server must first load the Bloom frames of the runs whose
+  `[min..max]` trace-id range can hold the trace and whose frame is not cached yet (one small
+  range read per run, 64 at a time; a background prefetch also starts after `Kura::open`).
+  Before #17 the filters arrive with `CURRENT`.
 - **Restart:** time from starting the process to `GET /v1/healthz` answering, which includes
   reading and parsing `CURRENT`.
 
@@ -62,6 +63,26 @@ averages over all of them. Cells show `before → after`; a range is the two run
 | 974 | 0.5–0.8 → 0.6–0.7 ms | 1.8–2.0 → 4.5–5.1 ms | 77–78 → 29 ms | 1.7–1.8 → 1.1–3.8 ms |
 | 1,403 | 0.6 → 0.5–0.6 ms | **1.8 → 10.8–15.8 ms** | **103–104 → 29 ms** | 1.5–1.6 → 1.7–1.9 ms |
 
+**After the Bloom cache rework.** The table above measured the first #17 design, which loaded
+the frame of every live run before the first lookup and kept decoded frames on each `RunRef`.
+Now decoded frames live only in `RunIo`'s decoded cache (inside `--cache-mb`, keyed by object
+range and type, one shared read per frame), and a lookup loads frames only for runs whose
+`[min..max]` trace-id range can hold the trace. One run of the same command on the same laptop:
+
+| Live runs | Warm lookup p50 | Cold first lookup | Restart to healthy | 1-span commit p50 | Commits/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 187 | 0.7 ms | 6.6 ms | 17 ms | 17.0 ms | 61 |
+| 545 | 0.7 ms | 1.5 ms | 27 ms | 16.9 ms | 56 |
+| 974 | 0.6 ms | 2.3 ms | 28 ms | 17.9 ms | 65 |
+| 1,403 | 0.6 ms | 2.6 ms | 30 ms | 19.0 ms | 50 |
+
+Warm lookups, commits and `CURRENT` size (1.083 MB at 1,403 runs) are unchanged. The cold
+lookup is back near the pre-#17 1.8 ms here only because this benchmark's trace ids rise
+monotonically, so each run covers its own id range and one frame is read. With random trace
+ids (the usual case) every run's range overlaps every other's, the bounds prune nothing, and
+the first lookup after a restart loads every frame not yet prefetched, as in the
+10.8–15.8 ms figure above.
+
 What the numbers say:
 
 - **`CURRENT` is 12× smaller** at 1,403 runs (13.18 MB → 1.08 MB), and stays at ~0.8 KB per
@@ -75,12 +96,16 @@ What the numbers say:
 - **Warm lookups and searches are unchanged:** once a run's frame is loaded, pruning is the same
   in-memory check as before.
 - **The price is the first lookup after a restart:** 10.8–15.8 ms instead of 1.8 ms at 1,403
-  runs, because the frames of runs not yet loaded are read before pruning. Restart itself got
+  runs when trace ids overlap across runs, because the frames of runs not yet cached are read
+  before pruning (only runs whose id range can hold the trace; see the second table). Restart itself got
   faster (103 ms → 29 ms) because `CURRENT` is smaller to read and parse. Locally the frames come
   from the OS page cache; against S3 with no NVMe cache, a lookup that arrives before the
   background prefetch finishes waits for up to `runs / 64` rounds of small range GETs (an
   estimate, not measured here: ~22 rounds at 1,400 runs, so a few hundred ms at 20–30 ms RTT).
-  With `--disk-cache-dir`, frames survive restarts on NVMe.
+  With `--disk-cache-dir`, frames survive restarts on NVMe. In RAM, decoded frames compete with
+  other decoded sidecars for `--cache-mb` (about 48 KiB per full run), so a node whose cache is
+  smaller than its live runs' frames re-reads some frames on later lookups instead of holding
+  them all.
 
 The pre-#17 table in earlier versions of this document (2-vCPU / 8 GB Linux container) showed
 the same shape: 10.5 KB per run and a 66 ms commit at 1,205 runs / 12.61 MB. Its absolute

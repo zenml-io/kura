@@ -227,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(Kura::open(cfg).await?);
     // Load every live run's Bloom frame in the background so the first trace lookup after a
     // restart already prunes (`CURRENT` no longer carries the filters, issue #17).
-    drop(engine.spawn_bloom_prefetch());
+    engine.spawn_bloom_prefetch().await;
     // Saved rules are judged on the writer only; `spawn` returns `None` on a `--read-only` replica.
     let watcher_cfg = RuleWatcherConfig {
         poll_ms: cli.rules_poll_ms,

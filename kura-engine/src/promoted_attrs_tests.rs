@@ -206,7 +206,15 @@ fn empty_promoted_list_writes_byte_identical_runs() {
     let spans = random_spans(36, 80, 1);
     let a = build_run(spans.clone(), RunKind::Wal, |id| format!("t/{id}.krun"), 3).unwrap();
     let b = build_run_with(spans, RunKind::Wal, |id| format!("t/{id}.krun"), 3, &PromotedAttrs::default()).unwrap();
-    assert_eq!(a.object_bytes, b.object_bytes);
+    // Byte-identical except the last 8 bytes of the Bloom frame: its checksum binds each run's
+    // (random) id, so both frames still decode for their own run.
+    let (start, len) = crate::bloom_load::bloom_frame_range(&a.run_ref).unwrap();
+    let sum = (start + len) as usize - 8;
+    assert_eq!(a.object_bytes.len(), b.object_bytes.len());
+    assert_eq!((&a.object_bytes[..sum], &a.object_bytes[sum + 8..]), (&b.object_bytes[..sum], &b.object_bytes[sum + 8..]));
+    for r in [&a, &b] {
+        crate::bloom::decode_bloom_frame(&r.run_ref.id, &r.object_bytes[start as usize..sum + 8]).unwrap();
+    }
 }
 
 #[test]

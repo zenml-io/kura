@@ -10,7 +10,9 @@ compaction disabled, and at checkpoints measures:
     once (every commit still goes through the writer's one `publish_gate`)
   - latency of a warm exact-count search and a warm trace lookup (fan-out over live runs)
   - cold-start trace lookup: restart the server, then time the first lookup (the server must
-    load every run's Bloom filters first, from `CURRENT` or from each run's `routes` extent)
+    first have the Bloom filters of every run whose trace-id range can hold the trace, from
+    `CURRENT` or from each run's `routes` extent; trace ids here rise monotonically, so each
+    run covers its own range and few frames are read)
 
     uv run scripts/bench_manifest_scale.py [--bin .cache/.bin/kura] [--traces-per-run 3000]
 """

@@ -628,13 +628,15 @@ fn mutated_bloom_frames_never_panic_or_change_bits() {
         let (start, len) = bloom_frame_range(&run).unwrap();
         let frame = &built.object_bytes[start as usize..(start + len) as usize];
         assert!(routes.ends_with(frame));
-        let (blooms, _) = decode_bloom_frame(frame).unwrap();
+        let (blooms, _) = decode_bloom_frame(&run.id, frame).unwrap();
+        // The checksum binds the run id: the same bytes are not a frame of any other run.
+        assert!(decode_bloom_frame(&format!("{}x", run.id), frame).is_err(), "frame accepted for another run");
         for s in &spans {
             assert!(blooms.trace.might_contain_bytes(&s.trace_id.0.to_be_bytes()), "trace false negative");
             assert!(blooms.thread.might_contain_bytes(s.thread_id.0.as_bytes()), "thread false negative");
         }
         let bad = corrupt(&mut rng, frame, false, routes);
-        if let Some((b, _)) = decode_clean("bloom frame", &bad, decode_bloom_frame) {
+        if let Some((b, _)) = decode_clean("bloom frame", &bad, |b| decode_bloom_frame(&run.id, b)) {
             assert_eq!(bad, frame, "a changed Bloom frame was accepted");
             assert_eq!(b.trace.bits, blooms.trace.bits);
         }
@@ -644,11 +646,11 @@ fn mutated_bloom_frames_never_panic_or_change_bits() {
         // Searching the end of `routes` for a frame (no `routes_bloom_len`) finds the written one
         // or nothing, never a different filter.
         let tail = &mangled[mangled.len().saturating_sub(64 << 10)..];
-        if let Some(Some(b)) = decode_clean("frame search", tail, |t| Ok(find_trailing_bloom_frame(t))) {
+        if let Some(Some(b)) = decode_clean("frame search", tail, |t| Ok(find_trailing_bloom_frame(&run.id, t))) {
             assert_eq!((b.trace.bits, b.thread.bits), (blooms.trace.bits.clone(), blooms.thread.bits.clone()));
         }
-        assert!(find_trailing_bloom_frame(routes).is_some_and(|b| b.trace.bits == blooms.trace.bits));
-        assert!(find_trailing_bloom_frame(head).is_none());
+        assert!(find_trailing_bloom_frame(&run.id, routes).is_some_and(|b| b.trace.bits == blooms.trace.bits));
+        assert!(find_trailing_bloom_frame(&run.id, head).is_none());
         let _ = decode_clean("frame + routes", &[frame, head].concat(), decode_routes_sidecar);
         run.routes_bloom_len = *rng.pick(&[0, 1, 7, len as u32 - 1, len as u32 + 1, run.routes.len as u32, u32::MAX]);
         if let Ok((s, l)) = bloom_frame_range(&run) {

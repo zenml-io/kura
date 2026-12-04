@@ -26,7 +26,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::bloom::{encode_bloom_frame, CompactBloom, RunBloomSlot, RunBlooms};
+use crate::bloom::{encode_bloom_frame, CompactBloom, RunBlooms};
 use crate::index::{build_fts_v3, decode_fts_bytes, decode_fts_v3_dict, FtsIndex};
 use crate::model::{
     KuraError, MetadataFilter, MetadataRow, Result, Span, SpanId, ThreadId,
@@ -92,9 +92,6 @@ pub(crate) struct RunRef {
     /// #17 drop this field (they find no inline filters, so they just never prune this run).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub routes_bloom_len: u32,
-    /// The decoded frame once loaded (`bloom_load::hydrate_blooms`); never serialized.
-    #[serde(skip)]
-    pub blooms: RunBloomSlot,
     pub parquet: Extent,
     pub routes: Extent,
     pub filter: Extent,
@@ -145,15 +142,16 @@ impl RunRef {
         }
     }
 
-    /// False only when the run certainly holds no span of `trace_id`. Uses the inline filter
-    /// (legacy run) or the loaded Bloom frame; a frame not loaded yet answers "may match".
+    /// False only when the run certainly holds no span of `trace_id`, judged from what `CURRENT`
+    /// carries: the `[min_trace_id..=max_trace_id]` bounds and, for a legacy run, its inline
+    /// filter. A run whose filters sit in its Bloom frame answers "may match" here; queries add
+    /// the frame through `bloom_load::QueryBlooms`.
     pub(crate) fn may_contain_trace(&self, trace_id: TraceId) -> bool {
         self.min_trace_id <= trace_id
             && trace_id <= self.max_trace_id
             && self
                 .trace_bloom
                 .as_ref()
-                .or_else(|| self.blooms.get().map(|b| &b.trace))
                 .is_none_or(|b| b.might_contain_bytes(&trace_id.0.to_be_bytes()))
     }
 
@@ -163,14 +161,13 @@ impl RunRef {
             && self
                 .thread_bloom
                 .as_ref()
-                .or_else(|| self.blooms.get().map(|b| &b.thread))
                 .is_none_or(|b| b.might_contain_bytes(thread_id.as_bytes()))
     }
 
-    /// True when this run lacks an inline filter and its Bloom frame has not been loaded (or,
-    /// with no `routes_bloom_len`, searched for) yet.
-    pub(crate) fn needs_bloom_load(&self) -> bool {
-        (self.trace_bloom.is_none() || self.thread_bloom.is_none()) && self.blooms.get().is_none()
+    /// True when `CURRENT` lacks an inline filter for this run, so pruning it needs its Bloom
+    /// frame (or, with no `routes_bloom_len`, a search of the end of `routes` for one).
+    pub(crate) fn needs_bloom_frame(&self) -> bool {
+        self.trace_bloom.is_none() || self.thread_bloom.is_none()
     }
 }
 
@@ -804,7 +801,7 @@ pub(crate) fn build_run_with(
     // The Bloom frame ends the `routes` extent (a zstd skippable frame, so `routes` decoding
     // skips it) and stays out of `CURRENT` (issue #17).
     let blooms = RunBlooms { trace: trace_bloom, thread: thread_bloom };
-    let bloom_frame = encode_bloom_frame(&blooms);
+    let bloom_frame = encode_bloom_frame(&run_id, &blooms);
     let mut routes_bytes = encode_routes_sidecar(&routes, zstd_level)?;
     routes_bytes.extend_from_slice(&bloom_frame);
 
@@ -919,7 +916,6 @@ pub(crate) fn build_run_with(
         trace_bloom: None,
         thread_bloom: None,
         routes_bloom_len: bloom_frame.len() as u32,
-        blooms: RunBloomSlot::loaded(blooms),
         parquet: parquet_ext,
         routes: routes_ext,
         filter: filter_ext,
@@ -1998,10 +1994,22 @@ impl<'a> TextColumnReader<'a> {
     }
 }
 
+/// Admit a freshly uploaded run's Bloom frame (issue #17) into the raw range cache, as its own
+/// right-sized copy, so this node's next lookup decodes it from RAM instead of reading it back.
+pub(crate) fn admit_bloom_frame(io: &RunIo, built: &BuiltRun) {
+    let r = &built.run_ref;
+    if let Ok((start, len)) = crate::bloom_load::bloom_frame_range(r) {
+        if let Some(frame) = built.object_bytes.get(start as usize..(start + len) as usize) {
+            io.admit_range(&r.object_key, start, Bytes::copy_from_slice(frame));
+        }
+    }
+}
+
 /// Write-through admit freshly written WAL sidecars & row groups into cache for instant freshness!
 /// Copies each slice into a right-sized `Bytes` buffer so small cached sidecars never pin the
 /// entire packed WAL allocation in RAM.
 pub(crate) fn admit_built_run_to_cache(io: &RunIo, built: &BuiltRun) {
+    admit_bloom_frame(io, built);
     let r = &built.run_ref;
     let b = &built.object_bytes;
     io.admit_range(
