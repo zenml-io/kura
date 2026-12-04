@@ -88,6 +88,19 @@ async fn http_create_409_is_not_mistaken_for_already_exists() {
 }
 
 #[tokio::test]
+async fn s3_session_token_is_sent_only_when_non_empty() {
+    let mock = MockS3::start(PutBehavior::Compliant).await;
+    for (tok, want) in [(Some("sts-session-tok"), Some("sts-session-tok")), (Some(""), None), (None, None)] {
+        let mut cfg = mock.s3_config(0);
+        cfg.session_token = tok.map(str::to_string);
+        let io = crate::store::RunIo::s3(&cfg, 1 << 20, None, 0, Arc::new(crate::metrics::Metrics::default())).unwrap();
+        let key = io.prefixed_key(&format!("probe-{}", want.unwrap_or("none")));
+        let _ = io.put_if_absent(&key, Bytes::from_static(b"ok")).await.unwrap();
+        assert_eq!(mock.last_security_token().as_deref(), want, "token={tok:?}");
+    }
+}
+
+#[tokio::test]
 async fn http_create_412_whose_body_quotes_409_is_still_precondition_failed() {
     // A 412 on `If-None-Match: *` whose error body happens to contain the 409 status text must not
     // be read as "conflict, retry": the run already exists, and retrying would only waste requests.

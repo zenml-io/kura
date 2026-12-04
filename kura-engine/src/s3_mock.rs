@@ -54,6 +54,7 @@ pub(crate) struct MockS3 {
     /// When set, every object GET (not a listing) is answered with this status.
     get_status: Mutex<Option<u16>>,
     object_gets: AtomicU64,
+    last_security_token: Mutex<Option<String>>,
     pub(crate) addr: SocketAddr,
 }
 
@@ -70,6 +71,7 @@ impl MockS3 {
             deny_delete: AtomicBool::new(false),
             get_status: Mutex::new(None),
             object_gets: AtomicU64::new(0),
+            last_security_token: Mutex::new(None),
             addr: listener.local_addr().unwrap(),
         });
         let app = axum::Router::new().fallback(handle).with_state(mock.clone());
@@ -103,6 +105,10 @@ impl MockS3 {
 
     pub(crate) fn keys(&self) -> Vec<String> {
         self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub(crate) fn last_security_token(&self) -> Option<String> {
+        self.last_security_token.lock().unwrap().clone()
     }
 
     pub(crate) fn s3_config(&self, max_retries: usize) -> S3Config {
@@ -225,6 +231,7 @@ impl MockS3 {
 }
 
 async fn handle(State(mock): State<Arc<MockS3>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    *mock.last_security_token.lock().unwrap() = header(&headers, "x-amz-security-token");
     let path = percent_decode(uri.path());
     let rest = path.trim_start_matches('/').strip_prefix(BUCKET).unwrap_or("");
     let key = rest.trim_start_matches('/').to_string();
