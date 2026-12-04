@@ -22,13 +22,14 @@
 \*   - Each writer has two processes. The main process (`w_pc`) runs WAL ingest, add_annotations,
 \*     WAL compaction, GDPR delete, content retention and GC one at a time. The annotation
 \*     compaction process (`ac_pc`) runs compact_annotations concurrently with the main process,
-\*     so add_annotations can publish while compaction is preparing (catalog.rs:1618-1644 carries
+\*     so add_annotations can publish while compaction is preparing (catalog.rs:1635-1661 carries
 \*     the new batch forward). Both share the writer's gate (`publish_gate`, catalog.rs:241: one
 \*     CAS at a time, one view) and the InFlightUploadGuard set. `compact_lock` serialises WAL
 \*     compaction, annotation compaction, GDPR delete (zero-match included) and content retention
-\*     inside one process (engine.rs:1740, 2335, 2519, 2557), modelled by CompactLockFree.
-\*     add_annotations with `?skip_missing=true` also holds it (engine.rs:1522); the model lets
-\*     every add_annotations run without it, which only adds interleavings (see AnnUpload).
+\*     inside one process (engine.rs:1746, 2341, 2525, 2563), modelled by CompactLockFree.
+\*     add_annotations with `?skip_missing=true` also holds it (Kura::add_live_annotations in
+\*     annotation_check.rs); the model lets every add_annotations run without it, which only adds
+\*     interleavings (see AnnUpload). Its strict-generation abort is RwAnnAbort.
 \*   - Object IDs for compaction / rewrite / annotation outputs are picked with CHOOSE (they are
 \*     interchangeable fresh ULIDs). WAL IDs keep a free choice because `PiiRun` is special.
 \*   - A GDPR rewrite writes one replacement run for all rewritten runs (the code writes one per
@@ -71,7 +72,7 @@
 \*     (no new object, key, retirement or GC rule) and CURRENT records only
 \*     `RunRef.routes_bloom_len`; older runs keep inline filters. A reader loads a frame with a
 \*     range read of the run's own object while it holds the pinned Arc<Manifest> listing that
-\*     run (bloom_load.rs `load_blooms`; Kura::delete_data loads under its own pin, engine.rs:1745;
+\*     run (bloom_load.rs `load_blooms`; Kura::delete_data loads under its own pin, engine.rs:1751;
 \*     the startup prefetch re-pins the newest snapshot for each round of 64 runs), i.e. the same
 \*     ReaderPin rule as every other sidecar read, so no action or variable changes. Decoded frames
 \*     live only in RunIo's bounded cache, never in a Manifest. RunIo never reads, serves or caches
@@ -83,17 +84,17 @@
 \*     nor re-cache a revoked run's bytes. Again this only removes reads (out of scope: caches). A frame that
 \*     cannot be read leaves the run unpruned: a lookup may read more runs, never fewer.
 \*   - reclaim_revoked_immediately deletes EVERY locally retired key whose local readers drained,
-\*     not only the revoked runs (catalog.rs:1740-1749, 1761-1774), and skips deletion grace. See
+\*     not only the revoked runs (catalog.rs:1757-1766, 1778-1791), and skips deletion grace. See
 \*     GdprReclaim for the exact scope checked by FencedWriterNeverMutatesOrDeletesLive.
 \*   - A conditional PUT has a THIRD answer besides stored and 412: `409 Conflict`, meaning the
 \*     store refused the request without writing it (S3 ConditionalRequestConflict, R2 locked
-\*     bucket). RunIo::put_if_match / put_if_absent (store.rs:453-469) re-send the SAME request
-\*     (same body, same If-Match ETag) up to CONFLICT_ATTEMPTS times (store.rs:73, 479-499) while
+\*     bucket). RunIo::put_if_match / put_if_absent (store.rs:489-505) re-send the SAME request
+\*     (same body, same If-Match ETag) up to CONFLICT_ATTEMPTS times (store.rs:73, 515-535) while
 \*     still holding publish_gate. A 409 that a later attempt gets past is a stutter: a refused
 \*     request changes no variable, and re-sending the same conditional PUT later is exactly a
 \*     CAS step taken later, which every *PutSuccess / *Put412 step already covers (if CURRENT
 \*     moved meanwhile, the re-sent request gets 412 and the caller reconciles as usual). When
-\*     every attempt gets 409, settle (store.rs:738-746) returns an error, so the caller takes its
+\*     every attempt gets 409, settle (store.rs:793-801) returns an error, so the caller takes its
 \*     ambiguous Err(orig_err) arm and reconciles: WalPutConflict, CompactPutFailed,
 \*     RwPutConflict, ZmPutConflict and GcPutConflict. Unlike a lost response nothing reached S3
 \*     and nothing is left in flight. All but GcPutConflict share the MaxLostResp budget with lost
@@ -113,7 +114,7 @@ CONSTANTS
     CompactRuns,    \* Model checking: {"c1", "c2"} (compaction AND rewrite outputs)
     AnnRuns,        \* Model checking: {"a1", "a2", "a3"} (`.kannot` objects)
     AnnOps,         \* Model checking: {"k1", "k2"} (annotation `idempotency_key`s)
-    RwToks,         \* Model checking: {"t1", "t2"} (unique `rewrite:{ulid}` op ids, catalog.rs:1560)
+    RwToks,         \* Model checking: {"t1", "t2"} (unique `rewrite:{ulid}` op ids, catalog.rs:1577)
     PiiRun,         \* Model checking: "w1" (the WAL batch holding the data a GDPR delete removes)
     PiiAnnOp,       \* Model checking: "k1" (the annotation batch about the GDPR subject)
     RetainPayloads, \* Model checking: {"w2"} (payloads content-aware retention keeps)
@@ -130,12 +131,12 @@ AllObjs == AllRuns \cup AnnRuns
 Payloads == WalRuns \cup {Pii}
 
 \* In-flight rewrite / annotation-publish descriptor (w_rw). kind is one of
-\*   "ann"       Catalog::publish_annotations (catalog.rs:1433-1540)
-\*   "gdpr"      Kura::delete_data -> replace_runs_and_annotations(.., Some(gen), true) (engine.rs:1997-2007)
-\*   "retention" run_content_retention -> replace_runs_and_annotations(.., Some(gen), false) (engine.rs:2802-2811)
-\*   "acompact"  compact_annotations -> replace_runs_and_annotations(.., None, false) (engine.rs:2541-2543)
-\*   "zero"      zero-match Kura::delete_data -> fence_zero_match_delete(scanned_gen) (engine.rs:1957-1973);
-\*               only sgen (the scanned generation) is used
+\*   "ann"       Catalog::publish_annotations_at (catalog.rs:1443-1557)
+\*   "gdpr"      Kura::delete_data -> replace_runs_and_annotations(.., Some(gen), true) (engine.rs:2003-2013)
+\*   "retention" run_content_retention -> replace_runs_and_annotations(.., Some(gen), false) (engine.rs:2808-2817)
+\*   "acompact"  compact_annotations -> replace_runs_and_annotations(.., None, false) (engine.rs:2547-2549)
+\*   "zero"      zero-match Kura::delete_data -> fence_zero_match_delete(scanned_gen) (engine.rs:1963-1979);
+\*               only sgen (the scanned generation) is used; "ann" records sgen for RwAnnAbort
 NoRw == [kind |-> "none", rr |-> {}, nr |-> {}, ra |-> {}, na |-> {}, revoke |-> FALSE,
          strict |-> FALSE, sgen |-> 0, tok |-> None, op |-> None, drop |-> {}]
 
@@ -214,25 +215,25 @@ S3RetiredKeys == { b.run : b \in s3_current.retired }
 Elapsed(b) == b.gen <= grace_gen
 S3InGraceKeys == { b.run : b \in { x \in s3_current.retired : ~Elapsed(x) } }
 
-\* reclaim_drained_retired readiness: readers drained AND grace elapsed (catalog.rs:1825-1837)
+\* reclaim_drained_retired readiness: readers drained AND grace elapsed (catalog.rs:1842-1854)
 BatchReadyToReclaim(w, b) ==
     /\ Elapsed(b)
     /\ (reader_pin_gen[w] = -1 \/ reader_pin_gen[w] >= b.gen)
 
-\* reclaim_revoked_immediately readiness: readers drained, grace IGNORED (catalog.rs:1756-1775)
+\* reclaim_revoked_immediately readiness: readers drained, grace IGNORED (catalog.rs:1773-1792)
 BatchReadyForGdprPurge(w, b) ==
     reader_pin_gen[w] = -1 \/ reader_pin_gen[w] >= b.gen
 
 CoveredPayloads(runs) == UNION { run_payload[r] : r \in runs }
 CoveredAnns(objs) == UNION { ann_payload[a] : a \in objs }
 
-\* Protected keys GC must never delete (catalog.rs:635-647, engine.rs:2886-2892)
+\* Protected keys GC must never delete (catalog.rs:635-647, engine.rs:2892-2898)
 \* InFlightUploadGuard set shared by both processes of a writer (engine.rs:206-238)
 InflAll(w) == w_inflight[w] \cup ac_inflight[w]
 
 \* publish_gate (catalog.rs:241) is held by a CAS AND its reconcile: publish_wal, publish_compaction,
 \* publish_annotations, replace_runs_and_annotations and fencing_cas lock it before the PUT and keep
-\* it through reconcile_current (e.g. catalog.rs:1447-1534). A process in an ambiguous / 412 phase
+\* it through reconcile_current (e.g. catalog.rs:1458-1551). A process in an ambiguous / 412 phase
 \* therefore holds the gate, and the writer's other process cannot start a CAS (or GC's ownership
 \* GET) until it finishes. Steps that complete a CAS atomically take and release the gate in one
 \* step. The model releases the gate between a SameOwnerAdvanced reconcile and the retry CAS (the
@@ -285,8 +286,8 @@ ApplyWal(cur, r, g, w) ==
 \* generation + 1 and NO prune_manifest_retired, so revoked_run_ids is never pruned or capped.
 ApplyZm(cur, g, w) == [cur EXCEPT !.etag = cur.etag + 1, !.gen = g, !.nonce = w]
 
-\* replace_runs_and_annotations next-manifest construction (catalog.rs:1593-1657) and
-\* publish_annotations (catalog.rs:1457-1465).
+\* replace_runs_and_annotations next-manifest construction (catalog.rs:1610-1674) and
+\* publish_annotations (catalog.rs:1474-1482).
 ApplyRw(cur, rw, g, w) ==
     [cur EXCEPT
         !.etag = cur.etag + 1,
@@ -313,7 +314,7 @@ AdoptView(w) ==
     /\ w_ops' = [w_ops EXCEPT ![w] = s3_current.ops \cap AnnOps]
     /\ w_retired' = [w_retired EXCEPT ![w] = w_retired[w] \cup s3_current.retired]
 
-\* Best-effort deletes of objects this operation uploaded itself (delete_best_effort, store.rs:721)
+\* Best-effort deletes of objects this operation uploaded itself (delete_best_effort, store.rs:776)
 CleanupUploads(w, objs) ==
     /\ s3_runs' = s3_runs \ objs
     /\ s3_anns' = s3_anns \ objs
@@ -507,7 +508,7 @@ WalPut412(w) ==
        >>
 
 \* publish_wal's put_if_match got 409 Conflict on every one of its CONFLICT_ATTEMPTS requests
-\* (store.rs:479-499) and returned an error (store.rs:738-746), so publish_wal takes its ambiguous
+\* (store.rs:515-535) and returned an error (store.rs:793-801), so publish_wal takes its ambiguous
 \* Err(orig_err) arm (catalog.rs:1172-1220). Nothing reached S3 and no request is in flight.
 WalPutConflict(w) ==
     /\ ConflictAnswers
@@ -579,7 +580,7 @@ WalReconcileTransientFail(w) ==
        >>
 
 \* ---------------------------------------------------------------------------
-\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (RunIo::put_if_match, store.rs:460-469, 517-532)
+\* 3. Delayed Network Delivery of In-Flight Conditional PUTs (RunIo::put_if_match, store.rs:496-505, 553-568)
 \* ---------------------------------------------------------------------------
 DeliverDelayedPut(p) ==
     /\ p \in delayed_puts
@@ -603,7 +604,7 @@ DeliverDelayedPut(p) ==
        >>
 
 \* ---------------------------------------------------------------------------
-\* 4. Compaction (compact_one_batch engine.rs:2326-2507, Catalog::publish_compaction catalog.rs:1271-1428)
+\* 4. Compaction (compact_one_batch engine.rs:2332-2513, Catalog::publish_compaction catalog.rs:1271-1428)
 \* Compaction drops row copies superseded by a newer copy of the same (trace_id, span_id) in any
 \* live run (dedup.rs). Partial drops only change what the output run holds (payload level: the
 \* output still covers its inputs). When every row is dropped the compaction uploads nothing and
@@ -715,7 +716,7 @@ CompactPutLostResponse(w) ==
        >>
 
 \* publish_compaction If-Match PUT fails with a transport error and never reaches S3, or gets
-\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:479-499, 738-746): the Err(orig_err)
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:515-535, 793-801): the Err(orig_err)
 \* arm, catalog.rs:1392. The PUT is not modelled as landing later.
 CompactPutFailed(w) ==
     /\ w_state[w] = "active"
@@ -793,7 +794,7 @@ CompactReconcile(w) ==
 
 \* ---------------------------------------------------------------------------
 \* 5. Retention Expiry without rewrite (Catalog::expire_runs_older_than, catalog.rs:826-953;
-\*    called from run_content_retention when keep_errors = keep_annotated = false, engine.rs:2561-2579)
+\*    called from run_content_retention when keep_errors = keep_annotated = false, engine.rs:2567-2585)
 \* ---------------------------------------------------------------------------
 ExpireRun(w, r) ==
     /\ w_state[w] = "active"
@@ -831,7 +832,7 @@ ExpireRun(w, r) ==
 \*    Rw* steps below model the CAS of publish_annotations and replace_runs_and_annotations.
 \* ---------------------------------------------------------------------------
 
-\* Kura::add_annotations: upload `annotations/{ulid}.kannot` (engine.rs:1534-1541)
+\* Kura::add_annotations: upload `annotations/{ulid}.kannot` (engine.rs:1536-1543)
 \* Environment assumption: once a GDPR delete of the subject was acknowledged, the client does not
 \* submit the subject's annotation batch again (that would be new data, which no delete blocks).
 \* Uploads that started before the ack, and their delayed PUTs, are all still modelled.
@@ -839,7 +840,9 @@ ExpireRun(w, r) ==
 \* assumption on the server for clients that ask: under compact_lock, held from before it pins the
 \* view until publish_annotations returns, it drops every item whose target has no live span. That
 \* only removes items from the batch and serialises the step with compact_annotations, GDPR deletes
-\* and retention on the same writer, i.e. a subset of the behaviours AnnUpload already allows.
+\* and retention on the same writer, i.e. a subset of the behaviours AnnUpload already allows. It
+\* also publishes only onto the generation it checked targets on, which adds one abort step
+\* (RwAnnAbort); a new check-and-publish round after that abort is a new AnnUpload.
 AnnUpload(w, k) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
@@ -852,7 +855,7 @@ AnnUpload(w, k) ==
        /\ used_runs' = used_runs \cup {a}
        /\ ann_payload' = [ann_payload EXCEPT ![a] = {k}]
        /\ w_inflight' = [w_inflight EXCEPT ![w] = {a}]
-       /\ w_rw' = [w_rw EXCEPT ![w] = [NoRw EXCEPT !.kind = "ann", !.na = {a}, !.op = k]]
+       /\ w_rw' = [w_rw EXCEPT ![w] = [NoRw EXCEPT !.kind = "ann", !.na = {a}, !.op = k, !.sgen = w_gen[w]]]
     /\ w_pc' = [w_pc EXCEPT ![w] = "rw_uploaded"]
     /\ UNCHANGED <<
         comp_vars, s3_runs, s3_current, delayed_puts, run_payload, grace_gen,
@@ -861,10 +864,10 @@ AnnUpload(w, k) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* compact_lock (engine.rs:1740, 2335, 2519, 2557) is held by the main process while it runs WAL
+\* compact_lock (engine.rs:1746, 2341, 2525, 2563) is held by the main process while it runs WAL
 \* compaction, a GDPR delete (including its immediate reclaim and the zero-match fence) or a content
 \* retention rewrite, and by the annotation compaction process while it is not idle. A
-\* `skip_missing` add_annotations (engine.rs:1522) also holds it; "ann" phases do not take it here,
+\* `skip_missing` add_annotations (annotation_check.rs) also holds it; "ann" phases do not take it here,
 \* a superset of the real interleavings.
 RwPhases == {"rw_uploaded", "rw_put_ambig", "rw_put_412"}
 MainHoldsCompactLock(w) ==
@@ -887,11 +890,11 @@ SetInfl(w, s, v) ==
     ELSE ac_inflight' = [ac_inflight EXCEPT ![w] = v] /\ w_inflight' = w_inflight
 slot_rw_vars == <<w_rw, ac_rw, w_inflight, ac_inflight>>
 
-\* compact_annotations: merge >= 2 live batches into one (engine.rs:2511-2546), on the writer's
+\* compact_annotations: merge >= 2 live batches into one (engine.rs:2517-2552), on the writer's
 \* annotation compaction process. R models the batches in the compaction snapshot; batches that
 \* add_annotations publishes after the snapshot (the main process may run AnnUpload / Rw* "ann"
 \* steps between this step and the compaction CAS) are carried forward by
-\* replace_runs_and_annotations (catalog.rs:1618-1644), because ApplyRw keeps cur.anns \ R.
+\* replace_runs_and_annotations (catalog.rs:1635-1661), because ApplyRw keeps cur.anns \ R.
 AnnCompactUpload(w, R) ==
     /\ w_state[w] = "active"
     /\ ac_pc[w] = "idle"
@@ -917,10 +920,10 @@ AnnCompactUpload(w, R) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* Kura::delete_data scan + uploads (engine.rs:1742-1992): every live run holding the subject's
+\* Kura::delete_data scan + uploads (engine.rs:1748-1998): every live run holding the subject's
 \* spans is rewritten without them (dropped if nothing survives); if any live annotation targets
-\* the subject, ALL annotation batches are replaced by one batch of the survivors (engine.rs:1907-1955).
-\* The zero-match path (engine.rs:1957-1973) is the fencing CAS in section 6b.
+\* the subject, ALL annotation batches are replaced by one batch of the survivors (engine.rs:1913-1961).
+\* The zero-match path (engine.rs:1963-1979) is the fencing CAS in section 6b.
 GdprUpload(w) ==
     /\ w_state[w] = "active"
     /\ w_pc[w] = "idle"
@@ -961,7 +964,7 @@ GdprUpload(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* run_content_retention rewrite (engine.rs:2581-2797): every expired run in R loses the spans
+\* run_content_retention rewrite (engine.rs:2587-2803): every expired run in R loses the spans
 \* retention does not protect; the survivors of all of them go into one new compacted run.
 RetentionUpload(w, R) ==
     /\ w_state[w] = "active"
@@ -998,9 +1001,9 @@ RetentionUpload(w, R) ==
 \* retention (main process), "c" for compact_annotations (annotation compaction process).
 \*
 \* Checks made under publish_gate before building the next manifest:
-\*   publish_annotations: idempotency key already in recent_ops (catalog.rs:1454-1456)
-\*   replace_runs_and_annotations: strict generation (catalog.rs:1568-1575) and replaced runs /
-\*   annotation batches still live (catalog.rs:1578-1591)
+\*   publish_annotations: idempotency key already in recent_ops (catalog.rs:1465-1467)
+\*   replace_runs_and_annotations: strict generation (catalog.rs:1585-1592) and replaced runs /
+\*   annotation batches still live (catalog.rs:1595-1608)
 RwPrecheckOK(w, s) ==
     LET rw == RwOf(w, s) IN
     IF rw.kind = "ann" THEN rw.op \notin w_ops[w]
@@ -1033,10 +1036,10 @@ GdprAckedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_acked \cup rw.drop \cup ZmAc
 GdprAckedFencedAfter(rw) == IF rw.kind = "gdpr" THEN gdpr_acked \cup rw.drop ELSE gdpr_acked
 
 \* Precheck fails:
-\*   "ann": Ok((gen, false)) -> add_annotations deletes its unused upload (engine.rs:1559-1562)
+\*   "ann": Ok((gen, false)) -> add_annotations deletes its unused upload (engine.rs:1565-1568)
 \*   "gdpr"/"retention": ManifestConflict while not fenced -> delete uploads, rescan
-\*                       (engine.rs:2025-2035, 2823-2829)
-\*   "acompact": ManifestConflict propagates with `?` (engine.rs:2541-2543), upload left for GC
+\*                       (engine.rs:2031-2041, 2829-2835)
+\*   "acompact": ManifestConflict propagates with `?` (engine.rs:2547-2549), upload left for GC
 RwPrecheckFail(w, s) ==
     /\ w_state[w] = "active"
     /\ PcOf(w, s) = "rw_uploaded"
@@ -1056,8 +1059,36 @@ RwPrecheckFail(w, s) ==
         lost_resp_count, fenced_mutated_cur
        >>
 
-\* CAS succeeds synchronously (catalog.rs:1472-1479, 1663-1669). GDPR delete then runs
-\* reclaim_revoked_immediately (engine.rs:2013-2014).
+\* `?skip_missing=true` publishes with a strict generation (Catalog::publish_annotations_at(..,
+\* Some(g)), catalog.rs:1468-1473): when the writer's view is no longer at generation g (another
+\* publish of this writer, or a same-owner-advanced reconcile that looped back to rw_uploaded) it
+\* answers ManifestConflict before any PUT, after the idempotency check. The caller, still owning
+\* CURRENT, deletes its upload (engine.rs:1552-1557) and re-checks its targets on the new view; a
+\* fenced writer deletes nothing. sgen is the writer's generation when the batch was checked and
+\* uploaded (AnnUpload). Any "ann" publish may take this step, without an ack, once the view moved
+\* past sgen: strict publishes must, plain ones in the model may (a superset; the plain path's
+\* other unfenced ManifestConflict, two same-owner-advanced rounds, deletes the same unpublished
+\* upload; 412 with CURRENT unchanged is unreachable here). rw_uploaded is reached only before the
+\* first PUT or after a reconcile that saw the ETag move without our batch, so no delayed PUT of
+\* the batch can still land.
+RwAnnAbort(w) ==
+    /\ w_state[w] = "active"
+    /\ w_pc[w] = "rw_uploaded"
+    /\ w_rw[w].kind = "ann"
+    /\ w_rw[w].op \notin w_ops[w]
+    /\ w_gen[w] /= w_rw[w].sgen
+    /\ GateFree(w, "m")
+    /\ CleanupUploads(w, w_rw[w].na)
+    /\ RwIdle(w, "m")
+    /\ UNCHANGED <<
+        s3_current, delayed_puts, run_payload, ann_payload, used_runs, uploads, grace_gen,
+        w_state, view_vars, w_cur_run, w_compact_inputs, w_gc_candidates,
+        reader_vars, replica_vars,
+        acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur
+       >>
+
+\* CAS succeeds synchronously (catalog.rs:1489-1496, 1680-1686). GDPR delete then runs
+\* reclaim_revoked_immediately (engine.rs:2019-2020).
 RwPutSuccess(w, s) ==
     /\ w_state[w] = "active"
     /\ PcOf(w, s) = "rw_uploaded"
@@ -1092,7 +1123,7 @@ RwPutSuccess(w, s) ==
         acked_payloads, gdpr_licensed, lost_resp_count, fenced_deleted_obj
        >>
 
-\* CAS lands on S3, then the response is lost (catalog.rs:1506, 1698)
+\* CAS lands on S3, then the response is lost (catalog.rs:1523, 1715)
 RwPutLostResponse(w, s) ==
     /\ w_state[w] = "active"
     /\ PcOf(w, s) = "rw_uploaded"
@@ -1116,7 +1147,7 @@ RwPutLostResponse(w, s) ==
         acked_payloads, acked_anns, gdpr_acked, gdpr_licensed, fenced_deleted_obj
        >>
 
-\* CAS times out before reaching S3 and stays in flight (catalog.rs:1506, 1698)
+\* CAS times out before reaching S3 and stays in flight (catalog.rs:1523, 1715)
 RwPutDelayed(w, s) ==
     /\ w_state[w] = "active"
     /\ PcOf(w, s) = "rw_uploaded"
@@ -1136,7 +1167,7 @@ RwPutDelayed(w, s) ==
         acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* CAS receives 412 PreconditionFailed (catalog.rs:1480, 1670)
+\* CAS receives 412 PreconditionFailed (catalog.rs:1497, 1687)
 RwPut412(w, s) ==
     /\ w_state[w] = "active"
     /\ PcOf(w, s) = "rw_uploaded"
@@ -1151,8 +1182,8 @@ RwPut412(w, s) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:479-499, 738-746): the ambiguous
-\* Err(orig_err) arm (catalog.rs:1506, 1698). Nothing reached S3 and no request is in flight.
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:515-535, 793-801): the ambiguous
+\* Err(orig_err) arm (catalog.rs:1523, 1715). Nothing reached S3 and no request is in flight.
 RwPutConflict(w, s) ==
     /\ ConflictAnswers
     /\ w_state[w] = "active"
@@ -1169,32 +1200,32 @@ RwPutConflict(w, s) ==
         acked_payloads, expired_payloads, new_ghosts, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* change_present closures: annotation op_id OR batch id (catalog.rs:1467-1470); unique
-\* rewrite op_id (catalog.rs:1659-1661).
+\* change_present closures: annotation op_id OR batch id (catalog.rs:1484-1487); unique
+\* rewrite op_id (catalog.rs:1676-1678).
 RwPresent(w, s) ==
     LET rw == RwOf(w, s) IN
     IF rw.kind = "ann" THEN rw.op \in s3_current.ops \/ rw.na \subseteq s3_current.anns
     ELSE rw.tok \in s3_current.ops
 
-\* reconcile_current for publish_annotations (catalog.rs:1480-1534) and
-\* replace_runs_and_annotations (catalog.rs:1670-1728), plus the callers' cleanup rules.
+\* reconcile_current for publish_annotations (catalog.rs:1497-1551) and
+\* replace_runs_and_annotations (catalog.rs:1687-1745), plus the callers' cleanup rules.
 RwReconcile(w, s) ==
     /\ PcOf(w, s) \in {"rw_put_ambig", "rw_put_412"}
     /\ LET rw == RwOf(w, s)
            present == RwPresent(w, s)
        IN
        IF s3_current.nonce /= w THEN
-           \* CommittedThenFenced -> Ok (catalog.rs:1490-1492, 1682-1684) or FencedOut -> Err.
-           \* Fenced: no cleanup (engine.rs:2025 `!is_fenced_out()`, 2823), no immediate reclaim
-           \* (catalog.rs:1753-1755).
+           \* CommittedThenFenced -> Ok (catalog.rs:1507-1509, 1699-1701) or FencedOut -> Err.
+           \* Fenced: no cleanup (engine.rs:2031 `!is_fenced_out()`, 2823), no immediate reclaim
+           \* (catalog.rs:1770-1772).
            /\ w_state' = [w_state EXCEPT ![w] = "fenced"]
            /\ RwIdle(w, s)
            /\ gdpr_acked' = IF present THEN GdprAckedFencedAfter(rw) ELSE gdpr_acked
            /\ acked_anns' = IF present THEN AckedAnnsAfter(rw) ELSE acked_anns
            /\ UNCHANGED <<view_vars, s3_runs, s3_anns, fenced_deleted_obj>>
        ELSE IF present THEN
-           \* Committed (catalog.rs:1482-1489, 1675-1681). For "ann", used = our batch id is live;
-           \* if not, add_annotations deletes the unused upload (engine.rs:1550-1562).
+           \* Committed (catalog.rs:1499-1506, 1692-1698). For "ann", used = our batch id is live;
+           \* if not, add_annotations deletes the unused upload (engine.rs:1552-1568).
            /\ AdoptView(w)
            /\ IF rw.kind = "ann" /\ ~(rw.na \subseteq s3_current.anns)
                  THEN CleanupUploads(w, rw.na)
@@ -1206,13 +1237,13 @@ RwReconcile(w, s) ==
            /\ acked_anns' = AckedAnnsAfter(rw)
            /\ UNCHANGED <<w_state>>
        ELSE IF s3_current.etag /= w_etag[w] THEN
-           \* SameOwnerAdvanced -> adopt, loop back to the prechecks (catalog.rs:1493-1498, 1685-1690)
+           \* SameOwnerAdvanced -> adopt, loop back to the prechecks (catalog.rs:1510-1515, 1702-1707)
            /\ AdoptView(w)
            /\ SetPc(w, s, "rw_uploaded")
            /\ UNCHANGED <<w_state, slot_rw_vars, s3_runs, s3_anns, fenced_deleted_obj, gdpr_acked, acked_anns>>
        ELSE
            \* UnchangedAtExpectedEtag: after 412 -> ManifestConflict (gdpr/retention clean up their
-           \* uploads, engine.rs:2025-2035, 2823-2829); after a transport error -> orig_err, keep uploads.
+           \* uploads, engine.rs:2031-2041, 2829-2835); after a transport error -> orig_err, keep uploads.
            /\ IF PcOf(w, s) = "rw_put_412" /\ rw.kind \in {"gdpr", "retention"}
                  THEN CleanupUploads(w, rw.nr \cup rw.na)
                  ELSE UNCHANGED <<s3_runs, s3_anns, fenced_deleted_obj>>
@@ -1224,7 +1255,7 @@ RwReconcile(w, s) ==
         acked_payloads, expired_payloads, gdpr_removed, gdpr_licensed, lost_resp_count, fenced_mutated_cur
        >>
 
-\* reconcile_current GET fails -> Err(orig_err); uploads are kept (catalog.rs:1530-1532, 1724-1726)
+\* reconcile_current GET fails -> Err(orig_err); uploads are kept (catalog.rs:1547-1549, 1741-1743)
 RwReconcileTransientFail(w, s) ==
     /\ PcOf(w, s) = "rw_put_ambig"
     /\ RwIdle(w, s)
@@ -1235,12 +1266,12 @@ RwReconcileTransientFail(w, s) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* Catalog::reclaim_revoked_immediately (catalog.rs:1739-1808), called right after a GDPR delete
-\* commits (engine.rs:2013-2014), still holding compact_lock. Matches the Rust scope exactly: it
-\* targets the delete's replaced keys PLUS EVERY locally retired key (catalog.rs:1740-1749), so
+\* Catalog::reclaim_revoked_immediately (catalog.rs:1756-1825), called right after a GDPR delete
+\* commits (engine.rs:2019-2020), still holding compact_lock. Matches the Rust scope exactly: it
+\* targets the delete's replaced keys PLUS EVERY locally retired key (catalog.rs:1757-1766), so
 \* non-revoked compaction inputs and retention-expired runs are deleted too; it skips the deletion
-\* grace window, and only honours local reader pins (catalog.rs:1756-1775) and the local fenced
-\* flag (catalog.rs:1753-1755). Deletes are best effort and never fail the delete.
+\* grace window, and only honours local reader pins (catalog.rs:1773-1792) and the local fenced
+\* flag (catalog.rs:1770-1772). Deletes are best effort and never fail the delete.
 \*
 \* Scope of FencedWriterNeverMutatesOrDeletesLive for this step: every key it deletes is checked
 \* against StrictProtected (live in CURRENT, or pinned by the new owner's readers), revoked or not;
@@ -1273,7 +1304,7 @@ GdprReclaim(w) ==
        >>
 
 \* ---------------------------------------------------------------------------
-\* 6b. Zero-match GDPR delete (Kura::delete_data engine.rs:1957-1973 ->
+\* 6b. Zero-match GDPR delete (Kura::delete_data engine.rs:1963-1979 ->
 \*     Catalog::fence_zero_match_delete catalog.rs:732-734 -> Catalog::fencing_cas catalog.rs:741-821)
 \*     When the scan finds nothing to remove, the delete still advances CURRENT's generation and
 \*     ETag with an If-Match CAS before it acks, so a WAL or annotation PUT that timed out earlier
@@ -1285,7 +1316,7 @@ GdprReclaim(w) ==
 \*     fresh Gdpr*/Zm* step); CURRENT unchanged at our ETag or another owner = error, no ack.
 \* ---------------------------------------------------------------------------
 
-\* The scan over the writer's view found no span or annotation of the subject (engine.rs:1957).
+\* The scan over the writer's view found no span or annotation of the subject (engine.rs:1963).
 ZeroMatch(w) ==
     /\ ~\E r \in w_live[w] : Pii \in run_payload[r]
     /\ ~\E a \in w_anns[w] : PiiAnnOp \in ann_payload[a]
@@ -1380,7 +1411,7 @@ ZmPut412(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:479-499, 738-746): fencing_cas's
+\* 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:515-535, 793-801): fencing_cas's
 \* ambiguous Err(orig_err) arm (catalog.rs:791-796). Nothing reached S3 and nothing is in flight.
 ZmPutConflict(w) ==
     /\ ConflictAnswers
@@ -1457,7 +1488,7 @@ ZmReconcileTransientFail(w) ==
        >>
 
 \* ---------------------------------------------------------------------------
-\* 7. Safe Orphan GC over runs/ AND annotations/ (run_gc_and_retention engine.rs:2838-2936,
+\* 7. Safe Orphan GC over runs/ AND annotations/ (run_gc_and_retention engine.rs:2844-2942,
 \*    verify_ownership_for_gc catalog.rs:688-718, confirm_gc_ownership_cas catalog.rs:722-725 ->
 \*    fencing_cas(None) catalog.rs:741-821, which prunes retired entries and treats any same-owner
 \*    CURRENT at generation >= target as committed)
@@ -1487,7 +1518,7 @@ GcStartAndList(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* After the fencing CAS, GC keeps the re-filtered candidates (engine.rs:2913-2919) and deletes them
+\* After the fencing CAS, GC keeps the re-filtered candidates (engine.rs:2919-2925) and deletes them
 \* one by one in later steps (GcDeleteCandidate), with no further ownership check.
 GcFenced(w, filtered) ==
     /\ w_gc_candidates' = [w_gc_candidates EXCEPT ![w] = filtered]
@@ -1535,11 +1566,11 @@ GcConfirmCas(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_deleted_obj
        >>
 
-\* GC's fencing PUT got 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:479-499,
+\* GC's fencing PUT got 409 Conflict on all CONFLICT_ATTEMPTS requests (store.rs:515-535,
 \* 738-746), so fencing_cas reconciles in its Err(orig_err) arm (catalog.rs:793-796). A changed
 \* CURRENT is handled exactly like the 412 branches of GcConfirmCas above. If CURRENT still holds
 \* our ETag (or the reconcile GET fails), fencing_cas returns the error and run_gc_and_retention
-\* stops before deleting anything (engine.rs:2913): GC gives up. Not budgeted (a locked bucket
+\* stops before deleting anything (engine.rs:2919): GC gives up. Not budgeted (a locked bucket
 \* makes every GC give up, and giving up changes no stored state), so a 409 on GC's fence combines
 \* with a lost response or delayed PUT elsewhere in the same behaviour even when MaxLostResp = 1.
 GcPutConflict(w) ==
@@ -1555,7 +1586,7 @@ GcPutConflict(w) ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* One io.delete_object of the delete loop (engine.rs:2916-2928). The loop runs no ownership check,
+\* One io.delete_object of the delete loop (engine.rs:2922-2934). The loop runs no ownership check,
 \* so another writer may take over, and delayed PUTs, rewrites and replica polls may interleave,
 \* between the fence and any delete. The fence advanced the ETag, so no delayed PUT can publish a
 \* candidate, and no new upload reuses its ULID.
@@ -1638,7 +1669,7 @@ GraceExpire ==
         acked_payloads, expired_payloads, new_ghosts, lost_resp_count, fenced_mutated_cur, fenced_deleted_obj
        >>
 
-\* Catalog::reclaim_drained_retired (catalog.rs:1814-1869): select keys whose readers drained AND
+\* Catalog::reclaim_drained_retired (catalog.rs:1831-1886): select keys whose readers drained AND
 \* grace elapsed, then delete them. The delete loop is one step: these keys are retired and can
 \* never become live again.
 ReclaimDrained(w) ==
@@ -1684,6 +1715,7 @@ Next ==
         \/ \E R \in SUBSET w_anns[w] : AnnCompactUpload(w, R)
         \/ GdprUpload(w)
         \/ \E R \in SUBSET w_live[w] : RetentionUpload(w, R)
+        \/ RwAnnAbort(w)
         \/ \E s \in {"m", "c"} :
             \/ RwPrecheckFail(w, s)
             \/ RwPutSuccess(w, s)
@@ -1736,7 +1768,7 @@ NoDanglingCurrentRef ==
 \* CURRENT, and no read-only replica live/in-grace object is ever deleted out from under it.
 \* Harm if broken: concurrent trace queries or DuckDB HTTP Range reads fail mid-scan with 404.
 \*
-\* GDPR REVOCATION EXCEPTION (stated explicitly): reclaim_revoked_immediately (catalog.rs:1739-1808)
+\* GDPR REVOCATION EXCEPTION (stated explicitly): reclaim_revoked_immediately (catalog.rs:1756-1825)
 \* deletes every locally retired object whose local readers have drained, revoked or not, WITHOUT
 \* waiting for retired_deletion_grace_secs. Objects it deleted (gdpr_licensed) are therefore exempt from the
 \* in-grace and replica clauses below: a replica mid-query on such an object gets a 404. The

@@ -92,7 +92,7 @@ A two-model review of the first #8 re-sync found gaps in the drift guard, the CI
 
 ### Open follow-up: the GDPR reclaim deletes non-revoked runs early
 
-`Catalog::reclaim_revoked_immediately` (`catalog.rs:1735-1804`) deletes the delete's replaced keys **plus every key in the local retirement queue** (`catalog.rs:1736-1745`), skipping the replica grace window. So a GDPR delete also deletes ordinary compaction inputs and retention-expired runs that are still in grace. Two consequences:
+`Catalog::reclaim_revoked_immediately` (`catalog.rs:1752-1821`) deletes the delete's replaced keys **plus every key in the local retirement queue** (`catalog.rs:1753-1762`), skipping the replica grace window. So a GDPR delete also deletes ordinary compaction inputs and retention-expired runs that are still in grace. Two consequences:
 
 - *Stale writer, 10 states in the model:* A expires `w2` (retired, in grace, not revoked). A's GDPR delete of `w1` commits. B takes over. A has not noticed yet, runs its reclaim, and deletes `w2`, which is still in grace in B's `CURRENT`. A replica or B's own range reader on `w2` gets a 404. This fails `FencedWriterNeverMutatesOrDeletesLive` if non-revoked keys are checked against the in-grace clause.
 - *Owner, seen in DST:* seed 3, step 35: a lagging replica's live run that was never revoked vanished during a GDPR delete.
@@ -176,13 +176,41 @@ Two Rust changes in covered files, neither of which changes a guard, CAS, retire
 | R12 | `live_targets_only` keeps an erased trace, span or thread target (`!` deleted in each `is_empty` / `contains_key` test) | caught (all four); e.g. the trace-target one first fails `all_missing_batch_writes_no_object_and_keyed_retries_stay_deduplicated` |
 | R13 | `live_targets_only` treats any recorded op as this batch's idempotency key (`==` -> `!=`) | caught; first failing test `all_missing_batch_writes_no_object_and_keyed_retries_stay_deduplicated` |
 
+### GDPR hardening review follow-up: strict-generation `skip_missing`, and revocation everywhere
+
+Two independent reviews found ways around the hardening above. The fixes:
+
+- **`skip_missing` on a stale view (model changed).** A GDPR delete's `CURRENT` PUT lands on S3, but its answer and its reconcile GET both fail, so the writer's view stays at generation G with the erased trace still live. `skip_missing` checked targets on G, uploaded, got 412, reconciled to G+1 (`SameOwnerAdvanced`) and retried onto G+1, committing the erased trace's annotation. Now `Catalog::publish_annotations_at(.., Some(G))` answers `ManifestConflict` whenever the writer's manifest is not at G (before the PUT, and after a same-owner-advanced reconcile, which still installs G+1). `Kura::add_live_annotations` (`annotation_check.rs`) then deletes the unused upload and checks the batch again on G+1, where the item is skipped (up to 4 rounds, then `409`). A fenced-out writer answers `409` instead of "everything skipped", and a key committed meanwhile is answered as a retry with `annotations_skipped: 0`. The engine also deletes an unpublished upload after any `ManifestConflict` while it still owns `CURRENT` (both paths); a fenced writer still deletes nothing. The model gained one step, `RwAnnAbort`: in `rw_uploaded` an `"ann"` publish may stop, delete its upload and go idle without an ack. It is allowed at any time (a superset of "only once the generation moved"), and `rw_uploaded` is reached only before the first PUT or after a reconcile that saw the ETag move without the batch, so no delayed PUT of the batch can land after the delete. A new check-and-publish round is a new `AnnUpload`.
+- **Revocation in the remaining read paths (no model change; caches are out of its scope).** `get_range_uncached` (compaction, large HTTP range reads) refuses a revoked run before and after its store read. RAM hits re-check after the lookup. `admit_range` and the store-read path of `get_range_cached` re-check right after the RAM insert, before awaiting the NVMe write. `DiskRangeCache::put` checks revocation on its own blocking thread, before the `rename` and after the index insert, because that thread keeps running when the reader's future is dropped. `RunIo::set_revoked_runs` evicts every newly revoked run in one pass over RAM and NVMe, so a `--read-only` replica's refresh, a same-owner-advanced adoption and a restart against a persistent NVMe cache all remove the run's `.rng` files without waiting for a read.
+- **Padded `thread_id` with `skip_missing`.** Ingest keeps `"case "` and `"case"` apart, but `add_annotations` trims thread ids, so the check looked at (and the write attached to) the other thread. `skip_missing` now refuses a padded `thread_id` with `400`; the plain path is unchanged.
+
+Model results (everystate 0.4.2, 2 workers; `.spans` and `.core` have no annotation steps and are unchanged):
+
+| Config | States generated / distinct | Depth | Peak RSS |
+|---|---|---|---|
+| `KuraManifestProtocol.cfg` | 19,518,243 / 3,625,178 (was 18,752,548 / 3,474,726) | 25 | 1.66 GB |
+| `.annotations` | 9,306,929 / 2,409,155 (was 8,841,898 / 2,282,267) | 26 | 0.73 GB |
+| `.spans` | 29,774,891 / 5,393,704 (unchanged) | 27 | 2.53 GB |
+| `.core` | 18,127,534 / 3,311,264 (unchanged) | 24 | 2.41 GB |
+| `.deep` (local only, 4 workers) | 106,326,069 / 19,904,120 (was 103,673,515 / 19,379,565) | 30 | 5.88 GB |
+| `.annotations_deep` (local only, 4 workers) | 76,453,550 / 18,421,575 (was 71,722,342 / 17,267,906) | 29 | 9.44 GB |
+
+Both conform traces pass. A first version of `RwAnnAbort` that could abort at any time in `rw_uploaded` also passed every invariant, but `everystate conform` on the main DST trace stopped without a verdict (more than 100,000 spec states matched one observation), so the step now carries the same two guards as the code: the batch's key is not committed yet, and the view moved past the generation the batch was checked on.
+
+| # | Mutation | Check | Result |
+|---|---|---|---|
+| M13 | Model: `RwAnnAbort` may also delete the upload while the PUT outcome is unknown (`rw_put_ambig`) | `everystate` `.annotations` | exit `12`, `NoDanglingAnnotationRef` violated in 4 states: `AnnUpload` -> `RwPutLostResponse` -> `RwAnnAbort` deletes the batch `CURRENT` now lists |
+| M14 | Model: `RwAnnAbort` acknowledges the batch | `everystate` `.annotations` | exit `12`, `NoLostCommittedAnnotations` violated in 7 states: lost zero-match response and failed reconcile leave the view stale -> `AnnUpload` -> 412 -> same-owner-advanced reconcile -> abort (the review's scenario) |
+| R14 | Rust: each fix reverted on its own (no strict generation; no fenced check; `annotations_skipped` kept on a retry; padded ids accepted; no NVMe check before the `rename` / after the index insert; no re-check after the RAM insert; no post-insert check in `admit_range`; no check before / after the uncached read; no eviction in `set_revoked_runs`) | `cargo test gdpr_hardening` | each fails its regression test in `gdpr_hardening_tests.rs` |
+| R15 | `cargo mutants --in-diff` against `origin/main` (56 mutants) | nextest | 47 caught, 9 unviable, 0 missed, 0 timeouts |
+
 ---
 
 ## Systematic Mutation Testing (`cargo mutants`, issue #21)
 
 The two mutation proofs above were done by hand. [`cargo-mutants`](https://mutants.rs) does the same thing systematically for the Rust tests: it makes one small deliberate bug at a time (flip `>=` to `>`, replace a function body with `Ok(Default::default())`, delete a `!`), rebuilds, and runs the tests. A bug that no test notices is a place where the tests assert nothing.
 
-**Scope** (`kura-engine/.cargo/mutants.toml`): every function in `catalog.rs`, `store.rs` and `local_store.rs`, plus the ingest, compaction, retention, GDPR delete and GC functions of `engine.rs` (including `json_attr_matches` / `resolve_nested_json`, the attribute matchers of a GDPR delete), the background compaction and GC tasks `Kura::from_parts` starts, and the in-flight upload guard that keeps GC away from objects still being written. Since the GDPR hardening follow-up it also covers `annotation_check.rs` and `Kura::add_annotations_with` / `add_annotations_skip_missing`. That is 829 mutants; 33 are excluded with a reason (below) and the other 796 are tested.
+**Scope** (`kura-engine/.cargo/mutants.toml`): every function in `catalog.rs`, `store.rs` and `local_store.rs`, plus the ingest, compaction, retention, GDPR delete and GC functions of `engine.rs` (including `json_attr_matches` / `resolve_nested_json`, the attribute matchers of a GDPR delete), the background compaction and GC tasks `Kura::from_parts` starts, and the in-flight upload guard that keeps GC away from objects still being written. Since the GDPR hardening follow-up it also covers `annotation_check.rs` and `Kura::add_annotations_with` / `add_annotations_skip_missing` / `publish_annotation_batch`. That is 844 mutants; 33 are excluded with a reason (below) and the other 811 are tested.
 
 **How hangs are caught.** Some mutants turn a loop into one that never ends (`while recent_ops.len() < 256 { pop_front() }` on an empty queue, or a compaction drain that always reports more work). Under plain `cargo test` one such loop hangs the whole test process, so cargo-mutants can only report a timeout, and an earlier version of this gate excluded those 11 mutants. Now the gate runs the tests with cargo-nextest (`kura-engine/.config/nextest.toml`): each test runs in its own process, the first failing test ends the run and kills the rest, and a test still running after 3 minutes is killed and counted as failed. `hang_mutants_tests.rs` runs each of those loops on its own thread with a 5-second limit, so each of the 11 mutants now fails a test within seconds and is reported as caught.
 

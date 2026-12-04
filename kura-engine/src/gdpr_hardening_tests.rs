@@ -6,6 +6,11 @@
 //! 2. `POST /v1/annotations?skip_missing=true` (`Kura::add_annotations_skip_missing`) drops items
 //!    whose target has no live span, writes nothing for an all-missing batch, and is serialised
 //!    with `delete_data` by `compact_lock`, so no annotation of an erased subject survives.
+//! 3. Review follow-ups: `skip_missing` publishes only onto the generation it checked targets on
+//!    (a stale view re-checks), never answers from a fenced-out view, and reports a committed key
+//!    as a retry with nothing skipped; padded `thread_id`s are refused; a cancelled read's detached
+//!    NVMe write, `admit_range`, uncached reads, replica refreshes and restarts all honour
+//!    revocations.
 
 use std::fmt;
 use std::ops::Range;
@@ -436,4 +441,239 @@ async fn http_skip_missing_query_parameter() {
     }
     assert_eq!(post("/v1/annotations?skip_missing=maybe", body).await.0, 400);
     crate::auth_tests::stop(k, srv).await;
+}
+
+/// Rewrite `CURRENT` on the store behind the writer (same `fence_nonce`, generation + 1): what a
+/// same-owner CAS leaves when its answer and its reconcile GET are both lost.
+async fn advance_current_behind_writer(store: &InMemory, edit: impl FnOnce(&mut crate::catalog::Manifest)) {
+    let path = ObjPath::from("gdprh/CURRENT");
+    let raw = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut m = crate::catalog::decode_manifest(&raw).unwrap();
+    edit(&mut m);
+    m.generation += 1;
+    store.put(&path, PutPayload::from(crate::catalog::encode_manifest(&m).unwrap())).await.unwrap();
+}
+
+#[tokio::test]
+async fn skip_missing_rechecks_targets_when_a_lost_delete_moved_current_behind_the_writer() {
+    let store = Arc::new(InMemory::new());
+    let k = open(store.clone(), None).await;
+    ingest(&k, vec![span(10, 1)]).await;
+    ingest(&k, vec![span(11, 2)]).await;
+    let stale = k.pin_manifest();
+    let subject = stale.live_runs.iter().find(|r| r.min_trace_id.0 == 10).unwrap().clone();
+    // A delete of trace 10 landed on the store, but neither its answer nor its reconcile GET did.
+    advance_current_behind_writer(&store, |m| {
+        m.live_runs.retain(|r| r.id != subject.id);
+        m.revoked_run_ids.push(subject.id.clone());
+    })
+    .await;
+    assert_eq!(k.pin_manifest().generation, stale.generation, "the writer's view is stale");
+    // Round 1 checks on the stale view (both live), uploads, gets 412, adopts gen+1 and stops;
+    // round 2 checks on gen+1, where trace 10 is gone.
+    let r = k.add_annotations_skip_missing(vec![ann(t(10), None, None, "erased"), ann(t(11), None, None, "live")]).await.unwrap();
+    assert_eq!((r.annotations_added, r.annotations_skipped, r.generation), (1, 1, stale.generation + 2));
+    let snap = k.pin_manifest();
+    let stored = crate::catalog::load_all_annotations(&k.io, &snap).await.unwrap();
+    assert_eq!(stored.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["live"], "nothing about the erased trace");
+    assert!(keys_for(&k, Some(10), None).await.is_empty());
+    assert_eq!((snap.annotation_runs.len(), kannot_objects(&store).await), (1, 1), "the stale round's upload was deleted");
+}
+
+#[tokio::test]
+async fn fenced_out_writer_never_answers_skip_missing_from_its_stale_view() {
+    let store = Arc::new(InMemory::new());
+    let a = open(store.clone(), None).await;
+    ingest(&a, vec![span(12, 1)]).await;
+    let b = open(store.clone(), None).await; // takes over CURRENT
+    // `a` learns it is fenced from its own publish's reconcile, and keeps its upload for GC.
+    let err = a.add_annotations_skip_missing(vec![ann(t(12), None, None, "x")]).await.unwrap_err();
+    assert!(matches!(err, KuraError::ManifestConflict(_)) && a.is_fenced_out(), "{err:?}");
+    assert_eq!(kannot_objects(&store).await, 1, "a fenced writer never deletes, not even its own upload");
+    // An all-missing batch is not answered "everything skipped" (200) from the stale view.
+    let err = a.add_annotations_skip_missing(vec![ann(t(404), None, None, "y")]).await.unwrap_err();
+    assert!(matches!(err, KuraError::ManifestConflict(_)), "{err:?}");
+    assert!(keys_for(&b, Some(12), None).await.is_empty() && b.pin_manifest().annotation_runs.is_empty());
+}
+
+#[tokio::test]
+async fn key_committed_behind_a_stale_view_is_a_retry_that_skips_nothing() {
+    let store = Arc::new(InMemory::new());
+    let k = open(store.clone(), None).await;
+    ingest(&k, vec![span(13, 1)]).await;
+    // The same keyed batch committed through an earlier call whose answer was lost.
+    advance_current_behind_writer(&store, |m| m.recent_ops.push_back("ann-idem:wb-2".into())).await;
+    let keyed = |trace: u128, key: &str| AnnotationInput { idempotency_key: Some("wb-2".into()), ..ann(t(trace), None, None, key) };
+    // The stale view does not know the key: 13 is kept, 404 skipped, then the publish finds the key.
+    let r = k.add_annotations_skip_missing(vec![keyed(13, "live"), keyed(404, "missing")]).await.unwrap();
+    assert_eq!((r.annotations_added, r.annotations_skipped, r.annotation_run_id.as_str()), (0, 0, ""));
+    assert_eq!(kannot_objects(&store).await, 0, "the unused upload was deleted");
+    assert!(keys_for(&k, Some(13), None).await.is_empty());
+}
+
+#[tokio::test]
+async fn skip_missing_refuses_padded_thread_ids() {
+    let store = Arc::new(InMemory::new());
+    let k = open(store.clone(), None).await;
+    let mut padded = span(14, 1);
+    padded.thread_id = crate::model::ThreadId("case ".into());
+    let mut plain = span(15, 2);
+    plain.thread_id = crate::model::ThreadId("case".into());
+    ingest(&k, vec![padded, plain]).await;
+    for th in ["case ", " case", "\tcase"] {
+        let err = k.add_annotations_skip_missing(vec![ann(None, None, Some(th), "x")]).await.unwrap_err();
+        assert!(matches!(&err, KuraError::InvalidInput(m) if m.contains("whitespace")), "{th:?}: {err:?}");
+    }
+    assert!(keys_for(&k, None, Some("case")).await.is_empty(), "nothing attached to the other thread");
+    // Unpadded ids, and a blank thread_id next to a trace (it means "no thread"), still work.
+    let r = k.add_annotations_skip_missing(vec![ann(None, None, Some("case"), "a"), ann(t(14), None, Some("  "), "b")]).await.unwrap();
+    assert_eq!((r.annotations_added, r.annotations_skipped), (2, 0));
+}
+
+/// Occupy the runtime's only blocking thread until the sender fires.
+fn occupy_blocking_pool() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (started, is_started) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    is_started.recv().unwrap();
+    (release, blocker)
+}
+
+#[test]
+fn cancelled_read_leaves_no_revoked_bytes_in_ram_or_nvme() {
+    let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    rt.block_on(async {
+        let disk = tempfile::tempdir().unwrap();
+        let (_store, io) = gated_io(disk.path()).await;
+        // (a) The reader is dropped while its NVMe write waits for a blocking thread; the run is
+        // revoked before that write runs. The write, detached from the reader, must check itself.
+        let key = "kura/runs/R1.krun";
+        let (release, blocker) = occupy_blocking_pool();
+        let reader = { let io = io.clone(); tokio::spawn(async move { io.get_range_cached(key, 0, 1024).await }) };
+        while !io.ram_has_key(key) {
+            tokio::task::yield_now().await;
+        }
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        io.set_revoked_runs(&["R1".to_string()]);
+        assert!(!io.ram_has_key(key), "the revocation evicted RAM");
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap(); // runs after the queued NVMe write
+        assert_eq!((io.nvme_files_for(key), nvme_entries(&io)), (0, 0), "the detached write saw the revocation");
+
+        // (b) Revoked between the last check and the RAM insert, then dropped during the NVMe
+        // write: the check right after the insert refuses before the write starts.
+        let key = "kura/runs/R2.krun";
+        let (release, blocker) = occupy_blocking_pool();
+        let hook_io = io.clone();
+        crate::store::BEFORE_RAM_INSERT.with(|h| *h.borrow_mut() = Some(Box::new(move || hook_io.set_revoked_runs(&["R1".into(), "R2".into()]))));
+        let reader = { let io = io.clone(); tokio::spawn(async move { io.get_range_cached(key, 0, 1024).await }) };
+        for _ in 0..100 {
+            if reader.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(reader.is_finished(), "refused without waiting for the NVMe write");
+        assert!(is_revoked_err(&reader.await.unwrap()));
+        assert!(!io.ram_has_key(key));
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!((io.nvme_files_for(key), nvme_entries(&io)), (0, 0));
+        // Control: an unrevoked run still reaches RAM and NVMe.
+        io.get_range_cached("kura/runs/R3.krun", 0, 1024).await.unwrap();
+        assert!(io.ram_has_key("kura/runs/R3.krun") && io.nvme_files_for("kura/runs/R3.krun") == 1);
+    });
+}
+
+#[tokio::test]
+async fn nvme_write_checks_revocation_before_rename_and_after_the_index_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = crate::disk_cache::DiskRangeCache::open(dir.path().to_path_buf(), 16 << 20).unwrap();
+    let bytes = Bytes::from(vec![9u8; 4096]);
+    let refused_from = |n: usize| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        move || calls.fetch_add(1, Ordering::SeqCst) >= n
+    };
+    cache.put("kura/runs/A.krun", 0, bytes.clone(), refused_from(0)).await; // revoked before the rename
+    cache.put("kura/runs/B.krun", 0, bytes.clone(), refused_from(1)).await; // revoked after the rename
+    cache.put("kura/runs/C.krun", 0, bytes.clone(), refused_from(2)).await; // never
+    assert_eq!(["A", "B", "C"].map(|r| cache.files_for_key(&format!("kura/runs/{r}.krun"))), [0, 0, 1]);
+    assert_eq!(cache.stats().1, 1, "only C is indexed");
+    assert_eq!(std::fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0, "no temp file left behind");
+}
+
+#[tokio::test]
+async fn admit_range_racing_a_revocation_leaves_ram_clean() {
+    let disk = tempfile::tempdir().unwrap();
+    let (_store, io) = gated_io(disk.path()).await;
+    let hook_io = io.clone();
+    crate::store::BEFORE_RAM_INSERT.with(|h| *h.borrow_mut() = Some(Box::new(move || hook_io.set_revoked_runs(&["R1".into()]))));
+    io.admit_range("kura/runs/R1.krun", 0, Bytes::from_static(b"fresh"));
+    assert!(!io.ram_has_key("kura/runs/R1.krun"), "revoked between the check and the insert: evicted");
+    io.admit_range("kura/runs/R2.krun", 0, Bytes::from_static(b"fresh"));
+    assert!(io.ram_has_key("kura/runs/R2.krun"));
+}
+
+#[tokio::test]
+async fn uncached_reads_refuse_a_revoked_run_before_and_after_the_store_read() {
+    let disk = tempfile::tempdir().unwrap();
+    let (store, io) = gated_io(disk.path()).await;
+    io.set_revoked_runs(&["R1".to_string()]);
+    let before = store.range_gets();
+    assert!(is_revoked_err(&io.get_range_uncached("kura/runs/R1.krun", 0, 64).await));
+    assert_eq!(store.range_gets(), before, "refused before the store is read");
+    store.pause_next_range_of("runs/R2.krun");
+    let reader = { let io = io.clone(); tokio::spawn(async move { io.get_range_uncached("kura/runs/R2.krun", 0, 64).await }) };
+    store.reached.notified().await;
+    io.set_revoked_runs(&["R1".to_string(), "R2".to_string()]);
+    store.release.notify_one();
+    assert!(is_revoked_err(&reader.await.unwrap()), "and refused when the run was revoked during the read");
+    assert_eq!(io.get_range_uncached("kura/runs/R3.krun", 0, 64).await.unwrap().len(), 64);
+}
+
+#[tokio::test]
+async fn replicas_and_restarted_nodes_evict_nvme_files_of_newly_revoked_runs() {
+    let store = Arc::new(InMemory::new());
+    let (replica_disk, node_disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let w0 = open(store.clone(), None).await;
+    ingest(&w0, vec![span(800, 1), span(800, 2)]).await;
+    ingest(&w0, vec![span(801, 3)]).await;
+    let subject = w0.pin_manifest().live_runs.iter().find(|r| r.min_trace_id.0 == 800).unwrap().clone();
+    w0.shutdown().await;
+    drop(w0);
+    // A node with a persistent NVMe cache reads the subject, then stops.
+    let n1 = open(store.clone(), Some(node_disk.path())).await;
+    assert_eq!(n1.query_trace(TraceId(800)).await.unwrap().len(), 2);
+    assert!(n1.io.nvme_files_for(&subject.object_key) > 0);
+    n1.shutdown().await;
+    drop(n1);
+    // A read-only replica caches it too.
+    let mut ro = kura_cfg(Some(replica_disk.path()));
+    ro.read_only = true;
+    let replica = Kura::open_with_store_and_clock(ro, store.clone(), Arc::new(SystemClock)).await.unwrap();
+    assert_eq!(replica.query_trace(TraceId(800)).await.unwrap().len(), 2);
+    assert!(replica.io.nvme_files_for(&subject.object_key) > 0);
+    // Another writer erases trace 800.
+    let w2 = open(store.clone(), None).await;
+    assert_eq!(w2.delete_data(&DeleteRequest { trace_id: t(800), ..Default::default() }).await.unwrap().spans_deleted, 2);
+    w2.shutdown().await;
+    drop(w2);
+
+    assert!(replica.refresh_replica().await.unwrap());
+    assert!(replica.io.is_run_revoked(&subject.id));
+    assert_eq!(replica.io.nvme_files_for(&subject.object_key), 0, "the refresh removed the replica's files");
+    assert!(!replica.io.ram_has_key(&subject.object_key));
+    assert!(replica.query_trace(TraceId(800)).await.unwrap().is_empty());
+    assert_eq!(replica.query_trace(TraceId(801)).await.unwrap().len(), 1);
+    replica.shutdown().await;
+
+    let n3 = open(store.clone(), Some(node_disk.path())).await;
+    assert_eq!(n3.io.nvme_files_for(&subject.object_key), 0, "startup removed the files the node kept on disk");
+    n3.shutdown().await;
 }
