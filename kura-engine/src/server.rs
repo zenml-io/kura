@@ -698,9 +698,17 @@ enum AnnotationPayload {
     Many(Vec<AnnotationInput>),
 }
 
+/// `POST /v1/annotations?skip_missing=true` drops items whose target has no live span.
+#[derive(Deserialize, Default)]
+struct AddAnnotationsParams {
+    #[serde(default)]
+    skip_missing: bool,
+}
+
 async fn handle_add_annotations(
     State(state): State<ServerState>,
     Extension(caller): Extension<Caller>,
+    Query(params): Query<AddAnnotationsParams>,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
     let payload: AnnotationPayload = serde_json::from_slice(&body)
@@ -720,11 +728,12 @@ async fn handle_add_annotations(
         )
             .into_response());
     }
-    let receipt = state
-        .engine
-        .add_annotations(inputs)
-        .await
-        .map_err(map_ingest_err)?;
+    let receipt = if params.skip_missing {
+        state.engine.add_annotations_skip_missing(inputs).await
+    } else {
+        state.engine.add_annotations(inputs).await
+    }
+    .map_err(map_ingest_err)?;
     Ok(Json(receipt))
 }
 

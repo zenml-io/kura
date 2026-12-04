@@ -479,7 +479,7 @@ pub struct Kura {
     active_writes: Arc<AtomicUsize>,
     writes_drained: Arc<Notify>,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
-    compact_lock: Arc<Mutex<()>>,
+    pub(crate) compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     query_sem: Arc<Semaphore>,
     tail_eval_sem: Arc<Semaphore>,
@@ -1364,10 +1364,18 @@ impl Kura {
     /// Wave 5B: Attach late feedback, evaluator scores, or labels (`POST /v1/annotations`).
     /// Writes one immutable Zstd `.kannot` object (registered in `in_flight_uploads`) and publishes
     /// atomically into `CURRENT`. Triggers background annotation compaction when batches accumulate.
-    pub async fn add_annotations(
-        &self,
-        inputs: Vec<AnnotationInput>,
-    ) -> Result<AnnotationReceipt> {
+    pub async fn add_annotations(&self, inputs: Vec<AnnotationInput>) -> Result<AnnotationReceipt> {
+        self.add_annotations_with(inputs, false).await
+    }
+
+    /// `POST /v1/annotations?skip_missing=true`: like `add_annotations`, but drops items whose
+    /// target has no live span (`annotation_check.rs`), checked and committed under `compact_lock`
+    /// so a GDPR `delete_data` cannot land in between. Writes nothing if every item is dropped.
+    pub async fn add_annotations_skip_missing(&self, inputs: Vec<AnnotationInput>) -> Result<AnnotationReceipt> {
+        self.add_annotations_with(inputs, true).await
+    }
+
+    async fn add_annotations_with(&self, inputs: Vec<AnnotationInput>, skip_missing: bool) -> Result<AnnotationReceipt> {
         const MAX_ANNOTATION_BATCH: usize = 1_000;
         const MAX_COMMENT_BYTES: usize = 4_096;
         if self.cfg.read_only {
@@ -1396,6 +1404,7 @@ impl Kura {
                 annotation_run_id: String::new(),
                 generation: snap.generation,
                 annotations_added: 0,
+                annotations_skipped: 0,
             });
         }
         let mut batch_idempotency_key: Option<String> = None;
@@ -1510,6 +1519,17 @@ impl Kura {
                 batch_index: anns.len() as u32,
             });
         }
+        let _check_guard = if skip_missing { Some(self.compact_lock.lock().await) } else { None };
+        let mut skipped = 0;
+        if skip_missing {
+            let snap = self.catalog.pin();
+            let kept = crate::annotation_check::live_targets_only(&self.io, &snap, batch_idempotency_key.as_deref(), anns).await?;
+            skipped = kept.skipped;
+            anns = kept.kept;
+            if anns.is_empty() {
+                return Ok(AnnotationReceipt { annotation_run_id: String::new(), generation: snap.generation, annotations_added: 0, annotations_skipped: skipped });
+            }
+        }
         let count = anns.len();
         let ann_run_id = Ulid::new().to_string();
         let object_key = self.io.prefixed_key(&format!("annotations/{ann_run_id}.kannot"));
@@ -1544,6 +1564,7 @@ impl Kura {
             annotation_run_id: if used { ann_run_id } else { String::new() },
             generation,
             annotations_added: if used { count } else { 0 },
+            annotations_skipped: skipped,
         })
     }
 

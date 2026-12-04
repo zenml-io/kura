@@ -635,6 +635,14 @@ pub struct AnnotationReceipt {
     pub annotation_run_id: String,
     pub generation: u64,
     pub annotations_added: usize,
+    /// Items `POST /v1/annotations?skip_missing=true` dropped because their target had no live
+    /// span when the batch committed (never written; absent from the JSON when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub annotations_skipped: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Request payload for `POST /v1/admin/delete` (GDPR / PII targeted deletion).

@@ -1,8 +1,8 @@
 name: Mutation testing
 
 # `cargo mutants` over the code where a mistake loses or resurrects data (issue #21): all of
-# `catalog.rs`, `store.rs` and `local_store.rs`, plus the ingest, compaction, retention, GDPR
-# delete and GC functions in `engine.rs`. Scope, test runner and the list of excused mutants live
+# `catalog.rs`, `store.rs`, `local_store.rs` and `annotation_check.rs`, plus the ingest,
+# annotation, compaction, retention, GDPR delete and GC functions in `engine.rs`. Scope, test runner and the list of excused mutants live
 # in `kura-engine/.cargo/mutants.toml`. Each mutant is one small deliberate bug (a flipped
 # comparison, a function body replaced by a default); the job fails when the tests miss one
 # (exit 2), when one hangs past cargo-mutants' own timeout (exit 3), or when the unmutated tests

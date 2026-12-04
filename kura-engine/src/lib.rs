@@ -7,6 +7,7 @@
 mod access_log;
 mod aggregate;
 mod aggregate_util;
+mod annotation_check;
 mod annotation_order;
 pub mod auth;
 mod bloom;
@@ -138,6 +139,8 @@ mod followup_regress_tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod gdpr_delete_tests;
+#[cfg(test)]
+mod gdpr_hardening_tests;
 #[cfg(test)]
 mod grace_timer_tests;
 #[cfg(test)]
