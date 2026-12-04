@@ -4,7 +4,7 @@
 //! or require S3 `HEAD` revalidation — even across full process restarts.
 //! Writes are crash-safe (write to `tmp/` + atomic `rename`) and reads verify exact length.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -136,6 +136,16 @@ impl DiskRangeCache {
         self.root.join(&hash[..2]).join(format!("{hash}.rng"))
     }
 
+    /// `.rng` files on disk (not the index) holding a range of `key`.
+    #[cfg(test)]
+    pub(crate) fn files_for_key(&self, key: &str) -> usize {
+        let tag = format!("{}_", Self::key_tag(key));
+        let shards = fs::read_dir(&self.root).into_iter().flatten().flatten();
+        shards.flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(&tag) && n.ends_with(".rng")))
+            .count()
+    }
+
     pub(crate) fn stats(&self) -> (u64, u64) {
         let idx = self.index.lock().unwrap();
         (idx.total_bytes, idx.entries.len() as u64)
@@ -147,15 +157,16 @@ impl DiskRangeCache {
         Self::remove_entry(&self.index, &hash);
     }
 
-    /// Evict and delete ALL cached ranges belonging to `key` (e.g. on GDPR erasure or object GC).
-    pub(crate) fn invalidate_key(&self, key: &str) {
-        let prefix = format!("{}_", Self::key_tag(key));
+    /// Evict and delete ALL cached ranges belonging to any of `keys` (e.g. on GDPR erasure or
+    /// object GC), in one pass over the index.
+    pub(crate) fn invalidate_keys(&self, keys: &HashSet<String>) {
+        let prefixes: HashSet<String> = keys.iter().map(|k| format!("{}_", Self::key_tag(k))).collect();
         let victims: Vec<PathBuf> = {
             let mut idx = self.index.lock().unwrap();
             let matching: Vec<String> = idx
                 .entries
                 .keys()
-                .filter(|k| k.starts_with(&prefix))
+                .filter(|k| k.get(..17).is_some_and(|p| prefixes.contains(p)))
                 .cloned()
                 .collect();
             let mut paths = Vec::with_capacity(matching.len());
@@ -239,7 +250,12 @@ impl DiskRangeCache {
 
     /// Crash-safe, cancellation-safe write-through into NVMe (`tmp/` file + CRC32 trailer +
     /// atomic `rename` + index accounting + LRU eviction all completed inside one blocking task).
-    pub(crate) async fn put(&self, key: &str, start: u64, bytes: Bytes) {
+    /// The task keeps running if the caller's future is dropped, so it asks `refused` itself (a
+    /// GDPR revocation of `key`'s run): before the `rename` (the temp file is unlinked) and again
+    /// after the entry enters the index (entry and file are removed). A revocation's
+    /// `invalidate_key` either runs after the index insert and removes it, or ran before it, and
+    /// then the second check sees the revocation.
+    pub(crate) async fn put(&self, key: &str, start: u64, bytes: Bytes, refused: impl Fn() -> bool + Send + 'static) {
         let payload_size = bytes.len() as u64;
         if payload_size == 0 || payload_size > self.max_entry_bytes {
             return;
@@ -273,7 +289,7 @@ impl DiskRangeCache {
                 let _ = fs::remove_file(&tmp_path);
                 return;
             }
-            if fs::rename(&tmp_path, &target).is_err() {
+            if refused() || fs::rename(&tmp_path, &target).is_err() {
                 let _ = fs::remove_file(&tmp_path);
                 return;
             }
@@ -283,7 +299,7 @@ impl DiskRangeCache {
                 idx.clock += 1;
                 let tick = idx.clock;
                 if let Some(old) = idx.entries.insert(
-                    hash,
+                    hash.clone(),
                     DiskEntry {
                         path: target,
                         size: on_disk_size,
@@ -293,6 +309,10 @@ impl DiskRangeCache {
                     idx.total_bytes = idx.total_bytes.saturating_sub(old.size);
                 }
                 idx.total_bytes = idx.total_bytes.saturating_add(on_disk_size);
+            }
+            if refused() {
+                Self::remove_entry(&index, &hash);
+                return;
             }
             Self::evict_if_needed_locked(&index, max_bytes);
         })
@@ -338,7 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskRangeCache::open(dir.path().to_path_buf(), 16 * 1024 * 1024).unwrap();
         let payload = Bytes::from(vec![42u8; 64 * 1024]);
-        cache.put("prefix/runs/abc.krun", 128, payload.clone()).await;
+        cache.put("prefix/runs/abc.krun", 128, payload.clone(), || false).await;
         assert_eq!(cache.get("prefix/runs/abc.krun", 128, payload.len() as u64).await, Some(payload.clone()));
         let (bytes, count) = cache.stats();
         assert_eq!(count, 1);

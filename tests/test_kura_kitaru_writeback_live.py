@@ -263,6 +263,19 @@ def test_a_partial_delete_skips_only_the_erased_span(kura: str) -> None:
     assert [(a["span_id"], a["score"]) for a in annotations(kura, trace_id=trace)] == [(kept, 0.9)]
 
 
+def test_kura_itself_skips_a_target_erased_after_the_preflight(kura: str) -> None:
+    sessions = kitaru_sessions(exported_rows(kura))
+    snapshot = snapshot_from(sessions)
+    run_id = wb.run_id_for(snapshot, None)
+    planned, _ = wb.plan(snapshot, run_id)
+    httpx.post(f"{kura}/v1/admin/delete", json={"trace_id": policy_trace(2)}, headers=ADMIN,
+               timeout=30).raise_for_status()
+    # No preflight: the erasure "landed after it", so only `?skip_missing=true` stops the write.
+    report = wb.write(wb.kura_service(kura), planned, run_id, batch_size=10, check_targets=False)
+    assert (report["annotations_written"], report["annotations_skipped"]) == (28, 4)
+    assert annotations(kura, trace_id=policy_trace(2)) == []
+
+
 def test_rerunning_an_old_run_after_an_erasure_never_reverts_newer_scores(kura: str) -> None:
     sessions = kitaru_sessions(exported_rows(kura))
 

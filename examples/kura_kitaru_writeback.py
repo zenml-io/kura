@@ -502,7 +502,10 @@ def write(service: Service, planned: list[Planned], run_id: str, batch_size: int
     """Write the planned annotations; return a report of what Kura did.
 
     Batches and their keys come from the full plan (`keyed_batches`); erased targets
-    are then dropped from each batch, and a batch left empty is not sent.
+    are then dropped from each batch, and a batch left empty is not sent. Each batch
+    is sent with `?skip_missing=true`, so Kura itself also drops any target erased
+    between the check above and the write (it checks and commits under the same
+    lock as `POST /v1/admin/delete`); those count in `annotations_skipped`.
     """
     report: dict[str, Any] = {"batches": [], "erased_in_kura": []}
     with service.client() as client:
@@ -516,11 +519,13 @@ def write(service: Service, planned: list[Planned], run_id: str, batch_size: int
             if not body:
                 continue
             # A 409 is a manifest CAS conflict; the batch-wide idempotency key makes a retry safe.
-            receipt = service.json(client, "POST", "/v1/annotations", json=body,
+            receipt = service.json(client, "POST", "/v1/annotations", json=body, params={"skip_missing": "true"},
                                    retry_statuses=frozenset({409, 429, 503}))
             report["batches"].append({"idempotency_key": key, "items": len(body),
-                                      "annotations_added": receipt.get("annotations_added")})
+                                      "annotations_added": receipt.get("annotations_added"),
+                                      "annotations_skipped": receipt.get("annotations_skipped", 0)})
     report["annotations_written"] = sum(b["annotations_added"] or 0 for b in report["batches"])
+    report["annotations_skipped"] = sum(b["annotations_skipped"] or 0 for b in report["batches"])
     return report
 
 

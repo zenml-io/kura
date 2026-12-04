@@ -479,7 +479,7 @@ pub struct Kura {
     active_writes: Arc<AtomicUsize>,
     writes_drained: Arc<Notify>,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
-    compact_lock: Arc<Mutex<()>>,
+    pub(crate) compact_lock: Arc<Mutex<()>>,
     compact_notify: Arc<Notify>,
     query_sem: Arc<Semaphore>,
     tail_eval_sem: Arc<Semaphore>,
@@ -1364,10 +1364,19 @@ impl Kura {
     /// Wave 5B: Attach late feedback, evaluator scores, or labels (`POST /v1/annotations`).
     /// Writes one immutable Zstd `.kannot` object (registered in `in_flight_uploads`) and publishes
     /// atomically into `CURRENT`. Triggers background annotation compaction when batches accumulate.
-    pub async fn add_annotations(
-        &self,
-        inputs: Vec<AnnotationInput>,
-    ) -> Result<AnnotationReceipt> {
+    pub async fn add_annotations(&self, inputs: Vec<AnnotationInput>) -> Result<AnnotationReceipt> {
+        self.add_annotations_with(inputs, false).await
+    }
+
+    /// `POST /v1/annotations?skip_missing=true`: like `add_annotations`, but drops items whose
+    /// target has no live span (`annotation_check.rs`), checked and committed under `compact_lock`
+    /// so a GDPR `delete_data` cannot land in between. Writes nothing if every item is dropped.
+    pub async fn add_annotations_skip_missing(&self, inputs: Vec<AnnotationInput>) -> Result<AnnotationReceipt> {
+        crate::annotation_check::reject_padded_thread_ids(&inputs)?;
+        self.add_annotations_with(inputs, true).await
+    }
+
+    async fn add_annotations_with(&self, inputs: Vec<AnnotationInput>, skip_missing: bool) -> Result<AnnotationReceipt> {
         const MAX_ANNOTATION_BATCH: usize = 1_000;
         const MAX_COMMENT_BYTES: usize = 4_096;
         if self.cfg.read_only {
@@ -1386,16 +1395,17 @@ impl Kura {
             self.writes_drained.clone(),
         );
         if self.shutdown.load(Ordering::SeqCst) {
-            return Err(KuraError::StorageUnavailable(
-                "engine is shutting down".into(),
-            ));
+            return Err(KuraError::StorageUnavailable("engine is shutting down".into()));
         }
         if inputs.is_empty() {
+            if self.catalog.is_fenced_out() {
+                return Err(KuraError::ManifestConflict("writer fenced out by another owner".into()));
+            }
             let snap = self.catalog.pin();
             return Ok(AnnotationReceipt {
                 annotation_run_id: String::new(),
                 generation: snap.generation,
-                annotations_added: 0,
+                annotations_added: 0, annotations_skipped: 0,
             });
         }
         let mut batch_idempotency_key: Option<String> = None;
@@ -1510,10 +1520,22 @@ impl Kura {
                 batch_index: anns.len() as u32,
             });
         }
+        if skip_missing {
+            return self.add_live_annotations(anns, batch_idempotency_key.as_deref(), now_ms).await;
+        }
+        self.publish_annotation_batch(&anns, batch_idempotency_key.as_deref(), now_ms, None).await
+    }
+
+    /// Upload `anns` as one `.kannot` object and publish it. With `strict_gen` (`skip_missing`) it
+    /// publishes only onto that generation (`Catalog::publish_annotations_at`). A `ManifestConflict`
+    /// from a writer that still owns `CURRENT` means the batch is not in `CURRENT` and no delayed
+    /// PUT of it can land (the ETag moved, or the store answered 412), so the upload is deleted;
+    /// a fenced writer never deletes (orphan GC on the new owner reclaims it).
+    pub(crate) async fn publish_annotation_batch(&self, anns: &[Annotation], key: Option<&str>, now_ms: i64, strict_gen: Option<u64>) -> Result<AnnotationReceipt> {
         let count = anns.len();
         let ann_run_id = Ulid::new().to_string();
         let object_key = self.io.prefixed_key(&format!("annotations/{ann_run_id}.kannot"));
-        let bytes = encode_annotations_zstd(&anns, self.cfg.wal_zstd_level)?;
+        let bytes = encode_annotations_zstd(anns, self.cfg.wal_zstd_level)?;
         let object_bytes = bytes.len() as u64;
 
         let _upload_guard =
@@ -1527,23 +1549,28 @@ impl Kura {
             created_at_ms: now_ms,
             commit_gen: None,
         };
-        let (generation, used) = self
-            .catalog
-            .publish_annotations(ann_ref, batch_idempotency_key.as_deref())
-            .await?;
+        let (generation, used) = match self.catalog.publish_annotations_at(ann_ref, key, strict_gen).await {
+            Ok(published) => published,
+            Err(e @ KuraError::ManifestConflict(_)) if !self.catalog.is_fenced_out() => {
+                self.io.delete_best_effort(&object_key).await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if used {
             self.io.admit_range(&object_key, 0, bytes);
             if self.catalog.pin().annotation_runs.len() >= 8 {
                 self.compact_notify.notify_one();
             }
-        } else {
-            // Idempotent replay hit an already-published op_id: clean up our unused upload.
+        } else if !self.catalog.is_fenced_out() {
+            // Idempotent replay hit an already-published op_id: clean up our unused upload while still owner.
             self.io.delete_best_effort(&object_key).await;
         }
         Ok(AnnotationReceipt {
             annotation_run_id: if used { ann_run_id } else { String::new() },
             generation,
             annotations_added: if used { count } else { 0 },
+            annotations_skipped: 0,
         })
     }
 

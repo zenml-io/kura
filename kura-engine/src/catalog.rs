@@ -1429,11 +1429,22 @@ impl Catalog {
 
     /// Atomically append one immutable annotation batch (`annotations/{ulid}.kannot`) to `CURRENT`.
     /// When `idempotency_key` is supplied and already present in `recent_ops`, returns `(gen, false)`
-    /// without publishing a duplicate batch.
-    pub(crate) async fn publish_annotations(
+    /// without publishing a duplicate batch. (Tests; the engine calls `publish_annotations_at`.)
+    #[cfg(test)]
+    pub(crate) async fn publish_annotations(&self, ann_ref: AnnotationRunRef, idempotency_key: Option<&str>) -> Result<(u64, bool)> {
+        self.publish_annotations_at(ann_ref, idempotency_key, None).await
+    }
+
+    /// `publish_annotations` that, with `strict_expected_gen: Some(g)` (`?skip_missing=true`, whose
+    /// targets were checked on generation `g`), publishes only onto `g`: if the writer's manifest is
+    /// at any other generation, before the PUT or after a 412 / lost response reconciled as
+    /// `SameOwnerAdvanced` (installed as usual), it answers `ManifestConflict` without writing, so
+    /// the caller re-checks its targets on the newer manifest. An already-committed key still wins.
+    pub(crate) async fn publish_annotations_at(
         &self,
         ann_ref: AnnotationRunRef,
         idempotency_key: Option<&str>,
+        strict_expected_gen: Option<u64>,
     ) -> Result<(u64, bool)> {
         if self.read_only {
             return Err(KuraError::ReadOnly(
@@ -1453,6 +1464,12 @@ impl Catalog {
             }
             if gate.manifest.recent_ops.iter().any(|x| x == &op_id) {
                 return Ok((gate.manifest.generation, false));
+            }
+            if let Some(g) = strict_expected_gen.filter(|g| *g != gate.manifest.generation) {
+                return Err(KuraError::ManifestConflict(format!(
+                    "annotation targets were checked on gen {g}, CURRENT is now gen {}; re-check required",
+                    gate.manifest.generation
+                )));
             }
             let expected_etag = gate.etag.clone();
             let our_nonce = gate.manifest.fence_nonce.clone();

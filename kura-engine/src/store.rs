@@ -98,7 +98,8 @@ pub(crate) struct RunIo {
     /// Run ids revoked in the newest `CURRENT` this node installed (`Catalog::install_view` keeps
     /// it current). Lets readers that hold only a `RunIo` and an older pinned snapshot refuse to
     /// (re)load a GDPR-revoked run's data into the cache.
-    revoked_runs: RwLock<Arc<HashSet<String>>>,
+    /// Shared (`Arc`) so an NVMe write that outlives its caller can still check it.
+    revoked_runs: Arc<RwLock<Arc<HashSet<String>>>>,
     disk_cache: Option<Arc<DiskRangeCache>>,
     max_cache_entry_bytes: u64,
     metrics: Arc<Metrics>,
@@ -233,7 +234,7 @@ impl RunIo {
             cache,
             decoded_cache,
             inflight: Mutex::default(),
-            revoked_runs: RwLock::default(),
+            revoked_runs: Arc::default(),
             disk_cache,
             // Avoid letting a single 200 MB stress trace evict all cached sidecars
             max_cache_entry_bytes: (max_bytes / 4).max(16 * 1024 * 1024),
@@ -290,15 +291,22 @@ impl RunIo {
         T: Send + Sync + 'static,
         F: FnOnce(&[u8]) -> Result<(T, usize)> + Send + 'static,
     {
+        self.refuse_revoked(key)?;
         let dk = decoded_key::<T>(key, start, len);
         if let Some(hit) = self.decoded_hit::<T>(&dk) {
+            // Re-checked after the lookup: a revocation between the check above and the lookup
+            // has not necessarily evicted the entry yet.
+            self.refuse_revoked(key)?;
             return Ok(hit);
         }
         let (arc, weight) = self.read_and_decode(key, start, len, decode_fn).await?;
+        self.refuse_revoked(key)?;
         if (weight as u64) <= self.max_cache_entry_bytes {
             let erased: Erased = arc.clone();
             self.decoded_cache.insert(dk, (erased, weight));
         }
+        // Re-checked after the insert, as in `get_decoded_shared`.
+        self.refuse_revoked(key)?;
         Ok(arc)
     }
 
@@ -359,11 +367,15 @@ impl RunIo {
         }
         let dk = decoded_key::<T>(key, start, len);
         if let Some(hit) = self.decoded_hit::<T>(&dk) {
+            if !admit() {
+                self.invalidate_key(key);
+                return Ok(None);
+            }
             return Ok(Some(hit));
         }
         let cell = self.inflight.lock().unwrap().entry(dk.clone()).or_default().clone();
         let _done = InflightGuard { io: self, key: &dk, cell: &cell };
-        let erased = cell
+        let flight = cell
             .get_or_try_init(|| async {
                 // A flight that finished between the cache check above and joining this one.
                 if let Some((val, _)) = self.decoded_cache.get(&dk) {
@@ -376,8 +388,16 @@ impl RunIo {
                 }
                 Ok::<_, KuraError>(erased)
             })
-            .await?
-            .clone();
+            .await;
+        let erased = match flight {
+            Ok(v) => v.clone(),
+            // `get_range_cached` refused a run revoked during the read: the same answer as below.
+            Err(_) if !admit() => {
+                self.invalidate_key(key);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         // Re-checked after the insert: either this sees the revocation, or the revocation's own
         // `invalidate_key` runs after the insert and removes it.
         if !admit() {
@@ -387,16 +407,32 @@ impl RunIo {
         Ok(erased.downcast::<T>().ok())
     }
 
+    /// `.rng` files the NVMe cache holds on disk for `key`.
+    #[cfg(test)]
+    pub(crate) fn nvme_files_for(&self, key: &str) -> usize {
+        self.disk_cache.as_ref().map_or(0, |d| d.files_for_key(key))
+    }
+
     /// Whether RAM (raw or decoded) holds any entry of `key`.
     #[cfg(test)]
     pub(crate) fn ram_has_key(&self, key: &str) -> bool {
         self.cache.iter().any(|(k, _)| k.key == key) || self.decoded_cache.iter().any(|(k, _)| k.0.key == key)
     }
 
-    /// Record the run ids revoked in the `CURRENT` this node just installed.
+    /// Record the run ids revoked in the `CURRENT` this node just installed, and evict every RAM
+    /// and NVMe entry of each run that was not revoked before. That covers a node that learns of a
+    /// revocation without running the delete itself (a `--read-only` replica's refresh, a writer
+    /// adopting a same-owner-advanced `CURRENT`) and, at startup, `.rng` files a persistent NVMe
+    /// cache kept from before the delete.
     pub(crate) fn set_revoked_runs(&self, ids: &[String]) {
         let set: HashSet<String> = ids.iter().cloned().collect();
-        *self.revoked_runs.write().unwrap() = Arc::new(set);
+        let newly: Vec<String> = {
+            let mut cur = self.revoked_runs.write().unwrap();
+            let newly = set.difference(&cur).cloned().collect();
+            *cur = Arc::new(set);
+            newly
+        };
+        self.invalidate_keys(&newly.iter().map(|id| self.prefixed_key(&format!("runs/{id}.krun"))).collect());
     }
 
     /// True when the newest installed `CURRENT` revokes `run_id` (GDPR / PII erasure).
@@ -404,10 +440,36 @@ impl RunIo {
         self.revoked_runs.read().unwrap().contains(run_id)
     }
 
+    /// True when `key` is a run object (`.../runs/<id>.krun`) whose run the newest installed
+    /// `CURRENT` revokes.
+    fn key_revoked(&self, key: &str) -> bool {
+        run_id_from_key(key).is_some_and(|id| self.is_run_revoked(id))
+    }
+
+    /// Refuse a revoked run's key: evict every RAM and NVMe entry of it and fail the read, so no
+    /// reader, whatever snapshot it pinned, is served or re-caches a GDPR-revoked run's bytes.
+    fn refuse_revoked(&self, key: &str) -> Result<()> {
+        if !self.key_revoked(key) {
+            return Ok(());
+        }
+        self.invalidate_key(key);
+        Err(KuraError::StorageUnavailable(format!("{key}: run revoked by a GDPR delete")))
+    }
+
+    /// A `'static` "is `key`'s run revoked now?" check for work that can outlive this call.
+    fn revoked_check(&self, key: &str) -> impl Fn() -> bool + Send + 'static {
+        let (revoked, id) = (self.revoked_runs.clone(), run_id_from_key(key).map(str::to_owned));
+        move || id.as_ref().is_some_and(|id| revoked.read().unwrap().contains(id))
+    }
+
     /// Admit an immutable byte range into the local cache (write-through for fresh WAL runs).
     pub(crate) fn admit_range(&self, key: &str, start: u64, bytes: Bytes) {
         let len = bytes.len() as u64;
+        if self.key_revoked(key) {
+            return;
+        }
         if len > 0 && len <= self.max_cache_entry_bytes {
+            before_ram_insert();
             self.cache.insert(
                 RangeKey {
                     key: key.to_string(),
@@ -416,6 +478,11 @@ impl RunIo {
                 },
                 bytes,
             );
+            // Either this sees a revocation that raced the insert, or that revocation's own
+            // `invalidate_key` runs after the insert and removes it.
+            if self.key_revoked(key) {
+                self.invalidate_key(key);
+            }
         }
     }
 
@@ -528,6 +595,10 @@ impl RunIo {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        // A revoked run is refused before any cache or the store is read, again before its bytes
+        // would enter RAM or NVMe, and once more after they did: either that last check sees the
+        // revocation, or the revocation's own `invalidate_key` runs after the insert.
+        self.refuse_revoked(key)?;
         let rk = RangeKey {
             key: key.to_string(),
             start,
@@ -535,14 +606,17 @@ impl RunIo {
         };
         if let Some(hit) = self.cache.get(&rk) {
             self.metrics.inc_ram_hit();
+            self.refuse_revoked(key)?;
             return Ok(hit);
         }
         if let Some(ref disk) = self.disk_cache {
             if let Some(hit) = disk.get(key, start, len).await {
                 self.metrics.inc_nvme_hit();
+                self.refuse_revoked(key)?;
                 if len <= self.max_cache_entry_bytes {
                     self.cache.insert(rk, hit.clone());
                 }
+                self.refuse_revoked(key)?;
                 return Ok(hit);
             }
         }
@@ -564,20 +638,30 @@ impl RunIo {
                 bytes.len()
             )));
         }
+        self.refuse_revoked(key)?;
         if len <= self.max_cache_entry_bytes {
+            before_ram_insert();
             self.cache.insert(rk, bytes.clone());
         }
+        // Checked again before awaiting the NVMe write: if this future is dropped there, the RAM
+        // entry was still either refused here or inserted before the revocation's eviction.
+        self.refuse_revoked(key)?;
         if let Some(ref disk) = self.disk_cache {
-            disk.put(key, start, bytes.clone()).await;
+            // The write runs on a blocking thread that finishes even if this future is dropped,
+            // so it checks the revocation itself, before and after the file enters the cache.
+            disk.put(key, start, bytes.clone(), self.revoked_check(key)).await;
         }
+        self.refuse_revoked(key)?;
         Ok(bytes)
     }
 
-    /// Uncached range fetch (used during compaction so compaction cannot evict query cache).
+    /// Uncached range fetch (used during compaction so compaction cannot evict query cache, and
+    /// for large HTTP range reads). Refuses a revoked run before and after the store read.
     pub(crate) async fn get_range_uncached(&self, key: &str, start: u64, len: u64) -> Result<Bytes> {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        self.refuse_revoked(key)?;
         let path = ObjPath::from(key);
         let end = start.checked_add(len).ok_or_else(|| {
             KuraError::CorruptData(format!("range overflow for {key}: {start}+{len}"))
@@ -595,6 +679,7 @@ impl RunIo {
                 bytes.len()
             )));
         }
+        self.refuse_revoked(key)?;
         Ok(bytes)
     }
 
@@ -657,10 +742,19 @@ impl RunIo {
     /// Evict all RAM (raw + decoded) and NVMe disk-cache entries for an object key.
     /// Used immediately upon GDPR erasure and after physical object deletion.
     pub(crate) fn invalidate_key(&self, key: &str) {
+        self.invalidate_keys(&HashSet::from([key.to_string()]));
+    }
+
+    /// `invalidate_key` for many keys with one pass over each cache (a node starting with up to
+    /// `MAX_REVOKED_RUN_IDS` revoked runs scans its NVMe index once, not once per run).
+    fn invalidate_keys(&self, keys: &HashSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
         let raw_keys: Vec<RangeKey> = self
             .cache
             .iter()
-            .filter_map(|(k, _)| (k.key == key).then(|| (*k).clone()))
+            .filter_map(|(k, _)| keys.contains(&k.key).then(|| (*k).clone()))
             .collect();
         for rk in raw_keys {
             self.cache.invalidate(&rk);
@@ -668,13 +762,13 @@ impl RunIo {
         let dec_keys: Vec<DecodedKey> = self
             .decoded_cache
             .iter()
-            .filter_map(|(k, _)| (k.0.key == key).then(|| (*k).clone()))
+            .filter_map(|(k, _)| keys.contains(&k.0.key).then(|| (*k).clone()))
             .collect();
         for rk in dec_keys {
             self.decoded_cache.invalidate(&rk);
         }
         if let Some(ref disk) = self.disk_cache {
-            disk.invalidate_key(key);
+            disk.invalidate_keys(keys);
         }
     }
 
@@ -727,19 +821,44 @@ impl RunIo {
     /// Bytes of exactly `[start..start+len)` if RAM or the NVMe cache already holds that range
     /// (an NVMe hit is promoted to RAM). Never contacts the object store, so a reader can cut a
     /// small piece (a run's Bloom frame, `bloom_load.rs`) out of a larger range it already holds.
+    /// A revoked run's key is never served (`None`, its entries evicted).
     pub(crate) async fn get_range_if_cached(&self, key: &str, start: u64, len: u64) -> Option<Bytes> {
+        self.refuse_revoked(key).ok()?;
         let rk = RangeKey { key: key.to_string(), start, len };
         if let Some(hit) = self.cache.get(&rk) {
             self.metrics.inc_ram_hit();
+            self.refuse_revoked(key).ok()?;
             return Some(hit);
         }
         let hit = self.disk_cache.as_ref()?.get(key, start, len).await?;
         self.metrics.inc_nvme_hit();
+        self.refuse_revoked(key).ok()?;
         if len <= self.max_cache_entry_bytes {
             self.cache.insert(rk, hit.clone());
         }
+        self.refuse_revoked(key).ok()?;
         Some(hit)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only, one shot: runs right before `admit_range` or a store read in `get_range_cached`
+    /// inserts into RAM, so a test can land a revocation between the last check and the insert.
+    pub(crate) static BEFORE_RAM_INSERT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+fn before_ram_insert() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RAM_INSERT.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// The run id of a run object key (`<prefix>/runs/<id>.krun`); `None` for any other key.
+pub(crate) fn run_id_from_key(key: &str) -> Option<&str> {
+    let (dir, file) = key.rsplit_once('/')?;
+    (dir == "runs" || dir.ends_with("/runs")).then_some(file.strip_suffix(".krun")?).filter(|id| !id.is_empty())
 }
 
 fn decoded_key<T: 'static>(key: &str, start: u64, len: u64) -> DecodedKey {

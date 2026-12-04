@@ -18,15 +18,16 @@ additional_cargo_args = ["--locked"]
 test_tool = "nextest"
 additional_cargo_test_args = ["--profile", "mutants"]
 
-examine_globs = ["src/catalog.rs", "src/store.rs", "src/local_store.rs", "src/engine.rs"]
+examine_globs = ["src/catalog.rs", "src/store.rs", "src/local_store.rs", "src/engine.rs", "src/annotation_check.rs"]
 
 examine_re = [
-  # Whole files: the manifest catalog and both object-store backends.
-  '^src/(catalog|store|local_store)\.rs:',
+  # Whole files: the manifest catalog, both object-store backends, and the live-target check of
+  # `POST /v1/annotations?skip_missing=true` (a wrong answer writes an erased subject's annotation).
+  '^src/(catalog|store|local_store|annotation_check)\.rs:',
   # engine.rs: only ingest, compaction, retention, GDPR delete (with its attribute matchers), GC,
   # the background compaction/GC tasks `Kura::from_parts` starts, and the in-flight upload guard
   # that keeps GC away from objects still being written.
-  '^src/engine\.rs:\d+:\d+: .*(in |replace )(Kura::)?(from_parts|ingest_with_permit|ingest|read_run_range|add_annotations|delete_data|json_attr_matches|resolve_nested_json|compact_one_batch|compact_annotations|compact_all|run_content_retention|run_gc_and_retention|gc_and_retention|apply_retention|InFlightUploadGuard::register(_many)?|<impl Drop for InFlightUploadGuard>::drop)( |$)',
+  '^src/engine\.rs:\d+:\d+: .*(in |replace )(Kura::)?(from_parts|ingest_with_permit|ingest|read_run_range|add_annotations(_with|_skip_missing)?|publish_annotation_batch|delete_data|json_attr_matches|resolve_nested_json|compact_one_batch|compact_annotations|compact_all|run_content_retention|run_gc_and_retention|gc_and_retention|apply_retention|InFlightUploadGuard::register(_many)?|<impl Drop for InFlightUploadGuard>::drop)( |$)',
 ]
 
 # Note: cargo-mutants 27.1.0 applies neither `examine_re` nor `exclude_re` to "delete field X
@@ -57,12 +58,12 @@ exclude_re = [
   # in `CURRENT.retired_runs` and tracked by the merge just above, so the mutants differ only by
   # pushing an empty batch (never read: no keys, no runs) or skipping an already-tracked key.
   '^src/catalog\.rs:541:(12|35|38): (replace \|\| with &&|delete !) in Catalog::install_view$',
-  # reclaim_revoked_immediately:1802 and reclaim_drained_retired:1866
+  # reclaim_revoked_immediately:1819 and reclaim_drained_retired:1883
   # `retain(|b| !b.keys.is_empty() || !b.runs.is_empty())`, deleting the second `!`: a batch's runs
   # are always a subset of its keys, so the mutant only differs by keeping fully empty batches,
   # which no reader can see (no keys to protect, no runs to pin).
-  '^src/catalog\.rs:1802:64: delete ! in Catalog::reclaim_revoked_immediately$',
-  '^src/catalog\.rs:1866:64: delete ! in Catalog::reclaim_drained_retired$',
+  '^src/catalog\.rs:1819:64: delete ! in Catalog::reclaim_revoked_immediately$',
+  '^src/catalog\.rs:1883:64: delete ! in Catalog::reclaim_drained_retired$',
   # finish_feed:1253, the `raised` test (`feed_safe_ms >= target`) -> `<`: reconcile_current uses
   # it only to choose between two pairs of outcomes, and finish_feed treats each pair the same.
   # Committed and SameOwnerAdvanced both adopt the newer CURRENT and go back to the loop top, whose
@@ -80,28 +81,28 @@ exclude_re = [
   # (fenced writers never delete, see the `fenced_writer_*` tests); its uploads are orphans the new
   # owner's GC removes. Shutdown ends both tasks through `wait_shutdown` before these checks.
   '^src/engine\.rs:(649:59|653:63|707:55): replace \|\| with && in Kura::from_parts$',
-  # delete_data:1724, which runs get their Bloom frame loaded: `attr || tid.is_none_or(..)` ->
+  # delete_data:1751, which runs get their Bloom frame loaded: `attr || tid.is_none_or(..)` ->
   # `attr && tid.is_none_or(..)` matters only for a delete with both an attribute and a trace id,
   # and then only skips frames of runs whose trace-id bounds already rule the trace out, which
   # every later check also refuses through those bounds. Same deletes, same report.
-  '^src/engine\.rs:1724:124: replace \|\| with && in Kura::delete_data$',
+  '^src/engine\.rs:1751:124: replace \|\| with && in Kura::delete_data$',
   # ingest_with_permit:1044 `tail_tx.receiver_count() > 0` -> `>= 0`: also sends the live-tail
   # notification when nobody listens; `broadcast::Sender::send` then just returns an ignored Err.
   '^src/engine\.rs:1044:57: replace > with >= in Kura::ingest_with_permit$',
   # ingest_with_permit:1050 `auto_wal_runs > 0` -> `>= 0`: with auto-compaction off there is no
   # background compaction task, so the extra `compact_notify.notify_one()` wakes nobody.
   '^src/engine\.rs:1050:46: replace > with >= in Kura::ingest_with_permit$',
-  # run_content_retention:2675 `keep_annotated && !annotated_threads.is_empty()` -> `||`: the set is
+  # run_content_retention:2702 `keep_annotated && !annotated_threads.is_empty()` -> `||`: the set is
   # only filled when `keep_annotated` is true, and an empty set protects nothing either way.
-  '^src/engine\.rs:2675:35: replace && with \|\| in run_content_retention$',
-  # run_content_retention:2687 `ord < n_rows` -> `<=`: a superseded mask only holds row ordinals of
+  '^src/engine\.rs:2702:35: replace && with \|\| in run_content_retention$',
+  # run_content_retention:2714 `ord < n_rows` -> `<=`: a superseded mask only holds row ordinals of
   # this run, which are always below its row count.
-  '^src/engine\.rs:2687:62: replace < with <= in run_content_retention$',
-  # run_content_retention:2720 and :2725, the mixed-run branches for "every span kept" and "no span
+  '^src/engine\.rs:2714:62: replace < with <= in run_content_retention$',
+  # run_content_retention:2747 and :2752, the mixed-run branches for "every span kept" and "no span
   # kept": unreachable, because a run only takes the mixed path when its routes show some but not
   # all visible rows protected, and the per-span keep test repeats that same trace/thread test.
-  '^src/engine\.rs:2720:28: replace \+= with (-=|\*=) in run_content_retention$',
-  '^src/engine\.rs:2725:30: replace \+= with (-=|\*=) in run_content_retention$',
+  '^src/engine\.rs:2747:28: replace \+= with (-=|\*=) in run_content_retention$',
+  '^src/engine\.rs:2752:30: replace \+= with (-=|\*=) in run_content_retention$',
   # local_store.rs: Debug/Display text for `LocalCasStore` is never compared by anything.
   '^src/local_store\.rs:(87|96):9: replace <impl fmt::(Debug|Display) for LocalCasStore>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
   # local_store.rs:172 `sync_dir` fsyncs the directory after a link or rename. Without it a power

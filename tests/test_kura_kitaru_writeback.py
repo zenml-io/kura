@@ -313,6 +313,17 @@ def test_targets_erased_in_kura_are_reported_and_not_written() -> None:
     assert [a["thread_id"] for a in json.loads(recorder.requests[-1].content)] == ["thread-00001"]
 
 
+def test_posts_ask_kura_to_skip_targets_erased_after_the_check() -> None:
+    planned, _ = wb.plan(many(2), JOB_ID)
+    recorder = Recorder(*[httpx.Response(200, text="{}\n")] * 2,
+                        httpx.Response(200, json={"annotations_added": 1, "annotations_skipped": 1}))
+    report = wb.write(kura(recorder), planned, JOB_ID)
+    post = recorder.requests[-1]
+    assert (post.method, post.url.path, dict(post.url.params)) == ("POST", "/v1/annotations", {"skip_missing": "true"})
+    assert (report["annotations_written"], report["annotations_skipped"]) == (1, 1)
+    assert report["batches"][0]["annotations_skipped"] == 1 and report["erased_in_kura"] == []
+
+
 def test_rate_limits_are_retried_with_a_finite_bounded_wait() -> None:
     planned, _ = wb.plan(many(1), JOB_ID)
     sleeps: list[float] = []
