@@ -3,6 +3,8 @@
 .data/
 .venv/
 kura-engine/target/
+kura-engine/mutants.out/
+kura-engine/mutants.out.old/
 __pycache__/
 *.pyc
 .pytest_cache/

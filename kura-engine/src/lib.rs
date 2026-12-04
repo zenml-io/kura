@@ -102,7 +102,21 @@ mod auth_runtime_tests;
 #[cfg(test)]
 mod annotation_order_tests;
 #[cfg(test)]
+mod catalog_mutants_tests;
+#[cfg(test)]
+mod engine_mutants_tests;
+#[cfg(test)]
+mod hang_mutants_tests;
+#[cfg(test)]
+mod mutants_hook_store;
+#[cfg(test)]
+mod compaction_mutants_tests;
+#[cfg(test)]
 mod crash_checks;
+#[cfg(test)]
+mod retention_mutants_tests;
+#[cfg(test)]
+mod store_mutants_tests;
 #[cfg(test)]
 mod crash_harness;
 #[cfg(test)]

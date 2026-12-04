@@ -1,0 +1,79 @@
+name: Mutation testing
+
+# `cargo mutants` over the code where a mistake loses or resurrects data (issue #21): all of
+# `catalog.rs`, `store.rs` and `local_store.rs`, plus the ingest, compaction, retention, GDPR
+# delete and GC functions in `engine.rs`. Scope, test runner and the list of excused mutants live
+# in `kura-engine/.cargo/mutants.toml`. Each mutant is one small deliberate bug (a flipped
+# comparison, a function body replaced by a default); the job fails when the tests miss one
+# (exit 2), when one hangs past cargo-mutants' own timeout (exit 3), or when the unmutated tests
+# fail (exit 4). The tests run under cargo-nextest (`kura-engine/.config/nextest.toml`): the first
+# failing test ends the run, and a test stuck for 3 minutes is killed and counts as failed, so a
+# mutant that makes a loop spin forever is caught instead of timing out.
+#
+# Too slow for every pull request (about 770 mutants, each a rebuild plus a test run), so
+# it runs weekly and on demand, split across 8 runners. A failure uploads `mutants.out/`
+# (`missed.txt`, `timeout.txt`, per-mutant logs and diffs). Triage each missed mutant: add a test
+# that fails with it, or, only if it truly changes nothing observable, add an `exclude_re` entry
+# with a one-line reason (a mutant that only hangs needs a termination test, not an exclusion).
+# Never delete or weaken a test to make this pass.
+
+on:
+  schedule:
+    - cron: "41 2 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: cargo-mutants (shard ${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    defaults:
+      run:
+        working-directory: kura-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kura-engine
+          key: mutants
+      - name: Cache `cargo-mutants` 27.1.0 and `cargo-nextest` 0.9.152
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-mutants
+            ~/.cargo/bin/cargo-nextest
+          key: cargo-mutants-27.1.0-nextest-0.9.152-${{ runner.os }}-${{ runner.arch }}
+      # Runs on cache hits too: a cached binary must still report its pinned version, or it is
+      # reinstalled.
+      - name: Install or verify `cargo-mutants` 27.1.0 and `cargo-nextest` 0.9.152
+        run: |
+          if ! cargo mutants --version 2>/dev/null | grep -qx "cargo-mutants 27.1.0"; then
+            cargo install cargo-mutants --version 27.1.0 --locked --force
+          fi
+          if ! cargo nextest --version 2>/dev/null | head -1 | grep -q "^cargo-nextest 0.9.152 "; then
+            cargo install cargo-nextest --version 0.9.152 --locked --force
+          fi
+          cargo mutants --version | grep -qx "cargo-mutants 27.1.0"
+          cargo nextest --version | head -1 | grep -q "^cargo-nextest 0.9.152 "
+      # `--in-place` mutates this throwaway checkout directly, so the cached `target/` is reused.
+      - name: Run `cargo mutants`
+        run: cargo mutants --in-place --no-shuffle --shard ${{ matrix.shard }}/8
+      - name: Upload `mutants.out`
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out-shard-${{ matrix.shard }}
+          path: kura-engine/mutants.out
+          retention-days: 14

@@ -1,0 +1,12 @@
+# cargo-nextest settings for the `cargo mutants` gate (`.cargo/mutants.toml` runs the tests with
+# `cargo nextest run --profile mutants`). Plain `cargo test` ignores this file.
+#
+# Nextest runs every test in its own process, which lets a mutant that makes a loop spin forever
+# fail like any other bug instead of hanging the whole run:
+# - the first failing test ends the run at once and kills the tests still running (most mutants
+#   are caught in seconds instead of after the slowest test), and
+# - a test still running after 3 minutes is killed and counted as failed, so a hang anywhere is
+#   a failure, never a cargo-mutants timeout. The slowest test takes about 50 s on a laptop.
+[profile.mutants]
+fail-fast = { max-fail = 1, terminate = "immediate" }
+slow-timeout = { period = "30s", terminate-after = 6 }
