@@ -2,6 +2,7 @@
 name = "kura-engine"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Kura S3-backed storage and query engine for AI agent traces"
 
 [lib]
