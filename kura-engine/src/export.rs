@@ -3,6 +3,7 @@
 //!
 //! Without `cursor` and `sample` the request behaves exactly as before: `trace_ids` first, then
 //! the newest `q` matches, at most `limit` traces, and an error when a safety ceiling is hit.
+//! With neither `q` nor `trace_ids` (`{}`), every live trace matches, newest first.
 //! With `cursor` (send `""` for the first page) a page instead ends cleanly before the trace
 //! that would cross a ceiling, and the response carries `X-Kura-Next-Cursor` until the last page.
 //! The ceilings are checked against the bytes actually sent: each trace's JSONL lines are encoded
@@ -89,7 +90,11 @@ impl Kura {
     pub async fn export_page(&self, req: &ExportRequest) -> Result<ExportPage> {
         self.run_guarded_query(async {
             let limit = req.limit.clamp(1, MAX_EXPORT_TRACES);
-            let q = req.q.as_deref().filter(|q| !q.trim().is_empty());
+            // No `q` and no `trace_ids` exports every live trace: the empty query matches every span.
+            let q = match req.q.as_deref().filter(|q| !q.trim().is_empty()) {
+                None if req.trace_ids.is_empty() => Some(""),
+                q => q,
+            };
             let paged = req.cursor.is_some() || req.sample.is_some();
             if paged && q.is_some() && !req.trace_ids.is_empty() {
                 return Err(KuraError::InvalidInput(

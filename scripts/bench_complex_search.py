@@ -196,7 +196,9 @@ def generate_batch(
 # compound identifier token is a maximal run of `[a-z0-9_.\-/:]` with leading/trailing separators
 # trimmed; runs containing `/` or `:` are additionally indexed as their `/`/`:`-split parts. The
 # regexes below encode that boundary rule in plain SQL so the oracle stays independent of Kura's
-# code. (Kura skips identifiers longer than 64 bytes; the generator never emits such runs.)
+# code. (Kura skips identifiers longer than 64 bytes, and reads the JSON escapes `\n`, `\r`, `\t`
+# as separators (`kura-engine/src/text_escape.rs`); the generator emits neither long runs nor
+# backslashes, so the regexes leave both rules out.)
 _IDENT_CLASS = r"a-z0-9_./:\-"
 _SEP_CLASS = r"_.\-"
 _LEFT_EDGE = rf"(^|[^{_IDENT_CLASS}]|[/:])[{_SEP_CLASS}]*"

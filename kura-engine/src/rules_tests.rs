@@ -173,7 +173,7 @@ async fn watcher_writes_one_verdict_and_never_repeats_it() {
     assert_eq!(v1.source, crate::rules::VERDICT_SOURCE);
     assert_eq!((v1.span_id.as_deref(), v1.score), (None, Some(1.0)));
     let c = v1.comment.as_deref().unwrap();
-    assert!(c.starts_with("v1 violation: ordering") && c.contains(&format!("span {}", SpanId(102).to_ulid_string())) && c.contains("step 2"), "{c}");
+    assert!(c.starts_with("v1 violation: ordering") && c.contains(&format!("(step 3, span {})", SpanId(102).to_ulid_string())), "{c}");
 
     // Nothing new: no judging, no writes. Judging again by hand writes nothing either.
     let generation = k.generation();
@@ -301,7 +301,7 @@ async fn verdicts_are_searchable_and_aggregatable_and_dry_run_writes_nothing() {
     let pattern = json!({"traces": {"step_pattern": {"sequence": [{"step": {"tool_name": "submit"}}], "absent": [{"step": {"tool_name": "verify"}, "before": 0}]}}, "match_means": "violation"});
     let dry = k.dry_run_rule(&RuleDryRunRequest { rule: Some(spec("steps", pattern)), ..Default::default() }).await.unwrap();
     let named: Vec<(Option<String>, Option<usize>)> = dry.verdicts.iter().map(|v| (v.span_id.clone(), v.step)).collect();
-    assert_eq!(named, vec![(Some(SpanId(101).to_ulid_string()), Some(1)), (Some(SpanId(302).to_ulid_string()), Some(2))], "step_pattern witness");
+    assert_eq!(named, vec![(Some(SpanId(101).to_ulid_string()), Some(2)), (Some(SpanId(302).to_ulid_string()), Some(3))], "step_pattern witness (1-based steps)");
     assert_eq!(k.generation(), generation, "dry-run writes nothing");
     assert!(verdicts(&k, "rule:verify-first").await.is_empty());
 

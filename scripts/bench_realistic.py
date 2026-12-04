@@ -59,7 +59,9 @@ MAX_BATCH_SPANS = 2_000
 # the rule Bench v2 could ignore because its generator never triggered it: Kura does not index
 # identifier runs whose trimmed length exceeds 64 bytes (deep file paths, long URLs, base64).
 # Runs are enumerated explicitly so that length rule is exact; the `contains` guard keeps the
-# regex off the (vast majority of) rows that cannot match.
+# regex off the (vast majority of) rows that cannot match. Kura also reads the JSON escapes `\n`,
+# `\r`, `\t` as separators (`kura-engine/src/text_escape.rs`); this generator never emits a
+# backslash (checked for all three profiles), so the oracle leaves that rule out.
 _RUN = r"[a-z0-9_./:\-]+"
 _TRIM = r"^[_./:\-]+|[_./:\-]+$"
 

@@ -210,7 +210,7 @@ async fn any_child_witness_names_the_errored_child_over_http() {
     let (store, clock) = fresh();
     let k = open(&store, &clock, false).await;
     let mut t = trace(1, T0, &["search", "submit"]);
-    t[2].status = "error".into(); // root ok, child `submit` (span 102, step 2) failed
+    t[2].status = "error".into(); // root ok, child `submit` (span 102, step 3) failed
     ingest(&k, t).await;
     let (addr, srv) = crate::auth_tests::spawn(k.clone(), crate::auth::Authenticator::new(&Default::default(), true).unwrap()).await;
     let send = |m: &'static str, p: &'static str, b: Option<Value>| async move {
@@ -223,12 +223,12 @@ async fn any_child_witness_names_the_errored_child_over_http() {
     let (status, dry) = send("POST", "/v1/rules/dry-run", Some(json!({"name": "hidden-failure"}))).await;
     assert_eq!(status, 200, "{dry}");
     let v = &dry["verdicts"][0];
-    assert_eq!((v["span_id"].as_str(), v["step"].as_u64()), (Some(child.as_str()), Some(2)), "{dry}");
+    assert_eq!((v["span_id"].as_str(), v["step"].as_u64()), (Some(child.as_str()), Some(3)), "{dry}");
     assert_eq!(send("POST", "/v1/rules/dry-run", Some(json!({"name": "missing"}))).await.0, 404);
     let (status, bf) = send("POST", "/v1/rules/hidden-failure/backfill", None).await;
     assert!(status == 200 && bf["written"] == 1, "{bf}");
     let anns = verdicts(&k, "rule:hidden-failure").await;
     let c = anns[0].comment.as_deref().unwrap();
-    assert!(c.contains("any_child: root status=ok with child status=error") && c.contains(&format!("(step 2, span {child})")), "{c}");
+    assert!(c.contains("any_child: root status=ok with child status=error") && c.contains(&format!("(step 3, span {child})")), "{c}");
     crate::auth_tests::stop(k, srv).await;
 }

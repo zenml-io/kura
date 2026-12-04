@@ -14,6 +14,7 @@ use roaring::RoaringBitmap;
 
 use crate::aggregate_util::{
     build_ordinal_threads, build_ordinal_traces, dict_val, dict_val_u32, percentile_sorted,
+    trace_sample_key, DurationSample,
 };
 use crate::attr_metrics::{AttrMetricsAccum, AttrMetricsPlan};
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
@@ -41,7 +42,6 @@ const MAX_SCORE_KEYS: usize = 8;
 const MAX_FIELD_NAME_LEN: usize = 128;
 const MAX_ATTR_DICT_SCAN_PER_RUN: usize = 16_384;
 const MAX_ATTR_DISTINCT_MATCHED_PER_RUN: usize = 1_024;
-const MAX_DURATION_SAMPLES_PER_GROUP: usize = 4_096;
 
 #[inline]
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
@@ -51,15 +51,6 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-#[inline]
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    z ^ (z >> 31)
 }
 
 #[inline]
@@ -436,8 +427,7 @@ struct GroupAccum {
     count: u64,
     error_count: u64,
     sum_duration_ms: i128,
-    durations: Vec<i64>,
-    rng_state: u64,
+    durations: DurationSample,
     sum_input_tokens: i64,
     sum_output_tokens: i64,
     sum_cost_pico: i128,
@@ -451,8 +441,7 @@ impl GroupAccum {
             count: 0,
             error_count: 0,
             sum_duration_ms: 0,
-            durations: Vec::new(),
-            rng_state: 0x243f_6a88_85a3_08d3,
+            durations: DurationSample::default(),
             sum_input_tokens: 0,
             sum_output_tokens: 0,
             sum_cost_pico: 0,
@@ -461,8 +450,10 @@ impl GroupAccum {
         }
     }
 
+    /// `sample_key` identifies the span, trace or thread (its hash) for the percentile sample.
     fn record(
         &mut self,
+        sample_key: u64,
         duration_ms: i64,
         is_error: bool,
         in_tok: i64,
@@ -476,16 +467,7 @@ impl GroupAccum {
         }
         let d = duration_ms.max(0);
         self.sum_duration_ms += i128::from(d);
-        if self.durations.len() < MAX_DURATION_SAMPLES_PER_GROUP {
-            self.durations.push(d);
-        } else {
-            // Classic Vitter Algorithm R with deterministic splitmix64 PRNG -> exact uniform
-            // inclusion probability K / N across arbitrarily large streams.
-            let slot = splitmix64(&mut self.rng_state) % self.count;
-            if (slot as usize) < MAX_DURATION_SAMPLES_PER_GROUP {
-                self.durations[slot as usize] = d;
-            }
-        }
+        self.durations.record(sample_key, d);
         self.sum_input_tokens = self.sum_input_tokens.saturating_add(in_tok.max(0));
         self.sum_output_tokens = self.sum_output_tokens.saturating_add(out_tok.max(0));
         self.sum_cost_pico = self.sum_cost_pico.saturating_add(cost_pico);
@@ -507,10 +489,10 @@ impl GroupAccum {
     }
 
     fn compute_metrics(&mut self) -> GroupMetrics {
-        self.durations.sort_unstable();
-        let p50 = percentile_sorted(&self.durations, 0.50);
-        let p95 = percentile_sorted(&self.durations, 0.95);
-        let p99 = percentile_sorted(&self.durations, 0.99);
+        let durations = self.durations.sorted();
+        let p50 = percentile_sorted(&durations, 0.50);
+        let p95 = percentile_sorted(&durations, 0.95);
+        let p99 = percentile_sorted(&durations, 0.99);
         let denom = self.count.max(1) as f64;
         let sum_tokens = self.sum_input_tokens.saturating_add(self.sum_output_tokens);
         GroupMetrics {
@@ -942,6 +924,7 @@ pub(crate) async fn execute_aggregate_query(
                         .entry(gkey)
                         .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));
                     acc.record(
+                        sh,
                         cols.duration_ms[idx],
                         is_error_status(status),
                         i64::from(cols.input_tokens[idx]),
@@ -990,9 +973,10 @@ pub(crate) async fn execute_aggregate_query(
                         if idx >= n_rows {
                             continue;
                         }
+                        // A span qualifies by its start, like the run pruning above and
+                        // `grain: "spans"`, so no run layout can change which spans count.
                         let ts = cols.start_time_ms[idx];
-                        let end_ms = ts.saturating_add(cols.duration_ms[idx].max(0));
-                        if req.window_start_ms.is_some_and(|ws| end_ms < ws) {
+                        if req.window_start_ms.is_some_and(|ws| ts < ws) {
                             continue;
                         }
                         if req.window_end_ms.is_some_and(|we| ts > we) {
@@ -1204,16 +1188,6 @@ pub(crate) async fn execute_aggregate_query(
 
             let mut score_buf = vec![None; score_keys_lower.len()];
             for (tid, tr) in traces {
-                if let Some(ws) = req.window_start_ms {
-                    if tr.latest_end_ms < ws {
-                        continue;
-                    }
-                }
-                if let Some(we) = req.window_end_ms {
-                    if tr.earliest_ts > we {
-                        continue;
-                    }
-                }
                 let mut key_vals = Vec::with_capacity(dims.len());
                 for d in &dims {
                     let v: &str = match d {
@@ -1262,6 +1236,7 @@ pub(crate) async fn execute_aggregate_query(
                     .entry(gkey)
                     .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));
                 acc.record(
+                    trace_sample_key(tid),
                     tr.latest_end_ms.saturating_sub(tr.earliest_ts),
                     tr.has_error,
                     tr.sum_in,
@@ -1312,9 +1287,10 @@ pub(crate) async fn execute_aggregate_query(
                         if th.is_empty() {
                             continue;
                         }
+                        // A span qualifies by its start, like the run pruning above and
+                        // `grain: "spans"`, so no run layout can change which spans count.
                         let ts = cols.start_time_ms[idx];
-                        let end_ms = ts.saturating_add(cols.duration_ms[idx].max(0));
-                        if req.window_start_ms.is_some_and(|ws| end_ms < ws) {
+                        if req.window_start_ms.is_some_and(|ws| ts < ws) {
                             continue;
                         }
                         if req.window_end_ms.is_some_and(|we| ts > we) {
@@ -1522,16 +1498,6 @@ pub(crate) async fn execute_aggregate_query(
 
             let mut score_buf = vec![None; score_keys_lower.len()];
             for (thread_id, th) in threads {
-                if let Some(ws) = req.window_start_ms {
-                    if th.latest_end_ms < ws {
-                        continue;
-                    }
-                }
-                if let Some(we) = req.window_end_ms {
-                    if th.earliest_ts > we {
-                        continue;
-                    }
-                }
                 let mut key_vals = Vec::with_capacity(dims.len());
                 for d in &dims {
                     let v: &str = match d {
@@ -1574,6 +1540,7 @@ pub(crate) async fn execute_aggregate_query(
                     .entry(gkey)
                     .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));
                 acc.record(
+                    hash_str64(&thread_id),
                     th.latest_end_ms.saturating_sub(th.earliest_ts),
                     th.has_error,
                     th.sum_in,

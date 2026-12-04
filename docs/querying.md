@@ -32,6 +32,7 @@ Key query patterns:
 - **Boolean operators:** Use uppercase `AND`, `OR`, and `NOT` (or `-term`), plus parentheses `(...)`. Adjacent terms imply `AND`.
 - **Text scopes:** Narrow text search to one column with `prompt:`, `completion:`, or `tool:`. Use `error:<term>` as shorthand for `status:error AND <term>`.
 - **Exact phrases and wildcards:** Wrap multi-word phrases in double quotes (`"rate limit exceeded"`). Use `prefix*` for prefix scans and `*infix*` for substring scans (minimum 3 characters inside `*...*`). Compound identifiers such as `rate_limit_exceeded` and `claude-sonnet-4-6` match directly from the index.
+- **JSON-encoded text:** In a prompt stored as JSON, a line break is the two characters `\n`. Kura reads `\n`, `\r` and `\t` as word breaks, so `prompt:hello` finds `"line1\nhello"` and `prompt:nhello` does not. `*infix*` and quoted phrases still match the raw characters (`*nhello*` finds it). An escaped backslash stays a backslash: `C:\\new` holds the word `new`.
 - **Metadata filters:** Filter exact strings with `agent:`, `status:`, `model:`, `provider:`, `tool_name:`, `span_type:`, and `name:`. Compare numbers with `>`, `>=`, `<`, `<=`, or `=` on `duration:` (`ms`, `s`, `m`, `h`, `d`), `start:` (`now-24h` or epoch ms), `tokens:`, `input_tokens:`, `output_tokens:`, and `cost:`.
 - **JSON attributes:** Filter any leaf value inside `attributes_json` with `attr.<path>:<value>`, such as `attr.customer.tier:enterprise`, and compare numeric attributes with `attr.<path>:<cmp><number>`, such as `attr.retrieval.latency_ms:>500` (see [Custom attributes](instrumentation.md#custom-attributes)).
 - **Evaluator annotations:** Filter by score (`score.correctness:<0.5`), any label (`label:flagged`), a key-scoped label (`label.swarm:user_frustrated:yes`), or presence (`has:annotation`).
@@ -94,8 +95,10 @@ curl -s http://127.0.0.1:18095/v1/aggregate \
 Choose the `grain` that matches your question:
 
 - `"spans"` rolls up individual spans.
-- `"traces"` rolls up whole traces. If `q` matches any span in a trace, Kura rolls up every span in that trace and assigns it to the time bucket of the trace's earliest span.
+- `"traces"` rolls up whole traces. If `q` matches any span in a trace that starts inside `[window_start_ms, window_end_ms]`, Kura rolls up every span in that trace and assigns it to the time bucket of the trace's earliest span. A span that starts before the window and only ends inside it does not select its trace.
 - `"threads"` rolls up whole multi-turn threads in the same way, so thread cost and latency stay identical before and after compaction.
+
+`p50`/`p95`/`p99` are exact up to 4,096 spans, traces or threads per row. Above that, Kura keeps the 4,096 whose span, trace or thread id hashes lowest, so compaction and ingest order never change a percentile.
 
 Supported `group_by` dimensions (up to 4): `agent`, `model`, `provider`, `tool_name`, `status`, `span_type`, `name`, `attr.<path>`, and `label.<key>`. Missing values appear as `"(none)"`. Supported `sort_by` values: `count`, `error_rate`, `p95_duration_ms`, `sum_cost_usd`, `sum_tokens`, and `bucket_start_ms`.
 
@@ -580,7 +583,7 @@ curl -s http://127.0.0.1:18095/v1/export \
   > eval_subset.parquet
 ```
 
-Exports enforce safety caps of 2,000 traces, 50,000 spans, and 64 MiB per request. To export more, page: send `"cursor": ""` for the first page, then pass back the `X-Kura-Next-Cursor` response header as `cursor` until the header is absent. A paged export ends a page cleanly before the trace that would cross a cap instead of failing, and never splits a trace across pages. The 64 MiB cap is checked against the encoded bytes (escaped JSONL lines, or the final Parquet file), so only a single trace that alone exceeds a cap returns `400`. The cursor stays about 120 bytes even when thousands of traces share one millisecond. Page either `q` or `trace_ids`, not both. `"sample": {"n": ..., "seed": ...}` exports a [repeatable sample](#repeatable-samples) of the matching (or listed) traces.
+Exports enforce safety caps of 2,000 traces, 50,000 spans, and 64 MiB per request. To export more, page: send `"cursor": ""` for the first page, then pass back the `X-Kura-Next-Cursor` response header as `cursor` until the header is absent. A paged export ends a page cleanly before the trace that would cross a cap instead of failing, and never splits a trace across pages. The 64 MiB cap is checked against the encoded bytes (escaped JSONL lines, or the final Parquet file), so only a single trace that alone exceeds a cap returns `400`. The cursor stays about 120 bytes even when thousands of traces share one millisecond. Send neither `q` nor `trace_ids` (`{}`) to export every live trace, newest first. Page either `q` or `trace_ids`, not both. `"sample": {"n": ..., "seed": ...}` exports a [repeatable sample](#repeatable-samples) of the matching (or listed) traces.
 
 ```bash
 cursor=""; i=0

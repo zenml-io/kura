@@ -77,6 +77,7 @@ mod step_order;
 mod step_pattern;
 pub mod server;
 mod store;
+mod text_escape;
 mod trace_align;
 mod trace_load;
 mod traj_span;
@@ -131,6 +132,8 @@ mod dst;
 mod dst_conform;
 #[cfg(test)]
 mod dst_workloads;
+#[cfg(test)]
+mod followup_regress_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
