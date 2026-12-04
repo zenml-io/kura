@@ -50,8 +50,8 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `7b75125d1b58ed9fa4826b613457211a9f1f8d24c02d7e4cd1f02b19a4293b93`
-- **Last confirmed sync commit:** `6f78fa9b3f3d71db3ef82d80346425c5beaef6a3` (`6f78fa9`, human provenance only)
+- **Covered-files digest (SHA-256):** `feaa99dcbc3e5c50e69ba7baf4705a4203d04f37f6cd52403993c7f8fdbbc129`
+- **Last confirmed sync commit:** `e6dd99ea8f0aeb9fdbaefacd86a20afe2ea8fdba` (`e6dd99e`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**
   - `formal/KuraManifestProtocol.tla`
@@ -73,7 +73,7 @@ Check whether a branch touched any covered file since the model was last verifie
 
 ```bash
 uv run scripts/check_manifest_sync.py            # fails and prints the new digest if so
-git diff 6f78fa9b3f3d71db3ef82d80346425c5beaef6a3 -- kura-engine/src/{catalog,engine,store,local_store}.rs
+git diff e6dd99ea8f0aeb9fdbaefacd86a20afe2ea8fdba -- kura-engine/src/{catalog,engine,store,local_store}.rs
 ```
 
 ## Properties Verified (Plain English)
