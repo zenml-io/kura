@@ -95,6 +95,13 @@ async fn annotate(engine: &Kura, mut args: Value, access: McpAccess) -> Result<V
     }
     crate::mcp_spans::resolve_step(engine, &mut args).await?;
     let inp: AnnotationInput = parse_args("kura_annotate", args)?;
+    if !access.role.covers(Role::Admin)
+        && crate::auth::is_reserved_rule_annotation(&inp.key, &inp.source)
+    {
+        return Err(
+            "forbidden: key prefix 'rule:' and source 'kura-rule' are reserved for saved-rule verdicts (requires admin)".into(),
+        );
+    }
     to_value(engine.add_annotations(vec![inp]).await.map_err(|e| e.to_string())?)
 }
 

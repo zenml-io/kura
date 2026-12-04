@@ -700,6 +700,7 @@ enum AnnotationPayload {
 
 async fn handle_add_annotations(
     State(state): State<ServerState>,
+    Extension(caller): Extension<Caller>,
     body: Bytes,
 ) -> std::result::Result<impl IntoResponse, Response> {
     let payload: AnnotationPayload = serde_json::from_slice(&body)
@@ -708,6 +709,17 @@ async fn handle_add_annotations(
         AnnotationPayload::One(one) => vec![one],
         AnnotationPayload::Many(many) => many,
     };
+    if !caller.role.covers(crate::auth::Role::Admin)
+        && inputs.iter().any(|i| crate::auth::is_reserved_rule_annotation(&i.key, &i.source))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden: key prefix 'rule:' and source 'kura-rule' are reserved for saved-rule verdicts (requires admin)"
+            })),
+        )
+            .into_response());
+    }
     let receipt = state
         .engine
         .add_annotations(inputs)

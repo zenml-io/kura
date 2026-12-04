@@ -660,3 +660,39 @@ async fn mcp_json_rpc_batch_arrays_are_rejected_without_running_any_call() {
     assert!(!listed.contains("\"key\":\"batch\""), "a batched annotate must not be written: {listed}");
     stop(eng, srv).await;
 }
+
+#[tokio::test]
+async fn annotate_role_cannot_write_reserved_rule_verdict_namespace() {
+    let eng = engine().await;
+    let (addr, srv) = spawn(eng.clone(), Authenticator::new(&cli_tokens(), true).unwrap()).await;
+    let bad_payloads = [
+        json!({"thread_id": "th-r", "key": "rule:no-email", "label": "pass"}).to_string(),
+        json!({"thread_id": "th-r", "key": " RULE:Mixed ", "label": "pass"}).to_string(),
+        json!({"thread_id": "th-r", "key": "quality", "source": "kura-rule", "label": "pass"}).to_string(),
+        json!({"thread_id": "th-r", "key": "quality", "source": " Kura-Rule ", "label": "pass"}).to_string(),
+        json!([
+            {"thread_id": "th-r", "key": "quality", "label": "ok"},
+            {"thread_id": "th-r", "key": "rule:sneaky", "label": "pass"}
+        ])
+        .to_string(),
+    ];
+    for body in &bad_payloads {
+        let (status, resp) = send(addr, "POST", "/v1/annotations", Some(ANNOTATE), Some(body), true).await;
+        assert_eq!(status, 403, "annotate must be refused for {body}: {resp}");
+    }
+    let mcp_bad = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kura_annotate", "arguments": {"thread_id": "th-r", "key": "rule:no-email", "label": "pass"}}}).to_string(),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kura_annotate", "arguments": {"thread_id": "th-r", "key": "quality", "source": "kura-rule", "label": "pass"}}}).to_string(),
+    ];
+    for body in &mcp_bad {
+        let (status, resp) = send(addr, "POST", "/mcp", Some(ANNOTATE), Some(body), true).await;
+        assert_eq!(status, 200, "{resp}");
+        assert!(resp.contains("\"isError\":true") && resp.contains("forbidden"), "mcp annotate must refuse {body}: {resp}");
+    }
+    // Normal keys (including multibyte UTF-8) still work for `annotate`, and `admin` still has full access.
+    let utf8_ok = json!({"thread_id": "th-r", "key": "🎉-quality", "source": "kitaru:eval", "label": "pass"}).to_string();
+    assert_eq!(send(addr, "POST", "/v1/annotations", Some(ANNOTATE), Some(&utf8_ok), true).await.0, 200);
+    let admin_rule = json!({"thread_id": "th-r", "key": "rule:override", "source": "kura-rule", "label": "pass"}).to_string();
+    assert_eq!(send(addr, "POST", "/v1/annotations", Some(ADMIN), Some(&admin_rule), true).await.0, 200);
+    stop(eng, srv).await;
+}

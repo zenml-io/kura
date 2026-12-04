@@ -71,6 +71,16 @@ impl Role {
     }
 }
 
+/// True when an annotation targets the saved-rule verdict namespace (`rule:*` keys or the
+/// `kura-rule` source). Callers holding only `Role::Annotate` must not forge or overwrite
+/// saved-rule verdicts.
+pub fn is_reserved_rule_annotation(key: &str, source: &str) -> bool {
+    let k = key.trim();
+    let reserved_key = k.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("rule:"));
+    let reserved_source = source.trim().eq_ignore_ascii_case(crate::rules::VERDICT_SOURCE);
+    reserved_key || reserved_source
+}
+
 /// The access class of one `(method, route)` pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
