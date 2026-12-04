@@ -490,10 +490,39 @@ async fn fenced_out_writer_never_answers_skip_missing_from_its_stale_view() {
     let err = a.add_annotations_skip_missing(vec![ann(t(12), None, None, "x")]).await.unwrap_err();
     assert!(matches!(err, KuraError::ManifestConflict(_)) && a.is_fenced_out(), "{err:?}");
     assert_eq!(kannot_objects(&store).await, 1, "a fenced writer never deletes, not even its own upload");
-    // An all-missing batch is not answered "everything skipped" (200) from the stale view.
+    // An all-missing batch and an empty `[]` batch are not answered 200 from the stale view.
     let err = a.add_annotations_skip_missing(vec![ann(t(404), None, None, "y")]).await.unwrap_err();
     assert!(matches!(err, KuraError::ManifestConflict(_)), "{err:?}");
+    for empty in [a.add_annotations(vec![]).await, a.add_annotations_skip_missing(vec![]).await] {
+        assert!(matches!(empty, Err(KuraError::ManifestConflict(_))), "{empty:?}");
+    }
     assert!(keys_for(&b, Some(12), None).await.is_empty() && b.pin_manifest().annotation_runs.is_empty());
+}
+
+#[tokio::test]
+async fn skip_missing_rejects_all_skipped_when_fenced_during_target_read() {
+    let gated = Arc::new(GateStore::default());
+    let a = Arc::new(open(gated.clone(), None).await);
+    // Ingest trace 16 (span 1) into a run, then pause the next range read of that run so a
+    // concurrent WAL publish can discover a takeover while `live_targets_only` is awaiting it.
+    ingest(&a, vec![span(16, 1)]).await;
+    let run_key = a.pin_manifest().live_runs[0].object_key.clone();
+    // Clear caches so `live_targets_only` must hit the store for trace 16.
+    a.io.invalidate_key(&run_key);
+    let _b = open(gated.clone(), None).await; // takes over CURRENT without `a` knowing yet
+    gated.pause_next_range_of(&run_key);
+    // Target span 999 on trace 16 does not exist -> `kept` will be empty once target read finishes.
+    let check_task = {
+        let a = a.clone();
+        tokio::spawn(async move { a.add_annotations_skip_missing(vec![ann(t(16), Some(SpanId(999).to_ulid_string()), None, "miss")]).await })
+    };
+    gated.reached.notified().await;
+    // Trigger fencing discovery on `a` via a concurrent ingest while `live_targets_only` is paused.
+    assert!(matches!(a.ingest(SpanBatch { batch_id: None, spans: vec![span(17, 1)] }).await, Err(KuraError::ManifestConflict(_))));
+    assert!(a.is_fenced_out());
+    gated.release.notify_one();
+    let res = check_task.await.unwrap();
+    assert!(matches!(res, Err(KuraError::ManifestConflict(_))), "must not return 200 all-skipped after fencing: {res:?}");
 }
 
 #[tokio::test]
@@ -520,13 +549,13 @@ async fn skip_missing_refuses_padded_thread_ids() {
     let mut plain = span(15, 2);
     plain.thread_id = crate::model::ThreadId("case".into());
     ingest(&k, vec![padded, plain]).await;
-    for th in ["case ", " case", "\tcase"] {
+    for th in ["case ", " case", "\tcase", "  "] {
         let err = k.add_annotations_skip_missing(vec![ann(None, None, Some(th), "x")]).await.unwrap_err();
         assert!(matches!(&err, KuraError::InvalidInput(m) if m.contains("whitespace")), "{th:?}: {err:?}");
     }
     assert!(keys_for(&k, None, Some("case")).await.is_empty(), "nothing attached to the other thread");
-    // Unpadded ids, and a blank thread_id next to a trace (it means "no thread"), still work.
-    let r = k.add_annotations_skip_missing(vec![ann(None, None, Some("case"), "a"), ann(t(14), None, Some("  "), "b")]).await.unwrap();
+    // Unpadded ids, and an empty `""` thread_id next to a trace (it means "no thread"), still work.
+    let r = k.add_annotations_skip_missing(vec![ann(None, None, Some("case"), "a"), ann(t(14), None, Some(""), "b")]).await.unwrap();
     assert_eq!((r.annotations_added, r.annotations_skipped), (2, 0));
 }
 

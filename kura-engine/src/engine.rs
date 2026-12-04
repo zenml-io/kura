@@ -1395,17 +1395,17 @@ impl Kura {
             self.writes_drained.clone(),
         );
         if self.shutdown.load(Ordering::SeqCst) {
-            return Err(KuraError::StorageUnavailable(
-                "engine is shutting down".into(),
-            ));
+            return Err(KuraError::StorageUnavailable("engine is shutting down".into()));
         }
         if inputs.is_empty() {
+            if self.catalog.is_fenced_out() {
+                return Err(KuraError::ManifestConflict("writer fenced out by another owner".into()));
+            }
             let snap = self.catalog.pin();
             return Ok(AnnotationReceipt {
                 annotation_run_id: String::new(),
                 generation: snap.generation,
-                annotations_added: 0,
-                annotations_skipped: 0,
+                annotations_added: 0, annotations_skipped: 0,
             });
         }
         let mut batch_idempotency_key: Option<String> = None;
@@ -1562,8 +1562,8 @@ impl Kura {
             if self.catalog.pin().annotation_runs.len() >= 8 {
                 self.compact_notify.notify_one();
             }
-        } else {
-            // Idempotent replay hit an already-published op_id: clean up our unused upload.
+        } else if !self.catalog.is_fenced_out() {
+            // Idempotent replay hit an already-published op_id: clean up our unused upload while still owner.
             self.io.delete_best_effort(&object_key).await;
         }
         Ok(AnnotationReceipt {

@@ -31,9 +31,10 @@ const CHECK_ROUNDS: usize = 4;
 
 /// Ingest keeps `"case "` and `"case"` as two threads, but plain `add_annotations` trims a
 /// `thread_id`, so a padded id would be checked against (and attached to) the wrong thread.
-/// `skip_missing` refuses it instead. A blank `thread_id` still means "none", as in the default path.
+/// `skip_missing` refuses any `thread_id` with leading or trailing whitespace (including `"  "`).
+/// An empty `""` still means "none", as in the default path.
 pub(crate) fn reject_padded_thread_ids(inputs: &[AnnotationInput]) -> Result<()> {
-    let padded = |th: &str| !th.trim().is_empty() && th.trim() != th;
+    let padded = |th: &str| th.trim() != th;
     if inputs.iter().filter_map(|i| i.thread_id.as_deref()).any(padded) {
         return Err(KuraError::InvalidInput("thread_id must not have leading or trailing whitespace".into()));
     }
@@ -55,6 +56,10 @@ impl Kura {
             let snap = self.catalog.pin();
             let LiveTargets { kept, skipped } = live_targets_only(&self.io, &snap, key, anns.clone()).await?;
             if kept.is_empty() {
+                // Re-check after awaiting target reads: a concurrent publish may have discovered a takeover.
+                if self.catalog.is_fenced_out() {
+                    return Err(KuraError::ManifestConflict("writer fenced out by another owner".into()));
+                }
                 let receipt = AnnotationReceipt { annotation_run_id: String::new(), generation: snap.generation, annotations_added: 0, annotations_skipped: skipped };
                 return Ok(receipt);
             }
