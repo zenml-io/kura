@@ -23,17 +23,17 @@ ENGINES = [
 ]
 
 COLD_MS = [
-    ("Trace Load (9 spans)", {"kura": 84.2, "parquet": 234.7, "vortex": 142.6, "zenith": 2973.7}),
-    ("Metadata Filter (top-50)", {"kura": 36.9, "parquet": 948.1, "vortex": 358.7, "zenith": 3063.5}),
-    ("FTS Count by Agent", {"kura": 108.5, "parquet": 1366.6, "vortex": 1630.6, "zenith": 3544.2}),
-    ("Thread Reconstruct (135)", {"kura": 104.2, "parquet": 286.4, "vortex": 171.3, "zenith": 3102.7}),
+    ("Trace Load (9 spans)", {"kura": 70.7, "parquet": 234.7, "vortex": 142.6, "zenith": 2973.7}),
+    ("Metadata Filter (top-50)", {"kura": 35.2, "parquet": 948.1, "vortex": 358.7, "zenith": 3063.5}),
+    ("FTS Count by Agent", {"kura": 102.4, "parquet": 1366.6, "vortex": 1630.6, "zenith": 3544.2}),
+    ("Thread Reconstruct (135)", {"kura": 86.7, "parquet": 286.4, "vortex": 171.3, "zenith": 3102.7}),
 ]
 
 WARM_MS = [
-    ("Trace Load (9 spans)", {"kura": 29.18, "parquet": 68.61, "vortex": 128.61, "zenith": 5.00}),
-    ("Metadata Filter (top-50)", {"kura": 1.09, "parquet": 80.32, "vortex": 354.79, "zenith": 9.35}),
-    ("FTS Count by Agent", {"kura": 2.85, "parquet": 1109.82, "vortex": 1586.32, "zenith": 4.56}),
-    ("Thread Reconstruct (135)", {"kura": 49.63, "parquet": 111.56, "vortex": 150.11, "zenith": 36.18}),
+    ("Trace Load (9 spans)", {"kura": 14.82, "parquet": 68.61, "vortex": 128.61, "zenith": 5.00}),
+    ("Metadata Filter (top-50)", {"kura": 0.91, "parquet": 80.32, "vortex": 354.79, "zenith": 9.35}),
+    ("FTS Count by Agent", {"kura": 1.17, "parquet": 1109.82, "vortex": 1586.32, "zenith": 4.56}),
+    ("Thread Reconstruct (135)", {"kura": 26.63, "parquet": 111.56, "vortex": 150.11, "zenith": 36.18}),
 ]
 
 # Storage (MiB) and cold trace-load bytes (decimal MB) / GETs from the same runs.
@@ -64,19 +64,19 @@ SCALE_1M_SERIES = [
 SCALE_1M_MS = [
     (
         "Trace Load (24 spans)",
-        {"kura_ram": 39.79, "kura_nvme": 53.45, "kura_cold": 106.11, "pq_warm": 141.74, "pq_cold": 364.01},
+        {"kura_ram": 35.58, "kura_nvme": 47.78, "kura_cold": 104.63, "pq_warm": 120.60, "pq_cold": 342.79},
     ),
     (
         "Metadata Filter (top-50)",
-        {"kura_ram": 1.55, "kura_nvme": 56.34, "kura_cold": 114.64, "pq_warm": 173.30, "pq_cold": 5861.13},
+        {"kura_ram": 1.71, "kura_nvme": 57.18, "kura_cold": 123.63, "pq_warm": 150.21, "pq_cold": 5757.05},
     ),
     (
         "FTS Count by Agent (1M spans)",
-        {"kura_ram": 41.96, "kura_nvme": 91.16, "kura_cold": 251.98, "pq_warm": 19478.81, "pq_cold": 20660.31},
+        {"kura_ram": 2.13, "kura_nvme": 94.10, "kura_cold": 256.54, "pq_warm": 20481.78, "pq_cold": 22009.62},
     ),
     (
         "Thread Reconstruct (118 spans)",
-        {"kura_ram": 69.30, "kura_nvme": 95.12, "kura_cold": 127.05, "pq_warm": 212.31, "pq_cold": 506.73},
+        {"kura_ram": 74.30, "kura_nvme": 100.34, "kura_cold": 134.46, "pq_warm": 196.06, "pq_cold": 506.50},
     ),
 ]
 
