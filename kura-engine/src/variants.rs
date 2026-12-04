@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bloom_load::{load_blooms, load_blooms_for_traces};
 use crate::aggregate::is_error_status;
 use crate::catalog::Manifest;
 use crate::dedup::{superseded, Superseded};
@@ -677,15 +678,12 @@ pub(crate) async fn execute_trace_variants(io: &RunIo, manifest: &Manifest, req:
         Some(ref s) => {
             let mut sorted: Vec<TraceId> = s.iter().copied().collect();
             sorted.sort_unstable();
-            manifest
-                .live_runs
-                .iter()
-                .filter(|r| {
-                    let lo = sorted.partition_point(|&t| t < r.min_trace_id);
-                    let hi = sorted.partition_point(|&t| t <= r.max_trace_id);
-                    sorted[lo..hi].iter().any(|&t| r.may_contain_trace(t))
-                })
-                .collect()
+            fn in_bounds<'a>(sorted: &'a [TraceId], r: &RunRef) -> &'a [TraceId] {
+                &sorted[sorted.partition_point(|&t| t < r.min_trace_id)..sorted.partition_point(|&t| t <= r.max_trace_id)]
+            }
+            let live = &manifest.live_runs;
+            let blooms = load_blooms(io, live.iter().filter(|r| in_bounds(&sorted, r).iter().any(|&t| r.may_contain_trace(t)))).await;
+            live.iter().filter(|r| in_bounds(&sorted, r).iter().any(|&t| blooms.may_contain_trace(r, t))).collect()
         }
         None => manifest.live_runs.iter().collect(),
     };
@@ -707,7 +705,8 @@ pub(crate) async fn execute_trace_variants(io: &RunIo, manifest: &Manifest, req:
                 Ok(i) => traces[i].sequence.clone(),
                 Err(_) => {
                     let mut rg = Gathered::default();
-                    let ref_runs: Vec<&RunRef> = manifest.live_runs.iter().filter(|r| r.may_contain_trace(tid)).collect();
+                    let rb = load_blooms_for_traces(io, &manifest.live_runs, [&tid]).await;
+                    let ref_runs: Vec<&RunRef> = manifest.live_runs.iter().filter(|r| rb.may_contain_trace(r, tid)).collect();
                     gather(io, &ref_runs, &dd, Some(&HashSet::from([tid])), &mut rg).await?;
                     let spans = rg.traces.get(&tid).ok_or_else(|| {
                         KuraError::InvalidInput(format!("reference_trace_id '{}' not found", tid.to_ulid_string()))

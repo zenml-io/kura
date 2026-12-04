@@ -50,8 +50,8 @@ everystate -workers 2 -deadlock \
 
 ## Coverage & Sync Record
 
-- **Covered-files digest (SHA-256):** `b123f0448163b4ef004ac56749ca9d7e6fb278af317e5b980b0eeee24e9cbef0`
-- **Last confirmed sync commit:** `65464b805da684cbc951394b51480dbd4e78b02a` (`65464b8`, human provenance only)
+- **Covered-files digest (SHA-256):** `7c703f6004c19dc653b4e7988dcc6d6678b96bcaecbc4af0d9f9fe26ad7aa15b`
+- **Last confirmed sync commit:** `e03fb225669cb5c9468ee4f3866138d99f977f65` (`e03fb22`, human provenance only)
 - **Drift guard:** `uv run scripts/check_manifest_sync.py` (CI job `manifest-sync`). It hashes the four covered files (sorted by path: `path NUL length NUL bytes` each, SHA-256) and fails unless this file and the `.tla` header record the same digest, that digest equals the current one, and both record the same 40-character provenance commit. It never looks the commit up in git, so it works in fresh clones, forks, shallow checkouts and after squash merges. On a pull request CI checks GitHub's merge commit, so any PR or stale branch that changes a covered file without re-recording the digest fails. `--print-digest` prints the current digest; `--rev HEAD` checks committed state only.
 - **Spec files:**
   - `formal/KuraManifestProtocol.tla`
@@ -64,13 +64,14 @@ everystate -workers 2 -deadlock \
   - `kura-engine/src/store.rs`: `RunIo::put_if_absent`, `RunIo::put_if_match`, `RunIo::retry_conflicts` (bounded in-place 409 retries, `CONFLICT_ATTEMPTS`), `RunIo::try_put_if_absent` / `try_put_if_match` (one request: `PutOutcome::{Stored, PreconditionFailed, ConflictRetry}`), `settle` (409 on every attempt -> error), `is_http_conflict`, `RunIo::get_with_etag`, `RunIo::head_etag`, `RunIo::list_direct_keys`, `RunIo::delete_object`, `RunIo::invalidate_key`
   - `kura-engine/src/local_store.rs`: `LocalCasStore::open` (`.kura.lock`), `put_opts`, `get_opts`, `delete`
   - Not covered by the digest: `kura-engine/src/annotation_order.rs` (`.kannot` codec, `load_all_annotations`, `stamped_annotation_batches`, `effective_annotations`). It never touches `CURRENT`; `publish_annotations` only adds `AnnotationRunRef.commit_gen = next.generation` to the ref it already publishes, which the model abstracts away (it tracks batch identity, not latest-wins order). Likewise `publish_wal` stores `RunRef.commit_gen = next.generation` and rewrites / compaction outputs copy their sources' `commit_gen` (the span-dedup tie-break); the model tracks run identity, not row order.
+  - Not covered by the digest: `kura-engine/src/bloom.rs` and `bloom_load.rs` (issue #17: per-run Bloom filters in a zstd skippable frame at the end of each run's `routes` extent, its checksum bound to the run id; `CURRENT` keeps only `RunRef.routes_bloom_len`). They only read the run objects a caller's pinned `Arc<Manifest>` lists, so they follow `ReaderPin` like every other sidecar read; decoded frames live only in `RunIo`'s bounded decoded cache, never in a `Manifest`. Covered-file changes, none of which changes a guard, CAS, retirement or delete path: `Kura::delete_data` loads the frames of its own pinned snapshot (`engine.rs:1722`); `Kura::spawn_bloom_prefetch` registers the startup prefetch as a background task that `shutdown()` stops (it re-pins the newest snapshot for each round of 64 runs); `query_trace` / `query_thread` run under `run_guarded_query`; uploads of rewritten, compacted and retention runs admit their Bloom frame bytes to the RAM cache (`admit_bloom_frame`); `Catalog::from_initial` and `Catalog::install_view` (before the swap) copy `revoked_run_ids` into `RunIo::set_revoked_runs`; `store.rs` keys decoded values by `(range, TypeId)` and gained `RunIo::get_decoded_shared` (single-flight decode that refuses, before the read and after the insert, any run `RunIo::is_run_revoked` names, evicting it with `invalidate_key`) plus the cache-only `RunIo::get_range_if_cached`. These only remove or reuse reads.
   - `compact_annotations` and the GDPR rewrite in `Kura::delete_data` can publish several `.kannot` objects when the survivors would encode past 512 MiB (`stamped_annotation_batches`). The model's single annotation-compaction / rewrite output stands for that set: every object is uploaded under one `InFlightUploadGuard` before the one `replace_runs_and_annotations` CAS that publishes them all, so they are written, protected from GC, published and retired together. `compact_annotations` now also returns without publishing when the split would not reduce the number of objects; skipping a compaction is always allowed in the model.
 
 Check whether a branch touched any covered file since the model was last verified:
 
 ```bash
 uv run scripts/check_manifest_sync.py            # fails and prints the new digest if so
-git diff 65464b805da684cbc951394b51480dbd4e78b02a -- kura-engine/src/{catalog,engine,store,local_store}.rs
+git diff e03fb225669cb5c9468ee4f3866138d99f977f65 -- kura-engine/src/{catalog,engine,store,local_store}.rs
 ```
 
 ## Properties Verified (Plain English)

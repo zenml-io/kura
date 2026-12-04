@@ -4,6 +4,12 @@ Status: **proposal, nothing implemented.** This is an on-disk and protocol chang
 review, a TLA+ update checked with `everystate 0.4.2`, and only then code.
 Scope: `kura-engine/src/{catalog.rs, engine.rs, store.rs, local_store.rs}` and `formal/`.
 
+Update (issue #17): the Bloom half of this problem is solved without a segmented manifest. New
+runs keep their Bloom filters in their own `.krun` object, so a `RunRef` costs ~0.8 KB of
+`CURRENT` instead of ~10 KB (measured before/after in [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md)).
+The numbers below describe the state before #17. `CURRENT` is still O(live runs), so the
+segmented design stays the next step if run counts grow another order of magnitude.
+
 ## 1. Problem
 
 `CURRENT` is one JSON object holding every live `RunRef`, and each `RunRef` carries two base64

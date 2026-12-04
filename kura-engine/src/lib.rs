@@ -10,6 +10,7 @@ mod aggregate_util;
 mod annotation_order;
 pub mod auth;
 mod bloom;
+mod bloom_load;
 mod catalog;
 mod changes;
 pub mod check_store;
@@ -82,6 +83,8 @@ mod traj_span;
 mod trajectory;
 mod variants;
 mod wire;
+#[cfg(test)]
+mod bloom_external_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]

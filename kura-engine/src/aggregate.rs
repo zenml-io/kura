@@ -1037,6 +1037,10 @@ pub(crate) async fn execute_aggregate_query(
 
             // Pass 2: roll up ALL spans of every candidate trace across ALL live runs
             // (pruned via Bloom `may_contain_trace` when filtering).
+            let blooms = match has_filter && !candidate_traces.is_empty() {
+                true => crate::bloom_load::load_blooms_for_traces(io, &manifest.live_runs, candidate_traces.iter()).await,
+                false => Default::default(),
+            };
             let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
                 if candidate_traces.is_empty() {
                     Vec::new()
@@ -1044,7 +1048,7 @@ pub(crate) async fn execute_aggregate_query(
                     manifest
                         .live_runs
                         .iter()
-                        .filter(|r| candidate_traces.iter().any(|&t| r.may_contain_trace(t)))
+                        .filter(|r| candidate_traces.iter().any(|&t| blooms.may_contain_trace(r, t)))
                         .collect()
                 }
             } else {
@@ -1350,6 +1354,10 @@ pub(crate) async fn execute_aggregate_query(
             }
             let mut threads: HashMap<String, ThreadRollup> = HashMap::new();
 
+            let blooms = match has_filter && !candidate_threads.is_empty() {
+                true => crate::bloom_load::load_blooms_for_threads(io, &manifest.live_runs, candidate_threads.iter()).await,
+                false => Default::default(),
+            };
             let runs_to_rollup: Vec<&crate::run::RunRef> = if has_filter {
                 if candidate_threads.is_empty() {
                     Vec::new()
@@ -1357,7 +1365,7 @@ pub(crate) async fn execute_aggregate_query(
                     manifest
                         .live_runs
                         .iter()
-                        .filter(|r| candidate_threads.iter().any(|th| r.may_contain_thread(th)))
+                        .filter(|r| candidate_threads.iter().any(|th| blooms.may_contain_thread(r, th)))
                         .collect()
                 }
             } else {

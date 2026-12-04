@@ -39,7 +39,7 @@ use crate::promoted_attrs::PromotedAttrs;
 #[cfg(test)]
 use crate::run::build_run;
 use crate::run::{
-    admit_built_run_to_cache, build_run_with, load_cols, load_routes,
+    admit_bloom_frame, admit_built_run_to_cache, build_run_with, load_cols, load_routes,
     read_all_run_spans_uncached, RunKind, RunRef,
 };
 use crate::search::parse_query;
@@ -846,6 +846,21 @@ impl Kura {
         let _ = self.tail_shutdown_tx.send(true);
     }
 
+    /// Load every live run's Bloom frame in the background (call once after `Kura::open`), so the
+    /// first trace lookup after a restart already prunes (`CURRENT` no longer carries the filters,
+    /// issue #17). Runs as a maintenance task: `shutdown()` stops it and waits for it.
+    pub async fn spawn_bloom_prefetch(&self) {
+        let (io, catalog) = (self.io.clone(), self.catalog.clone());
+        let mut stop = self.shutdown_tx.subscribe();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = wait_shutdown(&mut stop) => {}
+                n = crate::bloom_load::prefetch_blooms(&io, &catalog) => tracing::debug!(frames = n, "Bloom frames prefetched"),
+            }
+        });
+        self.bg_tasks.lock().await.push(task);
+    }
+
     /// Graceful shutdown hook: stops admitting new writes, wakes and awaits all background
     /// maintenance workers, drains all in-flight ingest, compaction, and GC tasks, and reclaims
     /// eligible retired S3 objects.
@@ -1158,8 +1173,12 @@ impl Kura {
 
     pub async fn query_trace(&self, trace_id: TraceId) -> Result<Vec<TraceSpan>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_trace_query(&self.io, &snap, trace_id).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_trace_query(&self.io, &snap, trace_id).await
+            })
+            .await;
         self.metrics.q_trace_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_trace_us_sum
@@ -1169,8 +1188,12 @@ impl Kura {
 
     pub async fn query_thread(&self, thread_id: &ThreadId) -> Result<Vec<TraceSpan>> {
         let t0 = Instant::now();
-        let snap = self.catalog.pin();
-        let res = execute_thread_query(&self.io, &snap, thread_id).await;
+        let res = self
+            .run_guarded_query(async {
+                let snap = self.catalog.pin();
+                execute_thread_query(&self.io, &snap, thread_id).await
+            })
+            .await;
         self.metrics.q_thread_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .q_thread_us_sum
@@ -1697,6 +1720,8 @@ impl Kura {
 
         for _round in 0..4 {
             let snap = self.catalog.pin();
+            // Frames of the runs whose id bounds admit a trace-only delete's trace; every run otherwise (a thread or attribute delete can touch any trace).
+            let blooms = crate::bloom_load::load_blooms(&self.io, snap.live_runs.iter().filter(|r| target_thread.is_some() || target_attr.is_some() || target_tid.is_none_or(|t| r.may_contain_trace(t)))).await;
             let mut replaced_run_ids = Vec::new();
             let mut replaced_run_set: HashSet<String> = HashSet::new();
             let mut upload_keys = Vec::new();
@@ -1713,12 +1738,12 @@ impl Kura {
             for run in &snap.live_runs {
                 // Consistent AND semantics: run must be able to match ALL supplied ID selectors.
                 if let Some(tid) = target_tid {
-                    if !run.may_contain_trace(tid) {
+                    if !blooms.may_contain_trace(run, tid) {
                         continue;
                     }
                 }
                 if let Some(th) = target_thread {
-                    if !run.may_contain_thread(th) {
+                    if !blooms.may_contain_thread(run, th) {
                         continue;
                     }
                 }
@@ -1813,7 +1838,7 @@ impl Kura {
                 }
                 let mut survives_elsewhere = false;
                 for run in &snap.live_runs {
-                    if replaced_run_set.contains(&run.id) || !run.may_contain_trace(tid) {
+                    if replaced_run_set.contains(&run.id) || !blooms.may_contain_trace(run, tid) {
                         continue;
                     }
                     let routes = load_routes(&self.io, run).await?;
@@ -1840,7 +1865,7 @@ impl Kura {
                 }
                 let mut survives_elsewhere = false;
                 for run in &snap.live_runs {
-                    if replaced_run_set.contains(&run.id) || !run.may_contain_thread(th) {
+                    if replaced_run_set.contains(&run.id) || !blooms.may_contain_thread(run, th) {
                         continue;
                     }
                     let routes = load_routes(&self.io, run).await?;
@@ -1933,6 +1958,7 @@ impl Kura {
                 self.io
                     .put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
                     .await?;
+                admit_bloom_frame(&self.io, built);
                 new_runs.push(built.run_ref.clone());
             }
             let mut new_anns = Vec::new();
@@ -2438,6 +2464,7 @@ async fn compact_one_batch(
             .await
         {
             Ok(CasOutcome::Stored { .. } | CasOutcome::PreconditionFailed) => {
+                admit_bloom_frame(io, built);
                 uploaded_refs.push(built.run_ref.clone());
             }
             Err(e) => {
@@ -2744,6 +2771,7 @@ async fn run_content_retention(
         if let Some(ref built) = built_opt {
             io.put_if_absent(&built.run_ref.object_key, built.object_bytes.clone())
                 .await?;
+            admit_bloom_frame(&io, built);
             new_runs.push(built.run_ref.clone());
         }
 

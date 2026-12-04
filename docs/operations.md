@@ -142,11 +142,35 @@ What replicas do:
 - Route ingest and annotation writes to the single writer, and spread search, trace, aggregate, and DuckDB traffic across replicas.
 - Keep `--retired-deletion-grace-secs` (default `30` seconds) comfortably higher than `--replica-poll-ms` so the writer does not physically delete a compacted `.krun` object before replicas advance to the new `CURRENT` manifest.
 
+### Upgrading to Bloom filters outside `CURRENT` (issue #17)
+
+Each run has two small Bloom filters (one for trace ids, one for thread ids) that let a trace or thread lookup skip runs that cannot hold it. Older binaries store them inside `CURRENT`, about 10 KB per run. Newer binaries store them at the end of the run's own `routes` section inside its `.krun` object, and `CURRENT` keeps only their length (`routes_bloom_len`), so a run costs a few hundred bytes of `CURRENT`. The filters sit in a zstd *skippable frame*: any binary that decodes `routes`, old or new, steps over them.
+
+What each binary does with the other's data:
+
+| Situation | What happens | Effect |
+| :--- | :--- | :--- |
+| New binary reads an old `CURRENT` | Runs with inline filters use them, exactly as before. | Same answers, same speed. |
+| New writer adopts an old `CURRENT` | Old runs keep their inline filters (their `.krun` has no frame). New WAL runs, compaction outputs and rewrites carry a frame and no inline filters. | `CURRENT` shrinks as compaction rewrites old runs. |
+| New replica restarts | It loads every run's frame in the background (one small range read per run, 64 at a time) and, on demand, the frames of the runs whose trace-id or thread-id range can hold the id a lookup asks for. Frames are cached by object range in RAM (inside `--cache-mb`) and NVMe and never go stale; a replica that reloads `CURRENT` keeps the cached frames of every run it still lists. | The first lookup after a cold start may wait for those reads (see [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md)). |
+| Old binary reads a new `CURRENT` | It ignores `routes_bloom_len` and finds no inline filters. It still skips runs whose `[min..max]` trace-id or thread-id range cannot hold the id, so it does not read every run, but every new-format run whose range can hold it counts as "may contain this trace". | Same answers, but trace and thread lookups read the `routes` of every new-format run whose id range overlaps, and a GDPR delete by an old writer reads every such run in full. |
+| Old writer takes over a new `CURRENT` | It drops `routes_bloom_len` at once: the fencing write in `Catalog::open` at startup already rewrites `CURRENT` with the fields it knows, before its first commit. Runs it writes carry inline filters. | Old binaries prune new-format runs by id range only. After re-upgrading, the new binary reads the last 64 KiB of each such run's `routes` once, finds the frame (checksum-verified), and prunes again. Answers stay correct throughout. |
+
+No flag is needed: every mix of versions returns the same answers. The order only matters for speed.
+
+**Upgrade (zero downtime):**
+
+1. Upgrade the `--read-only` replicas first, one at a time. A new replica reads the old `CURRENT` unchanged.
+2. Then restart the writer on the new binary. From its first commit, new runs carry frames. Old replicas still answer correctly, but without pruning for new runs, which is why they go first.
+3. Optional: `POST /v1/compact` to rewrite small WAL runs sooner. Compacted runs written by older binaries keep their inline filters until retention or a rewrite removes them.
+
+**Rollback:** stop the new writer and start the old one, then roll back the replicas. The old writer removes `routes_bloom_len` from `CURRENT` as soon as it starts (its startup fencing write), not at its first commit. Expect slower trace and thread lookups on new-format runs: old binaries cannot use their Bloom frames, though they still skip every run whose `[min..max]` id range cannot hold the id, so a lookup reads only the new-format runs whose range overlaps it, not every run. WAL runs get inline filters again when the old writer compacts them; full compacted runs are never re-compacted, so they stay unpruned on old binaries until retention or a GDPR rewrite replaces them. Nothing needs to be repaired by hand, nothing is lost, and upgrading again restores pruning (see the table).
+
 ## Tune caching
 
 Kura uses a two-tier byte-range cache for immutable `.krun` objects:
 
-1. **In-memory cache (`--cache-mb`, default `512`):** Keeps decoded sidecars and hot byte ranges in RAM. Newly ingested WAL objects enter RAM write-through on commit, so fresh reads make zero S3 GETs.
+1. **In-memory cache (`--cache-mb`, default `512`):** Keeps decoded sidecars (including each run's decoded Bloom frame, about 48 KiB for a full run) and hot byte ranges in RAM. Newly ingested WAL objects enter RAM write-through on commit, so fresh reads make zero S3 GETs.
 2. **NVMe disk cache (`--disk-cache-dir`, `--disk-cache-mb`, default `2048`):** Persists CRC32-verified byte ranges across process restarts in S3 mode. After a container restart, warm queries read from NVMe with zero S3 GETs and zero S3 HEADs. (`--disk-cache-dir` is unused in `--data-dir` mode.)
 
 ## Lock down authentication
@@ -252,7 +276,7 @@ Each ingest writes a small immutable WAL `.krun` object (default Zstd level `3`)
 
 Each compaction step merges at most `--compact-batch-max-rows` spans (default `55000`) to keep writer RAM bounded. Annotations compact automatically once 8 `.kannot` batches accumulate. You can trigger a full drain manually with `POST /v1/compact`.
 
-Every commit rewrites `CURRENT` with per-run Bloom filters, so keep retained live run counts bounded with `--retention-days` or separate `--s3-prefix` namespaces for very large workloads (see [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md) for measured scaling numbers).
+Every commit rewrites `CURRENT` (about 0.8 KB per live run since issue #17; ~10 KB per run written by older binaries), so keep retained live run counts bounded with `--retention-days` or separate `--s3-prefix` namespaces for very large workloads (see [`MANIFEST_SCALING.md`](MANIFEST_SCALING.md) for measured scaling numbers).
 
 ### Content-aware retention
 

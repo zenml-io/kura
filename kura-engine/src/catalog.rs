@@ -362,6 +362,7 @@ impl Catalog {
         // them cleanly once grace elapses.
         let now_ms = clock.now_ms();
         let revoked: HashSet<&str> = manifest.revoked_run_ids.iter().map(String::as_str).collect();
+        io.set_revoked_runs(&manifest.revoked_run_ids);
         let mut initial_retired = Vec::with_capacity(manifest.retired_runs.len());
         for entry in &manifest.retired_runs {
             let floor = !read_only && !revoked.contains(entry.id.as_str());
@@ -462,6 +463,9 @@ impl Catalog {
             next.annotation_runs.iter().map(|a| a.id.clone()).collect();
         let persisted_retired = next.retired_runs.clone();
         let revoked_ids: HashSet<String> = next.revoked_run_ids.iter().cloned().collect();
+        // Before the swap, so `RunIo` refuses a revoked run's cache fills from the moment any
+        // reader can see the new view (`RunIo::get_decoded_shared`).
+        self.io.set_revoked_runs(&next.revoked_run_ids);
         let prev = self.view.swap(Arc::new(next));
         let prev_gen = prev.generation;
 
@@ -1984,6 +1988,7 @@ mod tests {
             max_thread_id: "t1".into(),
             trace_bloom: None,
             thread_bloom: None,
+            routes_bloom_len: 0,
             parquet: Extent { offset: 0, len: 25 },
             routes: Extent { offset: 25, len: 25 },
             filter: Extent { offset: 50, len: 25 },
