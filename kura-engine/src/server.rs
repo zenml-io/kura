@@ -861,7 +861,7 @@ async fn handle_mcp_rpc(
                 .into_response();
         }
     };
-    let access = McpAccess { allow_writes: caller.role == crate::auth::Role::Admin, auth_enforced: caller.auth_enforced };
+    let access = McpAccess { role: caller.role, auth_enforced: caller.auth_enforced };
     match handle_rpc_value_with_access(&state.engine, req, access).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),

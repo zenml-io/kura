@@ -1,10 +1,13 @@
 //! Bearer-token roles, the route access policy, and the auth middleware for the HTTP server.
 //!
-//! Three roles exist: `ingest` (write spans), `read` (read, search, export, tail, MCP read
-//! tools) and `admin` (everything, including compaction, retention, deletes and annotation
-//! writes). Tokens come from `--ingest-token`, `--read-token`, `--admin-token` (named `ingest`,
-//! `read`, `admin` in the access log) and from an optional JSON `--tokens-file` of named tokens
-//! that Kura re-reads when the file changes, so a token can be rotated without a restart.
+//! Five roles exist: `ingest` (write spans), `read` (read, search, export, tail, MCP read
+//! tools), `annotate` (everything `read` may do plus `POST /v1/annotations` and MCP
+//! `kura_annotate`), `rules` (everything `read` may do plus creating, changing, deleting and
+//! backfilling saved rules) and `admin` (everything, including compaction, retention, GC and
+//! deletes). Neither `annotate` nor `rules` may ingest spans or call an admin route. Tokens come
+//! from `--ingest-token`, `--read-token`, `--annotate-token`, `--rules-token`, `--admin-token`
+//! (named after their role in the access log) and from an optional JSON `--tokens-file` of named
+//! tokens that Kura re-reads when the file changes, so a token can be rotated without a restart.
 //!
 //! Enforcement is on whenever the listener is not loopback or any token is configured. With
 //! enforcement on, every route except the public probes needs a valid token whose role covers
@@ -36,12 +39,16 @@ const TOKENS_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TOKENS_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TOKEN_NAME_LEN: usize = 64;
 
-/// What a token is allowed to do. `Admin` covers every other role.
+/// What a token is allowed to do. `Admin` covers every other role; `Annotate` and `Rules` each
+/// also cover `Read`, because their clients read before they write (the Kitaru write-back checks
+/// that a trace still exists; reviewing a rule uses `dry-run` and `GET /v1/rules`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Ingest,
     Read,
+    Annotate,
+    Rules,
     Admin,
 }
 
@@ -50,13 +57,17 @@ impl Role {
         match self {
             Role::Ingest => "ingest",
             Role::Read => "read",
+            Role::Annotate => "annotate",
+            Role::Rules => "rules",
             Role::Admin => "admin",
         }
     }
 
     /// True when a caller holding `self` may use a route that needs `needed`.
     pub fn covers(self, needed: Role) -> bool {
-        self == Role::Admin || self == needed
+        self == Role::Admin
+            || self == needed
+            || (needed == Role::Read && matches!(self, Role::Annotate | Role::Rules))
     }
 }
 
@@ -68,6 +79,10 @@ pub enum Access {
     Public,
     Ingest,
     Read,
+    /// Annotation writes: the `annotate` or `admin` role.
+    Annotate,
+    /// Saved-rule writes (create, change, delete, backfill): the `rules` or `admin` role.
+    Rules,
     Admin,
 }
 
@@ -77,6 +92,8 @@ impl Access {
             Access::Public => None,
             Access::Ingest => Some(Role::Ingest),
             Access::Read => Some(Role::Read),
+            Access::Annotate => Some(Role::Annotate),
+            Access::Rules => Some(Role::Rules),
             Access::Admin => Some(Role::Admin),
         }
     }
@@ -103,7 +120,7 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     ("POST", "/v1/traces/diff", Access::Read),
     ("POST", "/v1/traces/variants", Access::Read),
     ("GET", "/v1/annotations", Access::Read),
-    ("POST", "/v1/annotations", Access::Admin),
+    ("POST", "/v1/annotations", Access::Annotate),
     ("GET", "/v1/annotations.parquet", Access::Read),
     ("HEAD", "/v1/annotations.parquet", Access::Read),
     ("POST", "/v1/aggregate", Access::Read),
@@ -125,12 +142,12 @@ pub const ROUTE_POLICY: &[(&str, &str, Access)] = &[
     // `501` in builds without `--features sql`, so this table is the same in every build.
     ("POST", "/v1/sql", Access::Read),
     ("GET", "/v1/rules", Access::Read),
-    ("POST", "/v1/rules", Access::Admin),
+    ("POST", "/v1/rules", Access::Rules),
     ("POST", "/v1/rules/dry-run", Access::Read),
     ("GET", "/v1/rules/{name}", Access::Read),
-    ("PUT", "/v1/rules/{name}", Access::Admin),
-    ("DELETE", "/v1/rules/{name}", Access::Admin),
-    ("POST", "/v1/rules/{name}/backfill", Access::Admin),
+    ("PUT", "/v1/rules/{name}", Access::Rules),
+    ("DELETE", "/v1/rules/{name}", Access::Rules),
+    ("POST", "/v1/rules/{name}/backfill", Access::Rules),
 ];
 
 /// Look up the access class for a matched route. axum answers `HEAD` on a `GET` route with the
@@ -151,6 +168,8 @@ pub struct AuthConfig {
     pub admin_token: Option<String>,
     pub read_token: Option<String>,
     pub ingest_token: Option<String>,
+    pub annotate_token: Option<String>,
+    pub rules_token: Option<String>,
     /// JSON file of named tokens: `{"tokens": [{"name", "role", "token"}, ...]}`.
     pub tokens_file: Option<PathBuf>,
 }
@@ -215,7 +234,7 @@ fn json_error_summary(e: &serde_json::Error) -> String {
         Category::Syntax => "malformed JSON",
         Category::Eof => "unexpected end of file",
         Category::Data => {
-            "wrong shape: expected {\"tokens\": [{\"name\", \"role\", \"token\"}]} with role one of ingest, read, admin and no other fields"
+            "wrong shape: expected {\"tokens\": [{\"name\", \"role\", \"token\"}]} with role one of ingest, read, annotate, rules, admin and no other fields"
         }
     };
     format!("invalid tokens file at line {} column {}: {reason}", e.line(), e.column())
@@ -233,6 +252,8 @@ fn cli_entries(cfg: &AuthConfig) -> Result<Vec<TokenEntry>, String> {
         (&cfg.admin_token, Role::Admin, "--admin-token"),
         (&cfg.read_token, Role::Read, "--read-token"),
         (&cfg.ingest_token, Role::Ingest, "--ingest-token"),
+        (&cfg.annotate_token, Role::Annotate, "--annotate-token"),
+        (&cfg.rules_token, Role::Rules, "--rules-token"),
     ] {
         if let Some(token) = token {
             validate_secret(flag, token)?;
@@ -352,7 +373,7 @@ impl Denial {
 
     fn message(&self) -> String {
         match self {
-            Denial::NoTokensConfigured => "bearer token required: this server listens off loopback and no tokens are configured (set --read-token, --ingest-token, --admin-token or --tokens-file)".into(),
+            Denial::NoTokensConfigured => "bearer token required: this server listens off loopback and no tokens are configured (set --read-token, --ingest-token, --annotate-token, --rules-token, --admin-token or --tokens-file)".into(),
             Denial::MissingToken => "missing bearer token (send Authorization: Bearer <token>)".into(),
             Denial::DuplicateAuthorization => "send exactly one Authorization header".into(),
             Denial::InvalidToken => "invalid bearer token".into(),
@@ -801,7 +822,7 @@ pub fn log_startup(auth: &Authenticator, listen_addr: &str, read_only: bool, is_
     if !is_loopback && names.is_empty() {
         tracing::warn!(
             addr = %listen_addr,
-            "listening off loopback with no tokens configured: every route except /, /v1/healthz and /v1/readyz will return 401 (set --read-token, --ingest-token, --admin-token or --tokens-file)"
+            "listening off loopback with no tokens configured: every route except /, /v1/healthz and /v1/readyz will return 401 (set --read-token, --ingest-token, --annotate-token, --rules-token, --admin-token or --tokens-file)"
         );
     }
 }

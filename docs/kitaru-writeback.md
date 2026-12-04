@@ -12,7 +12,8 @@ Both are standalone PEP 723 scripts that need only `httpx` (they share [`example
 ## Try it locally
 
 ```bash
-export KURA_URL=http://127.0.0.1:18095 KURA_ADMIN_TOKEN=...      # Kura
+export KURA_URL=http://127.0.0.1:18095 KURA_ANNOTATE_TOKEN=...   # Kura: scores (annotate role)
+export KURA_RULES_TOKEN=...                                       # Kura: saved rules (rules role)
 export KITARU_API_URL=https://kitaru.example KITARU_API_KEY=...   # Kitaru
 
 # Scores: fetch one evaluation run, look at it, then write it.
@@ -82,7 +83,7 @@ When two evaluations of one run land on the same Kura identity (two snapshot-mod
 ### Safety
 
 - Kura's URL comes only from `--kura-url` or `KURA_URL`, Kitaru's only from `--kitaru-url` or `KITARU_API_URL`. URLs inside the evaluation file are ignored. Whoever controls the URL receives the token, so the data must never choose it. URLs with embedded credentials, query strings or non-HTTP schemes are refused.
-- Tokens come only from environment variables (`KURA_ADMIN_TOKEN`, else `KURA_TOKEN`; `KITARU_API_KEY`, else `KITARU_API_TOKEN`), never from flags, so they stay out of shell history and `ps`. A ZenML Pro control-plane key (`ZENPROKEY_...`) is refused, because the script does not exchange it for a session token.
+- Tokens come only from environment variables, never from flags. The write-back reads `KURA_ANNOTATE_TOKEN`, else `KURA_TOKEN`, else `KURA_ADMIN_TOKEN`; the rules script reads `KURA_RULES_TOKEN`, else `KURA_TOKEN`, else `KURA_ADMIN_TOKEN`; both read `KITARU_API_KEY`, else `KITARU_API_TOKEN`. Flags are never used for tokens so they stay out of shell history and `ps`. A ZenML Pro control-plane key (`ZENPROKEY_...`) is refused, because the script does not exchange it for a session token.
 - Redirects are never followed; a `3xx` stops the run and names the target, so the token is never sent there.
 - Any status outside `2xx` stops the run. `429` and `503` (and `409`, a manifest conflict, on writes that carry an idempotency key) are retried at most 5 times after `Retry-After` seconds (1 when the header is missing or not a finite number, at most 60).
 - Error messages quote at most 300 characters of the response, with control characters replaced and every token (and any `Bearer ...` value) redacted.
@@ -140,23 +141,24 @@ The shared fixture checks it end to end: Kitaru's real `tool_policy` and `workfl
 
 ### 1. Permissions
 
-**Today.** `POST /v1/annotations`, `PUT /v1/rules/{name}` and `POST /v1/rules/{name}/backfill` need Kura's `admin` role (`ROUTE_POLICY` in `kura-engine/src/auth.rs`). The same role can call `POST /v1/admin/delete`, `/v1/admin/retention`, `/v1/admin/gc` and `/v1/compact`, and delete saved rules. So the machine that runs the write-back script holds a token that can erase traces. Concretely: if that machine is compromised, or the script is pointed at the wrong Kura, the token can delete a customer's whole history, not just add scores.
+Kura has a least-privilege role for each script (`ROUTE_POLICY` in `kura-engine/src/auth.rs`). Each also covers everything `read` covers, because the scripts read before they write (the write-back checks that each trace or thread still exists, and reviewing rules uses `dry-run` and `GET /v1/rules`):
 
-What to do until Kura has a narrower role:
+| Role | Adds on top of `read` | Still cannot |
+|---|---|---|
+| `annotate` | `POST /v1/annotations`, MCP `kura_annotate` | delete, retention, GC, compact, ingest, change rules |
+| `rules` | `POST /v1/rules`, `PUT /v1/rules/{name}`, `DELETE /v1/rules/{name}`, `POST /v1/rules/{name}/backfill` (backfill writes only `rule:<name>` verdicts), and the matching MCP tools | delete, retention, GC, compact, ingest, write other annotations |
 
-- Give the script its own named admin token in `--tokens-file` (say `kitaru-writeback`), so the access log names every request it makes, and nothing else shares the secret.
+`admin` keeps covering both. Concretely: if the machine that runs the write-back is compromised, or the script is pointed at the wrong Kura, its `annotate` token can add or overwrite scores, but `POST /v1/admin/delete` answers `403`, so it cannot erase a customer's history.
+
+Setup:
+
+- Give each script its own named token in `--tokens-file`, with the narrow role: `{"name": "kitaru-writeback", "role": "annotate", ...}` and `{"name": "kitaru-rules", "role": "rules", ...}` (or `--annotate-token` / `--rules-token`). The access log then names every request each script makes, and nothing else shares the secret.
+- Export the token as `KURA_ANNOTATE_TOKEN` for the write-back and `KURA_RULES_TOKEN` for the rules script. Setups that still export `KURA_TOKEN` or `KURA_ADMIN_TOKEN` keep working: each script falls back to them in that order. Neither script ever reads the other's variable.
 - Hand the token only to the job that runs the script, not to a long-running service, and remove the entry from the tokens file (Kura drops it within a second) when the integration is switched off.
 - The Kura token never leaves your network: the script reads from Kitaru and writes to Kura, and Kitaru never sees the Kura token.
 - `dry-run` only needs the `read` role; use a read token for reviewing rules.
 
-**Recommended follow-up (the exact split).** Add two roles to `auth.rs`. Each also covers everything `read` covers, because the scripts read before they write (the write-back checks that each trace or thread still exists, and reviewing rules uses `dry-run` and `GET /v1/rules`):
-
-| Role | Adds on top of `read` | Still cannot |
-|---|---|---|
-| `annotate` | `POST /v1/annotations` | delete, retention, GC, compact, ingest, change rules |
-| `rules` | `POST /v1/rules`, `PUT /v1/rules/{name}`, `DELETE /v1/rules/{name}`, `POST /v1/rules/{name}/backfill` (backfill writes only `rule:<name>` verdicts) | delete, retention, GC, compact, ingest, write other annotations |
-
-`admin` keeps covering both. The change is a new `Role` and `Access` value each, `covers()` treating `annotate` and `rules` as including `read`, the route rows above moved from `Access::Admin`, `annotate`/`rules` accepted in `--tokens-file` (and optionally `--annotate-token` / `--rules-token`), and new rows in the `auth_tests` route-by-role `MATRIX`. The scripts need no change: they read the token from `KURA_TOKEN` when `KURA_ADMIN_TOKEN` is not set.
+Checked against the binary in `tests/test_kura_kitaru_writeback_live.py`: with only `KURA_ANNOTATE_TOKEN` and `KURA_RULES_TOKEN` set, the write-back writes all 32 scores and the rules script saves and backfills, while each token gets `403` from delete, retention, GC, compact, ingest and the other script's write route.
 
 ### 2. Re-evaluation
 
@@ -194,7 +196,6 @@ Kitaru's delete can answer `409 Conflict` when a cohort version, investigation o
 
 ## Known gaps and follow-ups
 
-- The `annotate` and `rules` roles above.
 - Kura accepts annotations for traces and threads with no live spans. Rejecting (or tombstoning) erased ids in `add_annotations` would close the check-then-write window above.
 - Live write-back is session level only until Kitaru evaluations can name a node.
 - Thread sessions and per-trace rules differ for order, presence and count checks (see "When the two agree exactly").

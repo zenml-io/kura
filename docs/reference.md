@@ -26,6 +26,8 @@ Run `kura --help` to inspect the installed binary's options.
 | `--admin-token <TOKEN>` | `KURA_ADMIN_TOKEN` | unset | Bearer token with the `admin` role (every route). Logged as `admin`. |
 | `--read-token <TOKEN>` | `KURA_READ_TOKEN` | unset | Bearer token with the `read` role (read, search, export, tail, MCP read tools). Logged as `read`. |
 | `--ingest-token <TOKEN>` | `KURA_INGEST_TOKEN` | unset | Bearer token with the `ingest` role (`POST /v1/traces`, `POST /v1/ingest` only). Logged as `ingest`. |
+| `--annotate-token <TOKEN>` | `KURA_ANNOTATE_TOKEN` | unset | Bearer token with the `annotate` role (everything `read` covers, plus `POST /v1/annotations` and MCP `kura_annotate`). Logged as `annotate`. |
+| `--rules-token <TOKEN>` | `KURA_RULES_TOKEN` | unset | Bearer token with the `rules` role (everything `read` covers, plus creating, replacing, deleting and backfilling saved rules). Logged as `rules`. |
 | `--tokens-file <PATH>` | `KURA_TOKENS_FILE` | unset | JSON file of named tokens (`{"tokens": [{"name", "role", "token"}]}`), reloaded within a second of a change. See [operations.md](operations.md#named-tokens-from-a-file-rotation-without-downtime). |
 | `--wal-zstd-level <N>` | — | `3` | Zstd compression level for ingested WAL `.krun` files. |
 | `--compact-zstd-level <N>` | — | `6` | Zstd compression level for compacted `.krun` files. |
@@ -60,7 +62,7 @@ Run `kura --help` to inspect the installed binary's options.
 
 ## HTTP endpoints
 
-The **Role** column is the token role a route needs (`admin` covers every role). Kura enforces roles whenever `--listen` is not a loopback address or any token is configured; clients send `Authorization: Bearer <token>`. A missing or unknown token gets `401`, a token with the wrong role gets `403`. On a loopback listener with no tokens configured, every route is open. `public` routes never need a token. See [Lock down authentication](operations.md#lock-down-authentication).
+The **Role** column is the token role a route needs (`admin` covers every role; `annotate` and `rules` also cover `read`). Kura enforces roles whenever `--listen` is not a loopback address or any token is configured; clients send `Authorization: Bearer <token>`. A missing or unknown token gets `401`, a token with the wrong role gets `403`. On a loopback listener with no tokens configured, every route is open. `public` routes never need a token. See [Lock down authentication](operations.md#lock-down-authentication).
 
 ### Ingest
 
@@ -96,14 +98,14 @@ Both ingest routes store each span identity `(trace_id, span_id)` once as far as
 | Method & Path | Role | Description |
 | :--- | :---: | :--- |
 | `GET /v1/annotations` | read | List effective live annotations (one per target, `key`, and `source`), newest commit first. Optional filters: `trace_id`, `thread_id`, `key`. See [Which annotation wins](querying.md#which-annotation-wins). |
-| `POST /v1/annotations` | admin | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
+| `POST /v1/annotations` | annotate | Append one annotation object or an array of up to 1,000 objects (`trace_id`, `span_id`, `thread_id`, `key`, `score`, `label`, `comment`, `source`, `idempotency_key`). |
 | `GET /v1/annotations.parquet` | read | Cached Zstd Parquet snapshot of effective live annotations with `ETag`, `If-Match`, `If-Range`, and HTTP `Range` support. Also supports `HEAD`. |
 | `POST /v1/export` | read | Export matching traces (`{ q?, trace_ids?, format?, limit?, cursor?, sample? }`) as `"jsonl"` (default) or `"parquet"`. Caps per page: 2,000 traces, 50,000 spans, 64 MiB. `"cursor": ""` starts a paged export; the next cursor comes back in the `X-Kura-Next-Cursor` header. |
 | `GET /v1/duckdb/view.sql` | read | Return `CREATE OR REPLACE VIEW` SQL for `kura_spans`, `kura_traces`, `kura_threads`, and `kura_annotations`. Query params: `source` (`http`, `s3`, `local`), `view` (default `kura_spans`), `base_url`. With `source=http` on a server that enforces tokens, the SQL starts with a DuckDB `CREATE OR REPLACE SECRET` that sends `Authorization: Bearer <KURA_READ_TOKEN>`; replace the placeholder with a real token. |
 | `POST /v1/sql` | read | Run one read-only SQL `SELECT` over `kura_spans`, `kura_traces`, `kura_threads`, `kura_annotations` (`--features sql` builds; otherwise `501 Not Implemented` with `{"error": "..."}`). Body `{ sql, limit?, cursor? }`. See [SQL reference](#sql-reference). |
 | `GET /v1/runs` | read | JSON metadata list of all live runs in `CURRENT` (with `http_path`, `s3_uri`, and `local_path`). |
 | `GET /v1/runs/{id}.parquet` | read | Cached HTTP Range (`206 Partial Content`) and `HEAD` endpoint over live `.krun` files. |
-| `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read`; the `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` tools also need `admin` (otherwise they return an MCP tool error). |
+| `POST /mcp` | read | MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`). Every call needs `read` (or a role that covers it); `kura_annotate` also needs `annotate`, and `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `rules` (`admin` covers both; otherwise they return an MCP tool error). |
 
 ### Saved rules
 
@@ -112,12 +114,12 @@ See [Check every new trace with saved rules](querying.md#check-every-new-trace-w
 | Method & Path | Role | Description |
 | :--- | :---: | :--- |
 | `GET /v1/rules` | read | List saved rules: `{ "rules": [...] }`, sorted by name. |
-| `POST /v1/rules` | admin | Create a rule at version 1. Returns `201` with the stored rule, `409` if the name is taken. |
+| `POST /v1/rules` | rules | Create a rule at version 1. Returns `201` with the stored rule, `409` if the name is taken. |
 | `POST /v1/rules/dry-run` | read | What a saved rule (`{ "name" }`) or an unsaved one (`{ "rule": {...} }`) would decide over `window_start_ms`..`window_end_ms`. Optional `limit` (default `100`, max `1000`) and `include_passes`. Returns counts for every judged trace plus the listed verdicts. Writes nothing. `404` when `name` names no saved rule. |
 | `GET /v1/rules/{name}` | read | One rule, or `404`. |
-| `PUT /v1/rules/{name}` | admin | Create or replace. A changed definition bumps `version`; re-sending the same definition keeps it. |
-| `DELETE /v1/rules/{name}` | admin | Delete a rule (`404` if missing). Verdicts it already wrote stay as annotations. |
-| `POST /v1/rules/{name}/backfill` | admin | Judge the rule over existing traces (or threads) and write the verdicts (`404` if missing). Body (all optional): `window_start_ms`, `window_end_ms`, `cursor`, `max_targets` (default `2000`, max `20000`; a call never judges more targets than that). Returns `{ judged, violations, passes, written, next_cursor? }`; pass `next_cursor` back as `cursor` with the same window to continue. |
+| `PUT /v1/rules/{name}` | rules | Create or replace. A changed definition bumps `version`; re-sending the same definition keeps it. |
+| `DELETE /v1/rules/{name}` | rules | Delete a rule (`404` if missing). Verdicts it already wrote stay as annotations. |
+| `POST /v1/rules/{name}/backfill` | rules | Judge the rule over existing traces (or threads) and write the verdicts (`404` if missing). Body (all optional): `window_start_ms`, `window_end_ms`, `cursor`, `max_targets` (default `2000`, max `20000`; a call never judges more targets than that). Returns `{ judged, violations, passes, written, next_cursor? }`; pass `next_cursor` back as `cursor` with the same window to continue. |
 
 ### Admin, UI, and observability
 
@@ -374,7 +376,7 @@ Every `.krun` file stores these 22 columns (also exposed by `kura_spans` in Duck
 
 ## MCP tools summary
 
-All 18 tools are served on both `POST /mcp` and `kura --mcp-stdio`, plus `kura_sql` in builds with `--features sql` (19). Over HTTP, every tool needs a `read` token when tokens are enforced, and `kura_annotate`, `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `admin`; stdio needs no token.
+All 18 tools are served on both `POST /mcp` and `kura --mcp-stdio`, plus `kura_sql` in builds with `--features sql` (19). Over HTTP, every tool needs a `read` token when tokens are enforced, `kura_annotate` needs `annotate`, and `kura_save_rule`, `kura_delete_rule` and `kura_backfill_rule` need `rules` (`admin` covers both); stdio needs no token.
 
 Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`content[0].text` in the `tools/call` result, error messages included) is never longer; the JSON-RPC envelope is not counted. Tools that return trace content or lists default to `32768`, as do `kura_list_rules` and `kura_dry_run_rule`; `kura_stats`, `kura_annotate`, `kura_save_rule`, `kura_delete_rule`, `kura_backfill_rule` and `kura_duckdb_view_sql` default to `4194304`. See [Answer budgets](#mcp-answer-budgets-and-markers).
 
@@ -394,9 +396,9 @@ Every tool takes `max_bytes` (`1024..=4194304`): the tool's text answer (`conten
 - `kura_sql` (`{ sql, limit?, cursor?, max_bytes?, format? }`; `--features sql` builds only; see [`POST /v1/sql`](#sql-reference))
 - `kura_list_rules` (`{ name?, max_bytes? }`)
 - `kura_dry_run_rule` (`{ name? | rule?, window_start_ms?, window_end_ms?, limit?, include_passes?, max_bytes? }`)
-- `kura_save_rule` (`{ rule, backfill?, max_bytes? }`; `admin`)
-- `kura_delete_rule` (`{ name, max_bytes? }`; `admin`)
-- `kura_backfill_rule` (`{ name, window_start_ms?, window_end_ms?, cursor?, max_targets?, max_bytes? }`; `admin`)
+- `kura_save_rule` (`{ rule, backfill?, max_bytes? }`; `rules`)
+- `kura_delete_rule` (`{ name, max_bytes? }`; `rules`)
+- `kura_backfill_rule` (`{ name, window_start_ms?, window_end_ms?, cursor?, max_targets?, max_bytes? }`; `rules`)
 
 ### MCP answer budgets and markers
 

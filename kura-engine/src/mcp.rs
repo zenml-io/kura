@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+use crate::auth::Role;
 use crate::engine::Kura;
 use crate::mcp_budget::{clip_error, fit_with_nonce, pick_nonce, take_budget, BudgetArgs, DEFAULT_MAX_BYTES, MAX_MAX_BYTES};
 use crate::mcp_hints::parse_args;
@@ -22,8 +23,9 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 /// full access because it runs as the local user with direct storage credentials.
 #[derive(Clone, Copy, Debug)]
 pub struct McpAccess {
-    /// `kura_annotate` needs this (admin token on HTTP `/mcp`).
-    pub allow_writes: bool,
+    /// The caller's role. `kura_annotate` needs one that covers [`Role::Annotate`]; the saved-rule
+    /// write tools need one that covers [`Role::Rules`]. Stdio runs as [`Role::Admin`].
+    pub role: Role,
     /// The HTTP server enforces tokens, so generated DuckDB HTTP SQL must carry one.
     pub auth_enforced: bool,
 }
@@ -79,7 +81,7 @@ async fn execute_tool(engine: &Kura, name: &str, mut args: Value, access: McpAcc
         "kura_duckdb_view_sql" => duckdb_view_sql(engine, &args, access, b.max_bytes).await,
         #[cfg(feature = "sql")]
         "kura_sql" => crate::sql_mcp::tool(engine, args, b).await,
-        rule_tool => match crate::rules_mcp::execute(engine, rule_tool, args, access.allow_writes).await {
+        rule_tool => match crate::rules_mcp::execute(engine, rule_tool, args, access.role).await {
             Some(res) => res.and_then(|v| json_answer(v, b.max_bytes)),
             None => Err(format!("unknown MCP tool '{rule_tool}'")),
         },
@@ -88,8 +90,8 @@ async fn execute_tool(engine: &Kura, name: &str, mut args: Value, access: McpAcc
 }
 
 async fn annotate(engine: &Kura, mut args: Value, access: McpAccess) -> Result<Value, String> {
-    if !access.allow_writes {
-        return Err("forbidden: kura_annotate requires an admin token on HTTP /mcp".into());
+    if !access.role.covers(Role::Annotate) {
+        return Err("forbidden: kura_annotate requires an annotate or admin token on HTTP /mcp".into());
     }
     crate::mcp_spans::resolve_step(engine, &mut args).await?;
     let inp: AnnotationInput = parse_args("kura_annotate", args)?;
@@ -118,13 +120,15 @@ pub async fn handle_rpc_value(engine: &Kura, req: Value) -> Option<Value> {
     handle_rpc_value_with_auth(engine, req, true).await
 }
 
-/// Handle one MCP JSON-RPC 2.0 request object with writes allowed or refused.
+/// Handle one MCP JSON-RPC 2.0 request object with writes allowed (as `admin`) or refused (as
+/// `read`).
 pub async fn handle_rpc_value_with_auth(
     engine: &Kura,
     req: Value,
     allow_writes: bool,
 ) -> Option<Value> {
-    handle_rpc_value_with_access(engine, req, McpAccess { allow_writes, auth_enforced: false }).await
+    let role = if allow_writes { Role::Admin } else { Role::Read };
+    handle_rpc_value_with_access(engine, req, McpAccess { role, auth_enforced: false }).await
 }
 
 /// Handle one MCP JSON-RPC 2.0 request object (returns `None` for notifications with no `id`).

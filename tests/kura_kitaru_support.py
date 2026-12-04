@@ -36,6 +36,8 @@ SCRIPT = ROOT / "examples" / "kura_kitaru_importer.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "kura_export.jsonl"
 READ_TOKEN = "test-read-token"
 ADMIN_TOKEN = "test-admin-token"
+ANNOTATE_TOKEN = "test-annotate-token"
+RULES_TOKEN = "test-rules-token"
 THREAD_A, THREAD_B = "thread-trip-001", "thread-misc-002"
 BASE_MS = 1_764_770_000_000
 
@@ -165,12 +167,12 @@ def _free_port() -> int:
 
 
 @contextmanager
-def real_kura(binary: Path) -> Iterator[str]:
-    """Run Kura on a temp `--data-dir` with read and admin tokens; yield its base URL."""
+def real_kura(binary: Path, extra_args: tuple[str, ...] = ()) -> Iterator[str]:
+    """Run Kura on a temp `--data-dir` with read and admin tokens (plus `extra_args`); yield its base URL."""
     port = _free_port()
     with tempfile.TemporaryDirectory() as data_dir:
         proc = subprocess.Popen([str(binary), "--data-dir", data_dir, "--listen", f"127.0.0.1:{port}",
-                                 "--read-token", READ_TOKEN, "--admin-token", ADMIN_TOKEN],
+                                 "--read-token", READ_TOKEN, "--admin-token", ADMIN_TOKEN, *extra_args],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         url = f"http://127.0.0.1:{port}"
         try:

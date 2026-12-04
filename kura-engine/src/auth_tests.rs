@@ -18,6 +18,8 @@ use crate::engine::{Config, Kura};
 pub(crate) const INGEST: &str = "ingest-secret-0001";
 pub(crate) const READ: &str = "read-secret-0002";
 pub(crate) const ADMIN: &str = "admin-secret-0003";
+pub(crate) const ANNOTATE: &str = "annotate-secret-0004";
+pub(crate) const RULES: &str = "rules-secret-0005";
 
 /// One cell: `A` the request is allowed and returns the row's success status, `U` 401, `F` 403.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,55 +30,55 @@ enum Cell {
 }
 use Cell::{A, F, U};
 
-/// Expected result per route for callers with: no token, ingest token, read token, admin token,
-/// plus the exact status an allowed call returns against the seeded fixture (see
+/// Expected result per route for callers with: no token, ingest, read, annotate, rules and admin
+/// tokens (in that order), plus the exact status an allowed call returns against the seeded fixture (see
 /// [`matrix_body`]). `every_router_route_is_classified` fails if the router gains a route that
 /// has no row here (or in `auth::ROUTE_POLICY`).
-const MATRIX: &[(&str, &str, u16, [Cell; 4])] = &[
-    ("GET", "/", 200, [A, A, A, A]),
-    ("GET", "/v1/healthz", 200, [A, A, A, A]),
-    ("GET", "/v1/readyz", 200, [A, A, A, A]),
-    ("GET", "/metrics", 200, [U, F, A, A]),
-    ("GET", "/v1/stats", 200, [U, F, A, A]),
-    ("POST", "/v1/traces", 200, [U, A, F, A]),
-    ("POST", "/v1/ingest", 200, [U, A, F, A]),
-    ("POST", "/v1/compact", 200, [U, F, F, A]),
-    ("POST", "/v1/admin/gc", 200, [U, F, F, A]),
-    ("POST", "/v1/admin/retention", 200, [U, F, F, A]),
-    ("POST", "/v1/admin/delete", 200, [U, F, F, A]),
-    ("GET", "/v1/threads", 200, [U, F, A, A]),
-    ("POST", "/v1/threads/query", 200, [U, F, A, A]),
-    ("POST", "/v1/traces/query", 200, [U, F, A, A]),
-    ("POST", "/v1/traces/diff", 200, [U, F, A, A]),
-    ("POST", "/v1/traces/variants", 200, [U, F, A, A]),
-    ("GET", "/v1/annotations", 200, [U, F, A, A]),
-    ("POST", "/v1/annotations", 200, [U, F, F, A]),
-    ("GET", "/v1/annotations.parquet", 200, [U, F, A, A]),
-    ("HEAD", "/v1/annotations.parquet", 200, [U, F, A, A]),
-    ("POST", "/v1/aggregate", 200, [U, F, A, A]),
-    ("POST", "/v1/export", 200, [U, F, A, A]),
-    ("POST", "/mcp", 200, [U, F, A, A]),
-    ("GET", "/v1/runs", 200, [U, F, A, A]),
-    ("GET", "/v1/runs/{run_file}", 200, [U, F, A, A]),
-    ("HEAD", "/v1/runs/{run_file}", 200, [U, F, A, A]),
-    ("GET", "/v1/duckdb/view.sql", 200, [U, F, A, A]),
-    ("GET", "/v1/traces/{trace_id}", 200, [U, F, A, A]),
-    ("GET", "/v1/traces/{trace_id}/spans/{span_id}/field", 200, [U, F, A, A]),
-    ("GET", "/v1/threads/{thread_id}", 200, [U, F, A, A]),
-    ("POST", "/v1/spans/filter", 200, [U, F, A, A]),
-    ("POST", "/v1/search", 200, [U, F, A, A]),
-    ("GET", "/v1/tail", 200, [U, F, A, A]),
-    ("GET", "/v1/changes", 200, [U, F, A, A]),
-    ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A]),
-    ("GET", "/v1/search/spans", 200, [U, F, A, A]),
-    ("POST", "/v1/sql", SQL_OK, [U, F, A, A]),
-    ("GET", "/v1/rules", 200, [U, F, A, A]),
-    ("POST", "/v1/rules", 201, [U, F, F, A]),
-    ("POST", "/v1/rules/dry-run", 200, [U, F, A, A]),
-    ("GET", "/v1/rules/{name}", 200, [U, F, A, A]),
-    ("PUT", "/v1/rules/{name}", 200, [U, F, F, A]),
-    ("DELETE", "/v1/rules/{name}", 200, [U, F, F, A]),
-    ("POST", "/v1/rules/{name}/backfill", 200, [U, F, F, A]),
+const MATRIX: &[(&str, &str, u16, [Cell; 6])] = &[
+    ("GET", "/", 200, [A, A, A, A, A, A]),
+    ("GET", "/v1/healthz", 200, [A, A, A, A, A, A]),
+    ("GET", "/v1/readyz", 200, [A, A, A, A, A, A]),
+    ("GET", "/metrics", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/stats", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/traces", 200, [U, A, F, F, F, A]),
+    ("POST", "/v1/ingest", 200, [U, A, F, F, F, A]),
+    ("POST", "/v1/compact", 200, [U, F, F, F, F, A]),
+    ("POST", "/v1/admin/gc", 200, [U, F, F, F, F, A]),
+    ("POST", "/v1/admin/retention", 200, [U, F, F, F, F, A]),
+    ("POST", "/v1/admin/delete", 200, [U, F, F, F, F, A]),
+    ("GET", "/v1/threads", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/threads/query", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/traces/query", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/traces/diff", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/traces/variants", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/annotations", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/annotations", 200, [U, F, F, A, F, A]),
+    ("GET", "/v1/annotations.parquet", 200, [U, F, A, A, A, A]),
+    ("HEAD", "/v1/annotations.parquet", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/aggregate", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/export", 200, [U, F, A, A, A, A]),
+    ("POST", "/mcp", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/runs", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/runs/{run_file}", 200, [U, F, A, A, A, A]),
+    ("HEAD", "/v1/runs/{run_file}", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/duckdb/view.sql", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/traces/{trace_id}", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/traces/{trace_id}/spans/{span_id}/field", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/threads/{thread_id}", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/spans/filter", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/search", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/tail", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/changes", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/search/count-by-agent", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/search/spans", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/sql", SQL_OK, [U, F, A, A, A, A]),
+    ("GET", "/v1/rules", 200, [U, F, A, A, A, A]),
+    ("POST", "/v1/rules", 201, [U, F, F, F, A, A]),
+    ("POST", "/v1/rules/dry-run", 200, [U, F, A, A, A, A]),
+    ("GET", "/v1/rules/{name}", 200, [U, F, A, A, A, A]),
+    ("PUT", "/v1/rules/{name}", 200, [U, F, F, F, A, A]),
+    ("DELETE", "/v1/rules/{name}", 200, [U, F, F, F, A, A]),
+    ("POST", "/v1/rules/{name}/backfill", 200, [U, F, F, F, A, A]),
 ];
 
 pub(crate) fn cli_tokens() -> AuthConfig {
@@ -84,6 +86,8 @@ pub(crate) fn cli_tokens() -> AuthConfig {
         admin_token: Some(ADMIN.into()),
         read_token: Some(READ.into()),
         ingest_token: Some(INGEST.into()),
+        annotate_token: Some(ANNOTATE.into()),
+        rules_token: Some(RULES.into()),
         tokens_file: None,
     }
 }
@@ -101,6 +105,8 @@ pub(crate) fn file_tokens(dir: &tempfile::TempDir) -> AuthConfig {
             {"name": "otel-collector", "role": "ingest", "token": INGEST},
             {"name": "dashboards", "role": "read", "token": READ},
             {"name": "ops", "role": "admin", "token": ADMIN},
+            {"name": "kitaru-writeback", "role": "annotate", "token": ANNOTATE},
+            {"name": "kitaru-rules", "role": "rules", "token": RULES},
         ]}),
     );
     AuthConfig { tokens_file: Some(path), ..AuthConfig::default() }
@@ -275,7 +281,7 @@ fn check(cell: Cell, ok: u16, status: u16, ctx: &str) {
 async fn run_matrix(addr: SocketAddr, mode: &str) {
     let fx = seed(addr).await;
     for (method, route, ok, cells) in MATRIX {
-        for (cell, token) in cells.iter().zip([None, Some(INGEST), Some(READ), Some(ADMIN)]) {
+        for (cell, token) in cells.iter().zip([None, Some(INGEST), Some(READ), Some(ANNOTATE), Some(RULES), Some(ADMIN)]) {
             let path = matrix_path(addr, method, route, &fx).await;
             let body = matrix_body(method, route, &fx);
             let (status, resp) = send(addr, method, &path, token, body.as_deref(), false).await;
@@ -309,6 +315,46 @@ fn every_router_route_is_classified() {
     for (method, path, _) in ROUTE_POLICY {
         assert!(inventory.iter().any(|(m, p)| m == method && p == path), "ROUTE_POLICY entry {method} {path} is not a router route");
     }
+    // Each MATRIX row is exactly what `ROUTE_POLICY` plus `Role::covers` give, column by column.
+    for (method, path, _, cells) in MATRIX {
+        let needed = route_access(&Method::from_bytes(method.as_bytes()).unwrap(), path).unwrap().required_role();
+        let roles = [None, Some(Role::Ingest), Some(Role::Read), Some(Role::Annotate), Some(Role::Rules), Some(Role::Admin)];
+        for (cell, role) in cells.iter().zip(roles) {
+            let want = match (needed, role) {
+                (None, _) => A,
+                (Some(_), None) => U,
+                (Some(n), Some(r)) => if r.covers(n) { A } else { F },
+            };
+            assert_eq!(*cell, want, "MATRIX {method} {path} role={role:?} disagrees with ROUTE_POLICY");
+        }
+    }
+}
+
+/// `annotate` and `rules` each add one write power on top of `read` and never reach ingest or
+/// admin; `admin` covers everything.
+#[test]
+fn role_covers_is_least_privilege() {
+    use Role::{Admin, Annotate, Ingest, Read, Rules};
+    let all = [Ingest, Read, Annotate, Rules, Admin];
+    let allowed: &[(Role, &[Role])] = &[
+        (Ingest, &[Ingest]),
+        (Read, &[Read]),
+        (Annotate, &[Read, Annotate]),
+        (Rules, &[Read, Rules]),
+        (Admin, &all),
+    ];
+    for (holder, can) in allowed {
+        for needed in all {
+            assert_eq!(holder.covers(needed), can.contains(&needed), "{holder:?} covering {needed:?}");
+        }
+    }
+    let auth = Authenticator::new(&cli_tokens(), true).unwrap();
+    assert_eq!(auth.identify(&bearer(ANNOTATE)).unwrap().role, Annotate);
+    assert_eq!(&*auth.identify(&bearer(RULES)).unwrap().name, "rules");
+    let err = auth.authorize(&bearer(ANNOTATE), Rules).unwrap_err();
+    assert!(matches!(err, Denial::Forbidden { role: Annotate, needed: Rules, .. }), "{err:?}");
+    let err = auth.authorize(&bearer(RULES), Admin).unwrap_err();
+    assert_eq!(err.status(), 403);
 }
 
 #[tokio::test]
@@ -539,7 +585,7 @@ async fn duckdb_http_sql_carries_auth_placeholder_only_when_enforced() {
 }
 
 #[tokio::test]
-async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
+async fn mcp_read_tools_need_read_and_writes_need_annotate_rules_or_admin() {
     let eng = engine().await;
     let (addr, srv) = spawn(eng.clone(), Authenticator::new(&cli_tokens(), true).unwrap()).await;
     let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string();
@@ -564,25 +610,36 @@ async fn mcp_read_tools_need_read_and_annotate_needs_admin() {
         let body = call(tool, args.clone());
         assert_eq!(send(addr, "POST", "/mcp", None, Some(&body), false).await.0, 401, "{tool}");
         assert_eq!(send(addr, "POST", "/mcp", Some(INGEST), Some(&body), false).await.0, 403, "{tool}");
-        let (status, resp) = send(addr, "POST", "/mcp", Some(READ), Some(&body), true).await;
-        assert_eq!(status, 200, "{tool}: {resp}");
-        assert!(!resp.contains("forbidden"), "{tool} must work with a read token: {resp}");
+        for token in [READ, ANNOTATE, RULES] {
+            let (status, resp) = send(addr, "POST", "/mcp", Some(token), Some(&body), true).await;
+            assert_eq!(status, 200, "{tool} token={token}: {resp}");
+            assert!(!resp.contains("forbidden"), "{tool} must work with token {token}: {resp}");
+        }
     }
+    let forbidden = |resp: &str| resp.contains("\"isError\":true") && resp.contains("forbidden");
     let annotate = call("kura_annotate", json!({"thread_id": "th-x", "key": "triage", "label": "x"}));
-    let (_, as_reader) = send(addr, "POST", "/mcp", Some(READ), Some(&annotate), true).await;
-    assert!(as_reader.contains("\"isError\":true") && as_reader.contains("forbidden"), "{as_reader}");
-    let (_, as_admin) = send(addr, "POST", "/mcp", Some(ADMIN), Some(&annotate), true).await;
-    assert!(as_admin.contains("\"isError\":false"), "{as_admin}");
-    for (tool, args) in [
-        ("kura_save_rule", json!({"rule": matrix_rule("mcp-rule")})),
-        ("kura_backfill_rule", json!({"name": "mcp-rule"})),
-        ("kura_delete_rule", json!({"name": "mcp-rule"})),
-    ] {
-        let body = call(tool, args);
-        let (_, as_reader) = send(addr, "POST", "/mcp", Some(READ), Some(&body), true).await;
-        assert!(as_reader.contains("\"isError\":true") && as_reader.contains("forbidden"), "{tool}: {as_reader}");
-        let (_, as_admin) = send(addr, "POST", "/mcp", Some(ADMIN), Some(&body), true).await;
-        assert!(as_admin.contains("\"isError\":false"), "{tool}: {as_admin}");
+    for token in [READ, RULES] {
+        let (_, resp) = send(addr, "POST", "/mcp", Some(token), Some(&annotate), true).await;
+        assert!(forbidden(&resp), "kura_annotate token={token}: {resp}");
+    }
+    for token in [ANNOTATE, ADMIN] {
+        let (_, resp) = send(addr, "POST", "/mcp", Some(token), Some(&annotate), true).await;
+        assert!(resp.contains("\"isError\":false"), "kura_annotate token={token}: {resp}");
+    }
+    for allowed in [RULES, ADMIN] {
+        for (tool, args) in [
+            ("kura_save_rule", json!({"rule": matrix_rule("mcp-rule")})),
+            ("kura_backfill_rule", json!({"name": "mcp-rule"})),
+            ("kura_delete_rule", json!({"name": "mcp-rule"})),
+        ] {
+            let body = call(tool, args);
+            for denied in [READ, ANNOTATE] {
+                let (_, resp) = send(addr, "POST", "/mcp", Some(denied), Some(&body), true).await;
+                assert!(forbidden(&resp), "{tool} token={denied}: {resp}");
+            }
+            let (_, resp) = send(addr, "POST", "/mcp", Some(allowed), Some(&body), true).await;
+            assert!(resp.contains("\"isError\":false"), "{tool} token={allowed}: {resp}");
+        }
     }
     stop(eng, srv).await;
 }

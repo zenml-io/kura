@@ -74,7 +74,7 @@ struct Cli {
     /// Per-query execution timeout in seconds before returning 504 Gateway Timeout (1..=3600, default 30s).
     #[arg(long, env = "KURA_QUERY_TIMEOUT_SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
     query_timeout_secs: u64,
-    /// Bearer token with every permission: ingest, read, and admin routes (logged as "admin").
+    /// Bearer token with every permission: ingest, read, annotate, rules and admin routes (logged as "admin").
     #[arg(long, env = "KURA_ADMIN_TOKEN", hide_env_values = true)]
     admin_token: Option<String>,
     /// Bearer token that may read, search, export, tail, and use MCP read tools (logged as "read").
@@ -83,6 +83,14 @@ struct Cli {
     /// Bearer token that may only write spans: POST /v1/traces and /v1/ingest (logged as "ingest").
     #[arg(long, env = "KURA_INGEST_TOKEN", hide_env_values = true)]
     ingest_token: Option<String>,
+    /// Bearer token that may do everything --read-token may, plus write annotations: POST
+    /// /v1/annotations and MCP kura_annotate (logged as "annotate"). No ingest or admin routes.
+    #[arg(long, env = "KURA_ANNOTATE_TOKEN", hide_env_values = true)]
+    annotate_token: Option<String>,
+    /// Bearer token that may do everything --read-token may, plus create, change, delete and
+    /// backfill saved rules (logged as "rules"). No ingest or admin routes.
+    #[arg(long, env = "KURA_RULES_TOKEN", hide_env_values = true)]
+    rules_token: Option<String>,
     /// JSON file of named tokens ({"tokens": [{"name", "role", "token"}]}), re-read when it changes.
     #[arg(long, env = "KURA_TOKENS_FILE")]
     tokens_file: Option<PathBuf>,
@@ -178,6 +186,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_token: cli.admin_token.clone(),
         read_token: cli.read_token,
         ingest_token: cli.ingest_token,
+        annotate_token: cli.annotate_token,
+        rules_token: cli.rules_token,
         tokens_file: cli.tokens_file,
     };
     let cfg = Config {
@@ -275,9 +285,13 @@ mod tests {
     #[test]
     fn token_flags_hide_env_values_in_help() {
         let cmd = Cli::command();
-        for id in ["admin_token", "read_token", "ingest_token", "s3_secret_key"] {
+        for id in ["admin_token", "read_token", "ingest_token", "annotate_token", "rules_token", "s3_secret_key"] {
             let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
             assert!(arg.is_hide_env_values_set(), "--{id} must set hide_env_values");
+        }
+        for (id, env) in [("annotate_token", "KURA_ANNOTATE_TOKEN"), ("rules_token", "KURA_RULES_TOKEN")] {
+            let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap();
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "--{id}");
         }
     }
 

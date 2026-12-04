@@ -38,8 +38,8 @@ RULE_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("KURA_URL", "KURA_ADMIN_TOKEN", "KURA_TOKEN", "KITARU_API_URL", "KITARU_API_KEY",
-                 "KITARU_API_TOKEN"):
+    for name in ("KURA_URL", "KURA_ADMIN_TOKEN", "KURA_TOKEN", "KURA_ANNOTATE_TOKEN", "KURA_RULES_TOKEN",
+                 "KITARU_API_URL", "KITARU_API_KEY", "KITARU_API_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -261,6 +261,24 @@ def test_urls_come_only_from_flags_or_environment(monkeypatch: pytest.MonkeyPatc
             wb.kura_service(bad)
     with pytest.raises(http.HTTPFailure, match="KITARU_API_URL"):
         wb.kitaru_service(None)
+
+
+@pytest.mark.parametrize(("script", "narrow"), [(wb, "KURA_ANNOTATE_TOKEN"), (rules, "KURA_RULES_TOKEN")])
+def test_least_privilege_token_wins_and_admin_token_still_works(script: Any, narrow: str,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    assert script.kura_service(None).token_env == narrow  # nothing set: the hint names the narrow role
+    monkeypatch.setenv("KURA_ADMIN_TOKEN", "admin-1")
+    assert (script.kura_service(None).token, script.kura_service(None).token_env) == ("admin-1", "KURA_ADMIN_TOKEN")
+    monkeypatch.setenv("KURA_TOKEN", "generic-1")
+    assert script.kura_service(None).token == "generic-1"
+    monkeypatch.setenv(narrow, "narrow-1")
+    service = script.kura_service(None)
+    assert (service.token, service.token_env) == ("narrow-1", narrow)
+    other = "KURA_RULES_TOKEN" if narrow == "KURA_ANNOTATE_TOKEN" else "KURA_ANNOTATE_TOKEN"
+    monkeypatch.delenv(narrow)
+    monkeypatch.delenv("KURA_TOKEN")
+    monkeypatch.setenv(other, "other-role-1")
+    assert script.kura_service(None).token == "admin-1"  # the other script's role is never borrowed
 
 
 def test_urls_inside_the_snapshot_are_never_used() -> None:

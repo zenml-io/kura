@@ -20,8 +20,8 @@ can reach Kura (a hosted Kitaru usually cannot) and needs only `httpx`.
     uv run examples/kura_kitaru_writeback.py write --job "$JOB_ID"
 
 URLs come only from `--kura-url` / `KURA_URL` and `--kitaru-url` / `KITARU_API_URL`.
-Tokens come only from `KURA_ADMIN_TOKEN` (or `KURA_TOKEN`) and `KITARU_API_KEY`
-(or `KITARU_API_TOKEN`). Every decision is written down in `docs/kitaru-writeback.md`.
+Tokens come only from `KURA_ANNOTATE_TOKEN` (else `KURA_TOKEN`, else `KURA_ADMIN_TOKEN`)
+and `KITARU_API_KEY` (or `KITARU_API_TOKEN`). Every decision is written down in `docs/kitaru-writeback.md`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,8 @@ from kura_kitaru_http import (  # noqa: E402
 )
 
 KURA_URL_ENV, DEFAULT_KURA_URL = "KURA_URL", "http://127.0.0.1:18095"
-KURA_TOKEN_ENVS = ("KURA_ADMIN_TOKEN", "KURA_TOKEN")
+# A least-privilege `annotate` token first; `KURA_ADMIN_TOKEN` still works for older setups.
+KURA_TOKEN_ENVS = ("KURA_ANNOTATE_TOKEN", "KURA_TOKEN", "KURA_ADMIN_TOKEN")
 KITARU_URL_ENV = "KITARU_API_URL"
 KITARU_TOKEN_ENVS = ("KITARU_API_KEY", "KITARU_API_TOKEN")
 CONTROL_PLANE_KEY_PREFIX = "ZENPROKEY_"
@@ -393,7 +394,7 @@ def batches(planned: list[Planned], run_id: str, size: int = MAX_BATCH) -> list[
 def kura_service(url: str | None) -> Service:
     name, token = env_token(KURA_TOKEN_ENVS)
     return Service("Kura", resolve_base_url(url, KURA_URL_ENV, DEFAULT_KURA_URL, "--kura-url"),
-                   token, name or KURA_TOKEN_ENVS[0], "admin role (needed for POST /v1/annotations)")
+                   token, name or KURA_TOKEN_ENVS[0], "annotate or admin role (needed for POST /v1/annotations)")
 
 
 def kitaru_service(url: str | None) -> Service:

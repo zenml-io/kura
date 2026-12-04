@@ -183,13 +183,15 @@ Kura checks bearer tokens itself. Clients send `Authorization: Bearer <token>`. 
 
 ### Roles
 
-Each token has exactly one role:
+Each token has exactly one role. `annotate` and `rules` also cover everything `read` covers, because their clients read before they write; neither can erase data, so a leaked write-back token cannot delete a customer's history:
 
 | Role | Can do | Typical holder |
 | :--- | :--- | :--- |
 | `ingest` | Write spans: `POST /v1/traces`, `POST /v1/ingest`. Cannot read anything back. | OpenTelemetry collectors and agent SDKs |
 | `read` | Every read route: search, trace and thread fetches, pattern queries, aggregate, export, `/v1/tail`, annotation reads, `/v1/runs`, DuckDB views, `/v1/stats`, `/metrics`, and MCP read tools. Cannot write. | Dashboards, DuckDB users, coding agents over MCP |
-| `admin` | Everything `ingest` and `read` can do, plus compaction, GC, retention, deletes, and annotation writes (`POST /v1/annotations`, MCP `kura_annotate`). | Operators, evaluation jobs that write scores |
+| `annotate` | Everything `read` can do, plus annotation writes (`POST /v1/annotations`, MCP `kura_annotate`). Cannot ingest, change rules, compact, run GC or retention, or delete. | Evaluation jobs that write scores, such as the [Kitaru write-back](kitaru-writeback.md) |
+| `rules` | Everything `read` can do, plus saved-rule writes: `POST /v1/rules`, `PUT` and `DELETE /v1/rules/{name}`, `POST /v1/rules/{name}/backfill` (backfill writes only `rule:<name>` verdicts), and the matching MCP tools. Cannot ingest, write other annotations, compact, run GC or retention, or delete. | Jobs that keep saved rules in sync, such as the [Kitaru rules export](kitaru-writeback.md) |
+| `admin` | Everything the other roles can do, plus compaction, GC, retention and deletes. | Operators |
 
 Only three routes never need a token, because none of them returns or accepts trace content: `GET /v1/healthz`, `GET /v1/readyz` (for load balancers), and `GET /` (the static UI page). The UI page's own API calls do need a token, and the built-in UI cannot send one. So whenever tokens are enforced (off loopback, or on loopback once any token is configured) the UI's data panels get `401` unless something in front of Kura, such as a reverse proxy, adds the header. See [`reference.md`](reference.md#http-endpoints) for the role each route needs.
 
@@ -206,7 +208,7 @@ export KURA_ADMIN_TOKEN="$(openssl rand -hex 32)"
 kura --listen 0.0.0.0:18095 --data-dir /var/lib/kura
 ```
 
-The flags are `--ingest-token`, `--read-token`, and `--admin-token` (environment variables `KURA_INGEST_TOKEN`, `KURA_READ_TOKEN`, `KURA_ADMIN_TOKEN`). The access log names these tokens `ingest`, `read`, and `admin`.
+The flags are `--ingest-token`, `--read-token`, `--annotate-token`, `--rules-token` and `--admin-token` (environment variables `KURA_INGEST_TOKEN`, `KURA_READ_TOKEN`, `KURA_ANNOTATE_TOKEN`, `KURA_RULES_TOKEN`, `KURA_ADMIN_TOKEN`). Set only the ones you need. The access log names these tokens after their role: `ingest`, `read`, `annotate`, `rules`, and `admin`.
 
 Once you configure any token, Kura enforces tokens on loopback too.
 
@@ -219,15 +221,17 @@ For more than one token per role, or to rotate tokens without a restart, point `
   "tokens": [
     { "name": "otel-collector", "role": "ingest", "token": "…long random secret…" },
     { "name": "grafana", "role": "read", "token": "…long random secret…" },
-    { "name": "eval-swarm", "role": "admin", "token": "…long random secret…" }
+    { "name": "kitaru-writeback", "role": "annotate", "token": "…long random secret…" },
+    { "name": "kitaru-rules", "role": "rules", "token": "…long random secret…" },
+    { "name": "ops", "role": "admin", "token": "…long random secret…" }
   ]
 }
 ```
 
 Rules Kura checks when it loads the file:
 
-- `name` is 1–64 characters of `A-Z a-z 0-9 . _ -`, and is unique (also against the `admin` / `read` / `ingest` names of any flag tokens).
-- `role` is `ingest`, `read`, or `admin`.
+- `name` is 1–64 characters of `A-Z a-z 0-9 . _ -`, and is unique (also against the `admin` / `read` / `ingest` / `annotate` / `rules` names of any flag tokens).
+- `role` is `ingest`, `read`, `annotate`, `rules`, or `admin`.
 - `token` is printable ASCII with no spaces, and no two tokens share a secret.
 
 Kura refuses to start if the file is missing, invalid, or larger than 1 MiB, and it checks this before it opens storage, so a typo never fences out a running writer. While running, Kura re-reads the file at most once per second and reloads it when its contents change (it compares a hash of the bytes, not the modification time, so a same-length edit that keeps the old timestamp is still picked up). To rotate a token:
