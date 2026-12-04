@@ -72,7 +72,8 @@ pub struct RuleVerdict {
     pub verdict: String,
     /// Whether the pattern itself matched (before `match_means` turns it into a verdict).
     pub matched: bool,
-    /// 0-based step (trace order) of the span that broke the rule, when there is one.
+    /// 1-based step number (`step_order`, as `kura_get_trace` shows it) of the span that broke the
+    /// rule, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,33 +244,14 @@ impl StepAttrs for Span {
     }
 }
 
-/// Put a trace's spans in the trajectory step order: start time, then tree depth (parents before
-/// children), then span hash.
-fn step_order(mut spans: Vec<Span>) -> Vec<Span> {
-    let by_id: HashMap<u128, usize> = spans.iter().enumerate().map(|(i, s)| (s.span_id.0, i)).collect();
-    let depth = |i: usize| {
-        let (mut d, mut cur) = (0usize, i);
-        while let Some(p) = spans[cur].parent_span_id {
-            match by_id.get(&p.0) {
-                Some(&pi) if pi != cur && d < spans.len() => (d, cur) = (d + 1, pi),
-                _ => return d + 1, // orphan: its parent is missing, so it sits one below a root
-            }
-        }
-        d
-    };
-    let mut keyed: Vec<((i64, usize, u64), usize)> = (0..spans.len()).map(|i| ((spans[i].start_time_ms, depth(i), hash_span_id64(spans[i].span_id)), i)).collect();
-    keyed.sort_unstable();
-    let mut slots: Vec<Option<Span>> = spans.drain(..).map(Some).collect();
-    keyed.into_iter().filter_map(|(_, i)| slots[i].take()).collect()
-}
-
 fn describe(p: &SpanPredicate) -> String {
     let fields = [("agent", &p.agent), ("status", &p.status), ("span_type", &p.span_type), ("tool_name", &p.tool_name), ("model", &p.model), ("name", &p.name)];
     let parts: Vec<String> = fields.iter().filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}"))).collect();
     if parts.is_empty() { "any span".into() } else { parts.join(",") }
 }
 
-/// The step that explains a verdict, and why. `None` when the pattern has no single culprit.
+/// The index into `steps` (step order) that explains a verdict, and why. `None` when the pattern
+/// has no single culprit.
 fn witness(pattern: &TracePatternQuery, matched: bool, hit: Option<&TracePatternHit>, steps: &[Span]) -> (Option<usize>, String) {
     let first = |p: &SpanPredicate| steps.iter().position(|s| pred_matches(s, p));
     let first_child = |p: &SpanPredicate| steps.iter().position(|s| s.parent_span_id.is_some() && pred_matches(s, p));
@@ -337,9 +319,11 @@ async fn finish(io: &RunIo, manifest: &Manifest, rule: &SavedRule, judged: Vec<J
         let (mut step, mut span_id, mut why) = (None, None, if j.matched { "pattern matched".to_string() } else { "pattern did not match".to_string() });
         if let (Some(tid), Some(pattern)) = (j.trace, rule.traces.as_ref()) {
             if violation && explain {
-                let steps = step_order(crate::trace_load::execute_trace_detail_query(io, manifest, tid).await?);
+                // `step_order` is the one step order (and 1-based numbering) of `kura_get_trace` etc.
+                let spans = crate::trace_load::execute_trace_detail_query(io, manifest, tid).await?;
+                let (numbers, steps): (Vec<u32>, Vec<Span>) = crate::step_order::into_steps(spans).into_iter().map(|st| (st.step, st.span)).unzip();
                 let (s, w) = witness(pattern, j.matched, j.hit.as_ref(), &steps);
-                step = s;
+                step = s.and_then(|i| numbers.get(i)).map(|&n| n as usize);
                 span_id = s.and_then(|i| steps.get(i)).map(|sp| sp.span_id.to_ulid_string());
                 why = w;
             }

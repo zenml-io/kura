@@ -3,7 +3,8 @@
 //!
 //! Supported syntax:
 //! - Boolean: `AND` (implicit between adjacent clauses), `OR`, `NOT` / `-term`, `( ... )`
-//! - Exact words & identifiers: `timeout`, `rate_limit_exceeded`, `claude-opus-4-6`
+//! - Exact words & identifiers: `timeout`, `rate_limit_exceeded`, `claude-opus-4-6` (JSON escapes
+//!   `\n`, `\r`, `\t` in stored text are word breaks, see `text_escape.rs`)
 //! - Quoted exact phrases: `"I cannot help with that"`
 //! - Wildcards: `rate_limit*` (FST prefix range scan), `*watchdog*` (explicit infix scan)
 //! - Text field scopes: `prompt:`, `completion:`, `tool:`, `error:` (`status:error AND ...`)
@@ -929,6 +930,12 @@ fn classify_phrase_fragments(phrase_lower: &str) -> Vec<PhraseFragKind> {
         }
         if tok.len() > 64 {
             out.push(PhraseFragKind::Infix(tok[..64].to_string()));
+            continue;
+        }
+        // After `\` the leading `n`/`r`/`t` may be a JSON escape letter (indexed as a separator,
+        // `text_escape`) or a plain letter after an escaped `\\`; only substring terms cover both.
+        if s > 0 && bytes[s - 1] == b'\\' && crate::text_escape::is_ws_escape_letter(bytes[s]) {
+            out.push(PhraseFragKind::Infix(tok.to_string()));
             continue;
         }
         let left_bounded = s > 0;

@@ -313,9 +313,10 @@ const IDENTS: &[&str] = &[
 /// ASCII `k`), titlecase digraph, combining marks, and separator-only runs.
 const EDGE_TEXT: &[&str] = &[
     "İSTANBUL", "ΣΟΦΙΑΣ", "Straße", "\u{212A}elvin", "ǅungla", "cafe\u{0301}", "___", "a-", "-b-", "::x::",
-    "RATE_LIMIT_EXCEEDED", "Claude-Opus-4-6",
+    "RATE_LIMIT_EXCEEDED", "Claude-Opus-4-6", r"line1\nwatchdog\ttimeout", r"C:\\new\\rate", r"x\\\nalpha\r\n",
 ];
-const PHRASES: &[&str] = &["I cannot help with that", "cannot help", "rate limit", "stalled worker"];
+const PHRASES: &[&str] =
+    &["I cannot help with that", "cannot help", "rate limit", "stalled worker", r"1\nwatchdog", r"\nalpha"];
 const AGENTS: &[&str] = &["support-triage", "code-reviewer", "sql-analyst"];
 const STATUSES: &[&str] = &["ok", "error", "timeout"];
 const MODELS: &[&str] = &["claude-opus-4-6", "gpt-5.4", "gemini-2.5-pro"];
@@ -560,6 +561,8 @@ async fn metamorphic_search_is_invariant_to_run_layout() {
 
 use std::collections::HashSet;
 
+use crate::ref_model::{is_sep, ref_lower, ref_tokens};
+
 #[derive(Clone, Debug)]
 pub(crate) enum RefMatch {
     Exact(String),
@@ -589,85 +592,6 @@ pub(crate) enum RefNode {
     And(Box<RefNode>, Box<RefNode>),
     Or(Box<RefNode>, Box<RefNode>),
     Not(Box<RefNode>),
-}
-
-fn ref_lower(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_ascii() {
-                c.to_ascii_lowercase()
-            } else if c == '\u{0130}' {
-                'i'
-            } else if c == '\u{03A3}' {
-                '\u{03C3}'
-            } else {
-                c.to_lowercase().next().unwrap_or(c)
-            }
-        })
-        .collect()
-}
-
-fn is_sep(b: u8) -> bool {
-    matches!(b, b'_' | b'-' | b'.' | b'/' | b':')
-}
-
-fn ref_tokens(lower: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let b = lower.as_bytes();
-    // Alphanumeric runs (with 128-byte windows, step 65, for very long runs).
-    let mut i = 0;
-    while i < b.len() {
-        if !b[i].is_ascii_alphanumeric() {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && b[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let run = &lower[s..i];
-        if run.len() <= 128 {
-            out.insert(run.to_string());
-        } else {
-            let mut p = 0;
-            loop {
-                let e = (p + 128).min(run.len());
-                out.insert(run[p..e].to_string());
-                if e == run.len() {
-                    break;
-                }
-                p += 65;
-            }
-        }
-    }
-    // Compound identifiers and their `/`/`:` parts.
-    let ok_ident = |t: &str| {
-        t.len() >= 3 && t.bytes().any(is_sep) && t.bytes().any(|c| c.is_ascii_alphabetic())
-    };
-    let mut j = 0;
-    while j < b.len() {
-        if !(b[j].is_ascii_alphanumeric() || is_sep(b[j])) {
-            j += 1;
-            continue;
-        }
-        let s = j;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || is_sep(b[j])) {
-            j += 1;
-        }
-        let whole = lower[s..j].trim_matches(|c: char| c.is_ascii() && is_sep(c as u8));
-        if whole.len() <= 64 && ok_ident(whole) {
-            out.insert(whole.to_string());
-            if whole.contains('/') || whole.contains(':') {
-                for part in whole.split(['/', ':']) {
-                    let p = part.trim_matches(|c: char| c.is_ascii() && is_sep(c as u8));
-                    if p.len() < whole.len() && ok_ident(p) {
-                        out.insert(p.to_string());
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Classify a raw term per the documented query syntax (`search.rs` module docs).
@@ -716,7 +640,8 @@ fn ref_field_match(text: Option<&str>, m: &RefMatch) -> bool {
         RefMatch::Phrase(s) => lower.contains(s.as_str()),
         RefMatch::Exact(x) => ref_tokens(&lower).contains(x),
         RefMatch::Prefix(p) => ref_tokens(&lower).iter().any(|tok| tok.starts_with(p.as_str())),
-        RefMatch::Infix(x) => ref_tokens(&lower).iter().any(|tok| tok.contains(x.as_str())),
+        // `*x*` with an alphanumeric `x` is a plain substring match of the raw text (DuckDB `contains`).
+        RefMatch::Infix(x) => lower.contains(x.as_str()),
     }
 }
 
@@ -755,9 +680,10 @@ const QUERY_TERMS: &[&str] = &[
     "claude-opus-4-6", "anthropic/claude-opus-4-6", "_rate_limit_exceeded_", "db_lock_wait_timeout",
     "code", "retry42", "a", "ab", "istanbul", "İstanbul", "σοφιασ", "straße", "kelvin", "elvin",
     "ǆungla", "watchdogwatchdog", "abcdefghijabcdefghij", "RATE_LIMIT_EXCEEDED", "Claude-Opus-4-6",
+    "nwatchdog", "ttimeout", "new", "nalpha", "rate",
 ];
 const QUERY_PREFIXES: &[&str] = &["rate_lim", "rate_limit", "claude-op", "watch", "ret", "caf", "pre.ra", "x", "upstream"];
-const QUERY_INFIXES: &[&str] = &["watchdog", "limit", "heck", "ancel", "pus-4", "afé", "imit_ex"];
+const QUERY_INFIXES: &[&str] = &["watchdog", "limit", "heck", "ancel", "pus-4", "afé", "imit_ex", "nwatch", "nalph"];
 
 fn ref_random_clause(rng: &mut Rng) -> (String, RefNode) {
     let scopes = [
@@ -785,7 +711,8 @@ fn ref_random_clause(rng: &mut Rng) -> (String, RefNode) {
         }
         5 => {
             let p = *rng.pick(PHRASES);
-            (format!("{sp}\"{p}\""), RefNode::Text(sc, ref_matcher(p, true)))
+            // The query parser unescapes `\x` inside quotes, so a literal backslash is typed twice.
+            (format!("{sp}\"{}\"", p.replace('\\', r"\\")), RefNode::Text(sc, ref_matcher(p, true)))
         }
         6 => {
             let a = *rng.pick(AGENTS);

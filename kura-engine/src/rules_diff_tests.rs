@@ -347,8 +347,9 @@ async fn thread_rules_and_any_child_witnesses_match_the_reference() {
         let culprit = st.iter().position(|s| s.parent_span_id.is_some() && s.status == "error");
         assert_eq!(v.is_violation(), culprit.is_some(), "{v:?}");
         if let Some(i) = culprit {
-            assert_eq!((v.step, v.span_id.clone()), (Some(i), Some(st[i].span_id.to_ulid_string())), "{v:?}");
-            assert!(v.comment.contains(&format!("(step {i}, span {})", st[i].span_id.to_ulid_string())), "{}", v.comment);
+            // Step numbers count from 1, as `kura_get_trace` shows them (`[S1]`, `[S2]`, ...).
+            assert_eq!((v.step, v.span_id.clone()), (Some(i + 1), Some(st[i].span_id.to_ulid_string())), "{v:?}");
+            assert!(v.comment.contains(&format!("(step {}, span {})", i + 1, st[i].span_id.to_ulid_string())), "{}", v.comment);
             named += 1;
         }
     }

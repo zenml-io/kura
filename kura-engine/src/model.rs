@@ -691,8 +691,7 @@ pub enum ExportFormat {
 }
 
 /// Request payload for `POST /v1/export` (turn search hits or trace IDs into an eval dataset).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ExportRequest {
     #[serde(default)]
     pub q: Option<String>,
@@ -707,6 +706,42 @@ pub struct ExportRequest {
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<crate::cursor::SampleSpec>,
+    /// True when JSON explicitly sent `"trace_ids": [...]`, so `"trace_ids": []` exports 0 traces
+    /// instead of falling back to all live traces.
+    #[serde(skip)]
+    pub(crate) trace_ids_explicit: bool,
+}
+
+impl<'de> Deserialize<'de> for ExportRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawExportRequest {
+            #[serde(default)]
+            q: Option<String>,
+            #[serde(default)]
+            trace_ids: Option<Vec<String>>,
+            #[serde(default)]
+            format: ExportFormat,
+            #[serde(default = "default_export_limit")]
+            limit: usize,
+            #[serde(default)]
+            cursor: Option<String>,
+            #[serde(default)]
+            sample: Option<crate::cursor::SampleSpec>,
+        }
+        let raw = RawExportRequest::deserialize(deserializer)?;
+        let trace_ids_explicit = raw.trace_ids.is_some();
+        Ok(Self {
+            q: raw.q,
+            trace_ids: raw.trace_ids.unwrap_or_default(),
+            format: raw.format,
+            limit: raw.limit,
+            cursor: raw.cursor,
+            sample: raw.sample,
+            trace_ids_explicit,
+        })
+    }
 }
 
 pub use crate::span_wire::SpanDetailWireOut;

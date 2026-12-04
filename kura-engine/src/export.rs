@@ -3,6 +3,7 @@
 //!
 //! Without `cursor` and `sample` the request behaves exactly as before: `trace_ids` first, then
 //! the newest `q` matches, at most `limit` traces, and an error when a safety ceiling is hit.
+//! With neither `q` nor `trace_ids` (`{}`), every live trace matches, newest first.
 //! With `cursor` (send `""` for the first page) a page instead ends cleanly before the trace
 //! that would cross a ceiling, and the response carries `X-Kura-Next-Cursor` until the last page.
 //! The ceilings are checked against the bytes actually sent: each trace's JSONL lines are encoded
@@ -44,11 +45,11 @@ struct Selection {
     more: bool,
 }
 
-fn export_kind(req: &ExportRequest) -> CursorKind {
-    match (req.sample.is_some(), req.trace_ids.is_empty()) {
+fn export_kind(req: &ExportRequest, has_query: bool) -> CursorKind {
+    match (req.sample.is_some(), !req.trace_ids.is_empty() || (req.trace_ids_explicit && !has_query)) {
         (true, _) => CursorKind::ExportSample,
-        (false, false) => CursorKind::ExportIds,
-        (false, true) => CursorKind::ExportSearch,
+        (false, true) => CursorKind::ExportIds,
+        (false, false) => CursorKind::ExportSearch,
     }
 }
 
@@ -89,14 +90,18 @@ impl Kura {
     pub async fn export_page(&self, req: &ExportRequest) -> Result<ExportPage> {
         self.run_guarded_query(async {
             let limit = req.limit.clamp(1, MAX_EXPORT_TRACES);
-            let q = req.q.as_deref().filter(|q| !q.trim().is_empty());
+            // Neither `q` nor `trace_ids` exports every live trace; an explicit `"trace_ids": []` exports 0.
+            let q = match req.q.as_deref().filter(|q| !q.trim().is_empty()) {
+                None if !req.trace_ids_explicit && req.trace_ids.is_empty() => Some(""),
+                q => q,
+            };
             let paged = req.cursor.is_some() || req.sample.is_some();
             if paged && q.is_some() && !req.trace_ids.is_empty() {
                 return Err(KuraError::InvalidInput(
                     "cursor and sample need either q or trace_ids, not both".into(),
                 ));
             }
-            let kind = export_kind(req);
+            let kind = export_kind(req, q.is_some());
             let query = cursor::query_hash(kind, req)?;
             let (pos, now_ms) = match req.cursor.as_deref().filter(|c| !c.is_empty()) {
                 Some(c) => {

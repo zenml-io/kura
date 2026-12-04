@@ -6,7 +6,8 @@
 //!   - `b'p'` (`prompt`), `b'c'` (`completion`), `b't'` (`tool_io_text`):
 //!     lowercase alphanumeric tokens (with 128B/65B sliding windows for exact DuckDB substring
 //!     parity) PLUS whole compound identifiers (`rate_limit_exceeded`, `claude-opus-4-6`, etc.,
-//!     skipping pure numbers/floats).
+//!     skipping pure numbers/floats). JSON escapes `\n`/`\r`/`\t` split words, plus one glued
+//!     substring-only term per escape (`text_escape.rs`).
 //!   - `b'a'` (`attributes_json`): flattened `path=value` leaf equality terms (`customer.tier=enterprise`).
 //! - `posting_offsets: Vec<(u32, u32)>` pointing into `postings_blob` so cold queries fetch ONLY
 //!   the compact dictionary + the few matching Roaring bitmaps (instead of all 56+ MB of postings).
@@ -27,6 +28,7 @@ use crate::model::{AgentCount, KuraError, Result, Span};
 use crate::run::RunRef;
 use crate::sidecar_guard::{decode_sidecar_zstd, open_verified_fst, postings_window_offset};
 use crate::store::RunIo;
+use crate::text_escape;
 
 const MAX_WINDOW_BYTES: usize = 128;
 const WINDOW_STEP_BYTES: usize = 65; // 63-byte overlap guarantees every <=64-byte substring fits
@@ -162,16 +164,22 @@ fn index_field_tokens(
     map: &mut HashMap<Vec<u8>, RoaringBitmap>,
 ) {
     let lower = lower_like_duckdb(text);
+    // JSON escapes (`\n`, `\r`, `\t`) split words; see `text_escape` for the rule and glued terms.
+    let letters = text_escape::ws_escape_letters(lower.as_bytes());
+    let masked = (!letters.is_empty()).then(|| text_escape::mask_letters(&lower, &letters));
+    let scan = masked.as_deref().unwrap_or(&lower);
     const MIN_DEDUP_BYTES: usize = 1024;
     if lower.len() < MIN_DEDUP_BYTES {
-        visit_index_terms(&lower, |term| {
-            insert_prefixed_term(field, term, row_ord, map)
-        });
+        visit_index_terms(scan, |term| insert_prefixed_term(field, term, row_ord, map));
+        text_escape::visit_glued_terms(&lower, &letters, |term| insert_prefixed_term(field, term, row_ord, map));
         return;
     }
 
     let mut terms = HashSet::new();
-    visit_index_terms(&lower, |term| {
+    visit_index_terms(scan, |term| {
+        terms.insert(term);
+    });
+    text_escape::visit_glued_terms(&lower, &letters, |term| {
         terms.insert(term);
     });
     for term in terms {
