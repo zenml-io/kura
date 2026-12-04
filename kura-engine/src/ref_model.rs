@@ -151,4 +151,3 @@ pub(crate) fn ref_tokens(lower: &str) -> HashSet<String> {
     }
     out
 }
-

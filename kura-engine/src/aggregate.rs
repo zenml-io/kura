@@ -14,7 +14,7 @@ use roaring::RoaringBitmap;
 
 use crate::aggregate_util::{
     build_ordinal_threads, build_ordinal_traces, dict_val, dict_val_u32, percentile_sorted,
-    trace_sample_key, DurationSample,
+    span_sample_key, trace_sample_key, DurationSample,
 };
 use crate::attr_metrics::{AttrMetricsAccum, AttrMetricsPlan};
 use crate::catalog::{effective_annotations, load_all_annotations, Manifest};
@@ -489,7 +489,7 @@ impl GroupAccum {
     }
 
     fn compute_metrics(&mut self) -> GroupMetrics {
-        let durations = self.durations.sorted();
+        let durations = self.durations.take_sorted();
         let p50 = percentile_sorted(&durations, 0.50);
         let p95 = percentile_sorted(&durations, 0.95);
         let p99 = percentile_sorted(&durations, 0.99);
@@ -837,11 +837,7 @@ pub(crate) async fn execute_aggregate_query(
                         continue;
                     }
                 }
-                let ord_traces = if ann_lookup.is_some() {
-                    build_ordinal_traces(&routes, n_rows)
-                } else {
-                    Vec::new()
-                };
+                let ord_traces = build_ordinal_traces(&routes, n_rows);
                 let ord_threads = if ann_lookup.is_some() {
                     build_ordinal_threads(&routes, n_rows)
                 } else {
@@ -924,7 +920,7 @@ pub(crate) async fn execute_aggregate_query(
                         .entry(gkey)
                         .or_insert_with(|| GroupAccum::new(score_keys_lower.len()));
                     acc.record(
-                        sh,
+                        span_sample_key(tid, sh),
                         cols.duration_ms[idx],
                         is_error_status(status),
                         i64::from(cols.input_tokens[idx]),

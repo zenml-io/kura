@@ -84,15 +84,21 @@ impl DurationSample {
         }
     }
 
-    /// The kept durations, ascending.
-    pub(crate) fn sorted(&self) -> Vec<i64> {
-        let mut v: Vec<i64> = self.heap.iter().map(|&(_, d)| d).collect();
+    /// Drain the kept durations, ascending.
+    pub(crate) fn take_sorted(&mut self) -> Vec<i64> {
+        let mut v: Vec<i64> = std::mem::take(&mut self.heap).into_iter().map(|(_, d)| d).collect();
         v.sort_unstable();
         v
     }
 }
 
-/// Entity hash of a trace for `DurationSample`: both halves of its 128-bit id.
+/// Entity hash of a trace for `DurationSample`: non-symmetric mix of both 64-bit halves.
 pub(crate) fn trace_sample_key(tid: TraceId) -> u64 {
-    (tid.0 as u64) ^ ((tid.0 >> 64) as u64).rotate_left(32)
+    mix64((tid.0 as u64) ^ mix64((tid.0 >> 64) as u64))
+}
+
+/// Entity hash of a span for `DurationSample`: combines `(trace_id, span_hash)` so repeated
+/// `span_id`s across traces or zero hashes in legacy runs stay distinct.
+pub(crate) fn span_sample_key(tid: Option<TraceId>, span_hash: u64) -> u64 {
+    mix64(span_hash ^ tid.map_or(0, trace_sample_key))
 }

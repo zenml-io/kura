@@ -207,6 +207,16 @@ async fn export_without_q_or_trace_ids_exports_every_live_trace() {
             assert_eq!(got.len(), 10, "{body}: each span once, the re-sent copy hidden (compacted={compacted})");
             assert!(page.next_cursor.is_none());
         }
+        // An explicit empty `trace_ids` list still exports zero traces, never all live traces.
+        for body in [
+            json!({"trace_ids": []}),
+            json!({"trace_ids": [], "cursor": ""}),
+            json!({"trace_ids": [], "sample": {"n": 3, "seed": 9}}),
+        ] {
+            let page = k.export_page(&export_req(body.clone())).await.unwrap();
+            assert!(rows(&page.bytes).is_empty(), "{body} must export 0 traces (compacted={compacted})");
+            assert!(page.next_cursor.is_none(), "{body} must not emit a cursor");
+        }
         let parquet = k.export_page(&export_req(json!({"format": "parquet"}))).await.unwrap();
         assert!(parquet.bytes.starts_with(b"PAR1") && parquet.bytes.len() > 100);
         let limited = k.export_page(&export_req(json!({"limit": 2}))).await.unwrap();
@@ -371,4 +381,24 @@ async fn duration_percentiles_are_exact_up_to_4096_values() {
         let row = &r.rows[0];
         assert_eq!((row.p50_duration_ms, row.p95_duration_ms, row.p99_duration_ms), (pct(0.5), pct(0.95), pct(0.99)), "{grain}");
     }
+}
+
+#[tokio::test]
+async fn span_duration_sample_does_not_collide_on_shared_span_id_across_traces() {
+    // 4,096 short spans (1 ms) and 4,097 long spans (1,000 ms) that all reuse the same `span_id`
+    // in distinct traces. If `DurationSample` keyed only on `span_hash`, every entry would share a
+    // key and the tie-break would keep only the 4,096 shortest (1 ms) values, pinning p50 at 1 ms.
+    let k = engine().await;
+    let mut spans = Vec::with_capacity(8_193);
+    for i in 0..8_193u128 {
+        let mut s = span(50_000 + i, 42, None, T0 + (i as i64 % 50) * 100, "");
+        s.end_time_ms = s.start_time_ms + if i < 4_096 { 1 } else { 1_000 };
+        spans.push(s);
+    }
+    for chunk in spans.chunks(2_000) {
+        ingest(&k, chunk.to_vec()).await;
+    }
+    let r = aggregate(&k, json!({"grain": "spans"})).await;
+    assert_eq!(r.rows[0].count, 8_193);
+    assert_eq!(r.rows[0].p50_duration_ms, 1_000, "p50 should reflect the >50% long spans, not bias to 1 ms");
 }

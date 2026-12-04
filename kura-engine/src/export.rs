@@ -45,11 +45,11 @@ struct Selection {
     more: bool,
 }
 
-fn export_kind(req: &ExportRequest) -> CursorKind {
-    match (req.sample.is_some(), req.trace_ids.is_empty()) {
+fn export_kind(req: &ExportRequest, has_query: bool) -> CursorKind {
+    match (req.sample.is_some(), !req.trace_ids.is_empty() || (req.trace_ids_explicit && !has_query)) {
         (true, _) => CursorKind::ExportSample,
-        (false, false) => CursorKind::ExportIds,
-        (false, true) => CursorKind::ExportSearch,
+        (false, true) => CursorKind::ExportIds,
+        (false, false) => CursorKind::ExportSearch,
     }
 }
 
@@ -90,9 +90,9 @@ impl Kura {
     pub async fn export_page(&self, req: &ExportRequest) -> Result<ExportPage> {
         self.run_guarded_query(async {
             let limit = req.limit.clamp(1, MAX_EXPORT_TRACES);
-            // No `q` and no `trace_ids` exports every live trace: the empty query matches every span.
+            // Neither `q` nor `trace_ids` exports every live trace; an explicit `"trace_ids": []` exports 0.
             let q = match req.q.as_deref().filter(|q| !q.trim().is_empty()) {
-                None if req.trace_ids.is_empty() => Some(""),
+                None if !req.trace_ids_explicit && req.trace_ids.is_empty() => Some(""),
                 q => q,
             };
             let paged = req.cursor.is_some() || req.sample.is_some();
@@ -101,7 +101,7 @@ impl Kura {
                     "cursor and sample need either q or trace_ids, not both".into(),
                 ));
             }
-            let kind = export_kind(req);
+            let kind = export_kind(req, q.is_some());
             let query = cursor::query_hash(kind, req)?;
             let (pos, now_ms) = match req.cursor.as_deref().filter(|c| !c.is_empty()) {
                 Some(c) => {
